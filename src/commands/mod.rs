@@ -21,7 +21,6 @@ pub use tab::{
 };
 pub use window::{go_to_window, list_windows, send_window, window_to_tab};
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -33,9 +32,7 @@ use crate::hypr::{self, Hypr};
 use crate::live;
 use crate::name::{self, HOME};
 use crate::paths;
-use crate::provider::{
-    self, Handle, OpenRequest, Opened, PlaceRequest, Placement, SessionProvider,
-};
+use crate::provider::{self, OpenRequest, Opened, Placement};
 use crate::reserve;
 use crate::spaces::Store;
 use crate::state::{self, Last};
@@ -72,31 +69,34 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
         crate::shell::encode_run(&run)?;
     }
     let provider_name = Config::load_or_default().sessions.provider;
-    let (dir, space_id, tab, tab_peers) = match Hypr::from_env() {
+    let (dir, space_id, tab, tab_label, tab_peers) = match Hypr::from_env() {
         Ok(hypr) => match space {
             Some(target) => {
                 let (rows, seen) = live::load_rows(Some(&hypr))?;
                 let id = live::resolve(&rows, &target)?;
                 let dir = live::space_folder(&hypr, &id)?;
-                let (tab, tab_peers) = seen
+                let (tab, tab_label, tab_peers) = seen
                     .as_ref()
                     .and_then(|(snapshot, live)| {
+                        let row = rows.iter().find(|r| r.id == id);
                         let active_tab = if snapshot.active() == Some(id.as_str()) {
                             snapshot.active_tab()
                         } else {
-                            rows.iter().find(|r| r.id == id).map(|r| r.last)
+                            row.map(|r| r.last)
                         }?;
+                        let label = row.and_then(|r| r.tabs.get(&active_tab).cloned());
                         Some((
                             Some(active_tab),
+                            label,
                             tab_peers_for(live, &id, active_tab, &provider_name, None),
                         ))
                     })
                     .unwrap_or_default();
-                (dir, Some(id), tab, tab_peers)
+                (dir, Some(id), tab, tab_label, tab_peers)
             }
             None => {
                 let (dir, id) = live::caller_folder(&hypr)?;
-                let (tab, tab_peers) = if provider_name != "local"
+                let (tab, tab_label, tab_peers) = if provider_name != "local"
                     && let Ok((snapshot, live)) = live::inspect(&hypr)
                 {
                     let target_id = id.as_deref().unwrap_or(HOME);
@@ -108,18 +108,26 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
                                 .then(|| snapshot.active_tab())
                                 .flatten()
                         });
+                    let label = caller_tab.and_then(|k| {
+                        Store::load(&paths::state_dir())
+                            .ok()?
+                            .get(target_id)?
+                            .tabs
+                            .get(&k)
+                            .cloned()
+                    });
                     let peers = caller_tab
                         .map(|k| tab_peers_for(&live, target_id, k, &provider_name, None))
                         .unwrap_or_default();
-                    (caller_tab, peers)
+                    (caller_tab, label, peers)
                 } else {
-                    (None, Vec::new())
+                    (None, None, Vec::new())
                 };
-                (dir, id, tab, tab_peers)
+                (dir, id, tab, tab_label, tab_peers)
             }
         },
         Err(e) if space.is_some() => return Err(e),
-        Err(_) => (paths::home(), None, None, Vec::new()),
+        Err(_) => (paths::home(), None, None, None, Vec::new()),
     };
     let mut env: Vec<(&str, &str)> = Vec::new();
     if let Some(id) = space_id.as_deref() {
@@ -129,7 +137,7 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
         space_id.as_deref().unwrap_or(HOME),
         None,
         tab,
-        None,
+        tab_label.as_deref(),
         tab_peers,
         &dir,
         &run,
@@ -214,84 +222,6 @@ pub(super) fn open_session_terminal(
                 .collect(),
         },
     )
-}
-
-/// Returns the non-local session providers backing `space_id` based on its live
-/// attached terminals, falling back to the configured default provider.
-pub(super) fn providers_for_space(
-    live: Option<&live::Live>,
-    space_id: &str,
-) -> Vec<SessionProvider> {
-    let mut names = BTreeSet::new();
-    if let Some(live) = live
-        && let Some(list) = live.terminals.get(space_id)
-    {
-        for t in list {
-            if let Some(att) = t.shell.attached.as_ref()
-                && att.provider != "local"
-            {
-                names.insert(att.provider.clone());
-            }
-        }
-    }
-    if names.is_empty() {
-        let configured = Config::load_or_default().sessions.provider;
-        if !configured.is_empty() && configured != "local" {
-            names.insert(configured);
-        }
-    }
-    names
-        .into_iter()
-        .filter_map(|name| match provider::by_name(&name) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("space: warning: {e:#}");
-                None
-            }
-        })
-        .collect()
-}
-
-/// Declares the destination [`Placement`] of one or more attached provider
-/// handles on their session providers. When moving multiple handles together
-/// (e.g. `space tab send`), each handle's `tab_peers` includes the other moved
-/// handles from the same provider alongside `placement.tab_peers` so they
-/// converge on one destination tab regardless of call order.
-pub(crate) fn place_handles(handles: &[Handle], placement: &Placement) {
-    if handles.is_empty() {
-        return;
-    }
-    for handle in handles {
-        let mut tab_peers: Vec<String> = placement
-            .tab_peers
-            .iter()
-            .filter(|t| t.as_str() != handle.token)
-            .cloned()
-            .collect();
-        for other in handles {
-            if other.provider == handle.provider && other.token != handle.token {
-                tab_peers.push(other.token.clone());
-            }
-        }
-        tab_peers.sort();
-        tab_peers.dedup();
-        let req = PlaceRequest {
-            token: handle.token.clone(),
-            placement: Placement {
-                space_id: placement.space_id.clone(),
-                space_label: placement.space_label.clone(),
-                tab: placement.tab,
-                tab_label: placement.tab_label.clone(),
-                tab_peers,
-            },
-        };
-        if let Err(e) = provider::by_name(&handle.provider).and_then(|p| p.place(&req)) {
-            eprintln!(
-                "space: warning: can't place {} on {}: {e:#}",
-                handle.token, handle.provider
-            );
-        }
-    }
 }
 
 /// Resolves an optional space argument: explicit target, else the caller's

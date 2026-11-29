@@ -8,8 +8,7 @@ use serde_json::{Value, json};
 
 use crate::protocol::{
     AliveRequest, CloseRequest, ListedItem, OpenRequest, OpenResponse, PROTOCOL_VERSION,
-    PlaceRequest, RpcRequest, RpcResponse, SpaceCloseRequest, SpaceRenameRequest, TabRenameRequest,
-    WatchEvent,
+    PlaceRequest, RpcRequest, RpcResponse, SpaceRenameRequest, TabRenameRequest, WatchEvent,
 };
 
 /// Interface implemented by every external `space-session-*` provider binary.
@@ -33,19 +32,14 @@ pub trait Provider {
         Ok(())
     }
 
-    /// Tears down the provider's session/items when `space close` runs.
-    fn space_close(&self, _req: &SpaceCloseRequest) -> Result<()> {
-        Ok(())
-    }
-
-    /// Tears down a single item on the provider (and its container if empty).
-    /// Must be idempotent when already gone.
+    /// Tears down a single item on the provider (and its container if that was
+    /// its last item). Must be idempotent when already gone.
     fn close(&self, _req: &CloseRequest) -> Result<()> {
         Ok(())
     }
 
-    /// Assigns or moves a live item to `req.space_id` (and optional tab) on
-    /// the provider. Must be idempotent.
+    /// Assigns or moves a live item to `req.placement` on the provider. Must
+    /// be idempotent.
     fn place(&self, _req: &PlaceRequest) -> Result<()> {
         Ok(())
     }
@@ -197,12 +191,6 @@ pub fn handle_rpc_str(provider: &dyn Provider, raw: &str) -> Result<Value> {
             provider.tab_rename(&params)?;
             Ok(json!({}))
         }
-        "space_close" => {
-            let params: SpaceCloseRequest =
-                serde_json::from_value(req.params).context("invalid params for space_close")?;
-            provider.space_close(&params)?;
-            Ok(json!({}))
-        }
         "close" => {
             let params: CloseRequest =
                 serde_json::from_value(req.params).context("invalid params for close")?;
@@ -301,23 +289,33 @@ mod tests {
             json!(true)
         );
 
-        let close_req = json!({
-            "version": PROTOCOL_VERSION,
-            "method": "space_close",
-            "params": { "space_id": "s1", "tokens": ["tok:a", "tok:b"] }
-        });
-        assert_eq!(
-            handle_rpc_str(&FakeProvider, &close_req.to_string()).unwrap(),
-            json!({})
-        );
-
         let rename_req = json!({
             "version": PROTOCOL_VERSION,
             "method": "space_rename",
-            "params": { "space_id": "s1", "label": "Demo" }
+            "params": { "space_id": "s1", "label": "Demo", "tokens": ["tok:a"] }
         });
         assert_eq!(
             handle_rpc_str(&FakeProvider, &rename_req.to_string()).unwrap(),
+            json!({})
+        );
+
+        let tab_rename_req = json!({
+            "version": PROTOCOL_VERSION,
+            "method": "tab_rename",
+            "params": { "space_id": "s1", "tab": 1, "label": "Logs", "tokens": ["tok:a"] }
+        });
+        assert_eq!(
+            handle_rpc_str(&FakeProvider, &tab_rename_req.to_string()).unwrap(),
+            json!({})
+        );
+
+        let close_req = json!({
+            "version": PROTOCOL_VERSION,
+            "method": "close",
+            "params": { "token": "tok:a" }
+        });
+        assert_eq!(
+            handle_rpc_str(&FakeProvider, &close_req.to_string()).unwrap(),
             json!({})
         );
 

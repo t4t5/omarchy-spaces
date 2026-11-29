@@ -9,8 +9,8 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 
 use super::{
-    focus_with, forget, fresh_space, moved, open_terminal_then, providers_for_space, remember,
-    resolve_dir, take_turn, target_space,
+    focus_with, forget, fresh_space, moved, open_terminal_then, remember, resolve_dir, take_turn,
+    target_space,
 };
 use crate::config::Config;
 use crate::context;
@@ -325,21 +325,7 @@ pub fn rename(target: Option<String>, new_name: String) -> Result<()> {
     let new_name = spaces::clean_name(&new_name)?;
 
     store.entry(&id).name = new_name.clone();
-    let fallback_label = store
-        .get(&id)
-        .and_then(|e| e.folder.as_ref())
-        .map(|f| f.checkout().name());
     store.save()?;
-    let effective_label = new_name
-        .as_deref()
-        .or(fallback_label.as_deref())
-        .or(Some(id.as_str()));
-    let live_ref = seen.as_ref().map(|(_, live)| live);
-    for prov in providers_for_space(live_ref, &id) {
-        if let Err(e) = prov.space_rename(&id, effective_label) {
-            eprintln!("space: warning: {e:#}");
-        }
-    }
     match new_name {
         Some(new_name) => println!("Named the space '{new_name}'"),
         None => println!("The space is called after its folder again"),
@@ -520,28 +506,6 @@ pub fn close(target: Option<String>) -> Result<()> {
             .unwrap_or(HOME)
             .to_string();
         switch(&hypr, &to)?;
-    }
-    let mut tokens_by_provider: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    if let Some(list) = live.terminals.get(&id) {
-        for t in list {
-            if let Some(att) = t.shell.attached.as_ref()
-                && att.provider != "local"
-            {
-                tokens_by_provider
-                    .entry(att.provider.clone())
-                    .or_default()
-                    .push(att.token.clone());
-            }
-        }
-    }
-    for prov in providers_for_space(Some(&live), &id) {
-        let mut tokens = tokens_by_provider.remove(prov.name()).unwrap_or_default();
-        tokens.sort();
-        tokens.dedup();
-        if let Err(e) = prov.space_close(&id, &tokens) {
-            eprintln!("space: warning: {e:#}");
-        }
     }
     for address in &windows {
         hypr.dispatch(&hypr::close_window(address))?;

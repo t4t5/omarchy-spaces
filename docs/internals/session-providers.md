@@ -1,6 +1,8 @@
 # Session provider protocol
 
-Spaces delegates persistent or remote terminal sessions to external executables named `space-session-<name>`. Core Spaces never learns any daemon's native model — it speaks only Spaces' own concepts (`space_id`, `space_label`, `tab`, `tab_label`, `dir`, `command`) plus one opaque `token` string per terminal window.
+Spaces delegates persistent or remote terminal sessions to external executables named `space-session-<name>`. Core Spaces never learns any daemon's native model — it speaks only Spaces' own concepts (`space_id`, `space_label`, `tab`, `tab_label`, `tab_peers`, `dir`, `command`) plus one opaque `token` string per terminal window.
+
+Commands only call `open` (and `alive` during `space restore`) synchronously. All ongoing renames, moves, and close-backstop updates flow from the reconciler in `space watch`, so keybindings and `hold_tabs()` never block on a remote daemon.
 
 ## Lookup order
 
@@ -36,21 +38,22 @@ Methods:
 | `open` | Yes | `{ space_id, space_label, tab?, tab_label?, tab_peers?, dir, command, env }` | `{ token }` |
 | `alive` | Yes | `{ token }` | `bool` |
 | `list` | Yes | `{}` | `[{ token, label? }]` |
-| `space_rename` | Optional | `{ space_id, label? }` | `{}` |
-| `space_close` | Optional | `{ space_id, tokens? }` | `{}` |
+| `space_rename` | Optional | `{ space_id, label?, tokens? }` | `{}` |
 | `tab_rename` | Optional | `{ space_id, tab, label?, tokens }` | `{}` |
-| `close` | Optional | `{ token }` | `{}` |
 | `place` | Optional | `{ token, space_id, space_label, tab?, tab_label?, tab_peers? }` | `{}` |
+| `close` | Optional | `{ token }` | `{}` |
 
-Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`; Spaces treats that as a no-op. `space_close` and `tab_rename` include the sorted live `tokens` from that provider currently in the space or tab so flat providers without a native container model can act on them without maintaining a sidecar map.
+Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`; Spaces treats that as a no-op. `space_rename` and `tab_rename` include the sorted live `tokens` from that provider currently in the space or tab so flat providers without a native container model can act on them without maintaining a sidecar map.
 
 `open` and `place` share a `Placement` shape (`space_id`, `space_label`, optional `tab` slot hint, optional `tab_label`, and `tab_peers`). Tabs are identified by membership (`tab_peers`: sorted tokens of the other items from the same provider sharing that tab; omitted or empty means a tab of its own), not by `tab` number. `place` is declarative and idempotent: if the item is already in `space_id` and alone on its tab when `tab_peers` is empty, or already sharing its tab with those peers, do nothing; ignore any peer not yet at the destination so multi-item moves converge in any order.
+
+`close` must be idempotent when the item is already gone, and should remove its enclosing tab/space container if that was its last item.
 
 ### `space-session-<name> attach [--close-on-hangup] [TOKEN]`
 
 Executed directly via `exec` by `space attach` so the provider owns the terminal TTY with no wrapper process.
 
-- When `--close-on-hangup` is set and the outer window closes (`SIGHUP`/`SIGTERM`/TTY EOF), the provider should tear down the item if Hyprland is still running and the machine is not shutting down (`space_session::should_close_on_hangup()`), and detach otherwise so sessions survive Hyprland restarts and logouts.
+- When `--close-on-hangup` is set and the outer window closes (`SIGHUP`/`SIGTERM`/TTY EOF), the provider should tear down the item (and its container if empty) if Hyprland is still running and the machine is not shutting down (`space_session::should_close_on_hangup()`), and detach otherwise so sessions survive Hyprland restarts and logouts.
 - While attached, the client writes ephemeral runtime state atomically to `$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json` and removes it on exit:
 
 ```json

@@ -20,8 +20,8 @@ use anyhow::{Result, bail};
 
 pub use space_session::{
     ATTACHED_STATE_VERSION, AliveRequest, AttachedState, CloseRequest, Handle, ListedItem,
-    LiveItem, OpenRequest, OpenResponse, PlaceRequest, Placement, SpaceCloseRequest,
-    SpaceRenameRequest, TabRenameRequest, WatchEvent, read_attached_state,
+    LiveItem, OpenRequest, OpenResponse, PlaceRequest, Placement, SpaceRenameRequest,
+    TabRenameRequest, WatchEvent, read_attached_state,
 };
 
 use crate::config::Config;
@@ -74,10 +74,15 @@ impl SessionProvider {
     }
 
     /// Updates a space's display name on the provider, if applicable.
-    pub fn space_rename(&self, space_id: &str, label: Option<&str>) -> Result<()> {
+    pub fn space_rename(
+        &self,
+        space_id: &str,
+        label: Option<&str>,
+        tokens: &[String],
+    ) -> Result<()> {
         match self {
             Self::Local => Ok(()),
-            Self::External(ext) => ext.space_rename(space_id, label),
+            Self::External(ext) => ext.space_rename(space_id, label, tokens),
         }
     }
 
@@ -92,14 +97,6 @@ impl SessionProvider {
         match self {
             Self::Local => Ok(()),
             Self::External(ext) => ext.tab_rename(space_id, tab, label, tokens),
-        }
-    }
-
-    /// Tears down the provider's session/items when `space close` runs.
-    pub fn space_close(&self, space_id: &str, tokens: &[String]) -> Result<()> {
-        match self {
-            Self::Local => Ok(()),
-            Self::External(ext) => ext.space_close(space_id, tokens),
         }
     }
 

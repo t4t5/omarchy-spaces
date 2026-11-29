@@ -4,27 +4,28 @@
 //! Runs on a dedicated worker thread spawned lazily by `space watch` (only for
 //! the primary watcher holding `.events.lock`, and never spawned for `local`),
 //! supervising one long-lived `space-session-<name> watch` child per active
-//! provider:
+//! provider. It is the sole writer for ongoing renames, moves, and close
+//! backstops so CLI commands never block on provider RPCs under `hold_tabs()`:
 //!
 //! - **Provider -> Desktop (instant silent adoption):** when `watch` emits
-//!   `Up` for a live item that isn't attached on desktop, isn't closing, and
-//!   wasn't just launched by Spaces (`pending/`), adopts it immediately
-//!   without stealing focus.
-//! - **Desktop -> Provider (space label sync):** pushes each space's live
-//!   label to every external provider backing it (with capped backoff on
-//!   failure), pausing during `space restore`.
+//!   `Up` for a live item that isn't attached on desktop, isn't closing or
+//!   detached, and wasn't just launched by Spaces (`pending/`), adopts it
+//!   immediately without stealing focus.
+//! - **Desktop -> Provider (space & tab label sync):** pushes each space's
+//!   live label (`space_rename`) and custom tab label (`tab_rename`) to every
+//!   external provider backing it (with capped backoff on failure), pausing
+//!   during `space restore`.
+//! - **Desktop -> Provider (move sync):** when an attached window's space or
+//!   tab membership changes on desktop (via `space window send`/`tab`,
+//!   `space tab send`, or a raw Hyprland drag), calls `place` after a short
+//!   settle window (with retry backoff on failure).
 //! - **Desktop -> Provider (authoritative close backstop):** if an attached
 //!   window launched with `--close-on-hangup` disappears and its fast path
 //!   didn't tear down the provider item (e.g. `SIGKILL` or crash), holds it in
 //!   `closing` (preventing re-adoption) and calls `close` after `close_grace`
 //!   while Hyprland is healthy and not shutting down. Attached windows without
-//!   `close_on_hangup` (e.g. manual `space attach` + `Ctrl+\` detach, or
-//!   detach-only providers) enter `detached` instead—suppressing re-adoption
-//!   without reaping.
-//! - **Desktop -> Provider (raw-drag move sync):** if an attached window's
-//!   `(space_id, tab)` changes on desktop (e.g. dragged with the mouse or
-//!   moved by a raw Hyprland bind), calls `place` after a short settle window
-//!   so the provider stays aligned with Spaces.
+//!   `close_on_hangup` (e.g. manual `space attach` or detach-only providers)
+//!   enter `detached` instead—suppressing re-adoption without reaping.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
@@ -36,16 +37,15 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use super::external::WatchProcess;
-use super::{Handle, LiveItem, Placement, WatchEvent, by_name, pending};
+use super::{Handle, LiveItem, PlaceRequest, Placement, WatchEvent, by_name, pending};
 use crate::{commands, paths};
 
 /// How long a closed desktop terminal stays in `closing` before the reconciler
 /// actively reaps it on the provider (matches `session::Saver`'s `KEPT` so
 /// logout/Hyprland restarts never reap surviving sessions).
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(10);
-/// Brief settle window after a desktop window changes space/tab before calling
-/// `place` (lets raw Hyprland drags finish and avoids duplicating `space
-/// window send`'s fast path).
+/// Brief settle window after a desktop window changes space or tab membership
+/// before calling `place`.
 const DEFAULT_MOVE_SETTLE: Duration = Duration::from_millis(250);
 /// Brief re-check interval while a `space` CLI process holds an `opening-*`
 /// guard (typically <50ms while `provider.open()` is in flight).
@@ -86,7 +86,7 @@ pub struct Desktop {
     pub paused: bool,
 }
 
-/// Timings controlling the close backstop and raw-drag settle window.
+/// Timings controlling the close backstop, move settle window, and pending TTL.
 #[derive(Debug, Clone, Copy)]
 pub struct Timings {
     pub close_grace: Duration,
@@ -135,6 +135,14 @@ pub enum Action {
         provider: String,
         space_id: String,
         label: String,
+        tokens: Vec<String>,
+    },
+    RenameTab {
+        provider: String,
+        space_id: String,
+        tab: u8,
+        label: Option<String>,
+        tokens: Vec<String>,
     },
     Close(Handle),
     Place {
@@ -167,10 +175,28 @@ struct RetryEntry {
     attempts: u32,
 }
 
+impl RetryEntry {
+    fn due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_attempt) >= retry_delay(self.attempts)
+    }
+
+    fn next_at(&self) -> Instant {
+        self.last_attempt + retry_delay(self.attempts)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LiveEntry {
     seq: u64,
     item: LiveItem,
+}
+
+/// Desired tab label for one `(space_id, provider, tab)` group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WantedTab {
+    tab: u8,
+    label: Option<String>,
+    tokens: Vec<String>,
 }
 
 /// Pure event-driven reconciliation state machine, decoupled from threads/IPC
@@ -186,9 +212,11 @@ pub struct State {
     /// Last desktop placement `(space_id, tab, sorted tab_peers)` each handle
     /// was observed in.
     known_place: HashMap<Handle, KnownPlace>,
-    /// Attached handles whose desktop `(space_id, tab)` changed and await
-    /// `move_settle` before calling `place`.
+    /// Attached handles whose desktop space or tab membership changed and
+    /// await `move_settle` (or retry after failure) before calling `place`.
     moved_since: HashMap<Handle, Instant>,
+    /// Retry backoff for failed `place` calls.
+    place_retry: HashMap<Handle, RetryEntry>,
     /// Handles whose desktop window (`close_on_hangup: true`) disappeared; held
     /// here to prevent re-adoption and reaped after `close_grace` if still
     /// alive on provider.
@@ -198,24 +226,34 @@ pub struct State {
     /// `$XDG_RUNTIME_DIR/omarchy-spaces/detached.json` across `space watch`
     /// restarts.
     detached: BTreeSet<Handle>,
-    /// Desired provider space labels `(space_id, provider) -> label`.
-    wanted_labels: BTreeMap<(String, String), String>,
+    /// Desired one-way space labels `(space_id, provider) -> (label, tokens)`.
+    wanted_labels: BTreeMap<(String, String), (String, Vec<String>)>,
     /// Last successfully pushed space labels `(space_id, provider) -> label`.
     pushed_labels: HashMap<(String, String), String>,
     /// Retry backoff state for failed `space_rename` pushes.
     label_retry: HashMap<(String, String), RetryEntry>,
+    /// Desired tab labels keyed by `(space_id, provider, tab)`.
+    wanted_tabs: BTreeMap<(String, String, u8), WantedTab>,
+    /// Last tab label known to be pushed/reported per attached handle (absent
+    /// means `None`, so unnamed tabs never fire `tab_rename`).
+    pushed_tab_labels: HashMap<Handle, Option<String>>,
+    /// Retry backoff state for failed `tab_rename` pushes, keyed by
+    /// `(space_id, provider, tab)`.
+    tab_retry: HashMap<(String, String, u8), RetryEntry>,
     /// Live items currently reported by each provider's `watch` stream.
     provider_live: HashMap<Handle, LiveEntry>,
     /// While a provider stream is replaying its initial burst (before `Ready`),
     /// tracks which tokens were announced so missing ones are pruned on `Ready`.
     initial_burst: HashMap<String, HashSet<Handle>>,
     /// Handles for which `Down` arrived while their desktop window was still
-    /// open (e.g. `space close` or `--close-on-hangup` finished before
-    /// Hyprland's window-close settled), so they skip `closing`/`detached`.
+    /// open (e.g. `--close-on-hangup` finished before Hyprland's window-close
+    /// settled), so they skip `closing`/`detached`.
     recently_down: HashSet<Handle>,
     /// Handles we recently launched an adoption window for, storing the
     /// `(space_id, tab)` they were placed in so sibling events group cleanly.
     recent_adopted: HashMap<Handle, (String, u8, Instant)>,
+    /// Retry backoff for failed `Adopt` attempts.
+    adopt_retry: HashMap<Handle, RetryEntry>,
 }
 
 impl State {
@@ -227,15 +265,20 @@ impl State {
             known_attached: HashMap::new(),
             known_place: HashMap::new(),
             moved_since: HashMap::new(),
+            place_retry: HashMap::new(),
             closing: HashMap::new(),
             detached: BTreeSet::new(),
             wanted_labels: BTreeMap::new(),
             pushed_labels: HashMap::new(),
             label_retry: HashMap::new(),
+            wanted_tabs: BTreeMap::new(),
+            pushed_tab_labels: HashMap::new(),
+            tab_retry: HashMap::new(),
             provider_live: HashMap::new(),
             initial_burst: HashMap::new(),
             recently_down: HashSet::new(),
             recent_adopted: HashMap::new(),
+            adopt_retry: HashMap::new(),
         }
     }
 
@@ -274,6 +317,7 @@ impl State {
             self.closing.remove(key);
             self.detached.remove(key);
             self.recent_adopted.remove(key);
+            self.adopt_retry.remove(key);
             if !self.known_attached.contains_key(key) {
                 newly_attached.push(key.clone());
             }
@@ -305,6 +349,7 @@ impl State {
                 };
                 if space_changed || tab_group_changed {
                     self.moved_since.entry(key.clone()).or_insert(now);
+                    self.place_retry.remove(key);
                 }
             }
             self.known_place.insert(
@@ -331,6 +376,8 @@ impl State {
             let close_on_hangup = self.known_attached.remove(&key).unwrap_or(false);
             self.known_place.remove(&key);
             self.moved_since.remove(&key);
+            self.place_retry.remove(&key);
+            self.pushed_tab_labels.remove(&key);
             if self.recently_down.remove(&key) {
                 continue;
             }
@@ -346,29 +393,54 @@ impl State {
         }
 
         // Desired one-way space labels for every `(space_id, provider)` pair
-        // currently attached on desktop.
-        let mut next_labels: BTreeMap<(String, String), String> = BTreeMap::new();
+        // currently attached on desktop, along with sorted live tokens.
+        let mut next_labels: BTreeMap<(String, String), (String, Vec<String>)> = BTreeMap::new();
+        let mut next_tabs: BTreeMap<(String, String, u8), WantedTab> = BTreeMap::new();
         for (handle, att) in &desktop.attached {
             if handle.provider == "local" {
                 continue;
             }
-            if let Some(info) = desktop.spaces.get(&att.space_id)
-                && !info.label.is_empty()
-            {
-                next_labels.insert(
-                    (att.space_id.clone(), handle.provider.clone()),
-                    info.label.clone(),
-                );
+            if let Some(info) = desktop.spaces.get(&att.space_id) {
+                if !info.label.is_empty() {
+                    let entry = next_labels
+                        .entry((att.space_id.clone(), handle.provider.clone()))
+                        .or_insert_with(|| (info.label.clone(), Vec::new()));
+                    entry.1.push(handle.token.clone());
+                }
+                let tab_entry = next_tabs
+                    .entry((att.space_id.clone(), handle.provider.clone(), att.tab))
+                    .or_insert_with(|| WantedTab {
+                        tab: att.tab,
+                        label: info.tabs.get(&att.tab).cloned(),
+                        tokens: Vec::new(),
+                    });
+                tab_entry.tokens.push(handle.token.clone());
             }
         }
+        for (_, tokens) in next_labels.values_mut() {
+            tokens.sort();
+            tokens.dedup();
+        }
+        for tab in next_tabs.values_mut() {
+            tab.tokens.sort();
+            tab.tokens.dedup();
+        }
+
         self.pushed_labels
             .retain(|k, _| next_labels.contains_key(k));
         self.label_retry.retain(|k, _| {
             next_labels
                 .get(k)
-                .is_some_and(|label| self.wanted_labels.get(k) == Some(label))
+                .is_some_and(|(label, _)| self.wanted_labels.get(k).map(|(l, _)| l) == Some(label))
         });
         self.wanted_labels = next_labels;
+
+        self.tab_retry.retain(|k, _| {
+            next_tabs
+                .get(k)
+                .is_some_and(|t| self.wanted_tabs.get(k).map(|w| &w.label) == Some(&t.label))
+        });
+        self.wanted_tabs = next_tabs;
 
         // While paused (restoring or shutting down), don't let close timers run down.
         if desktop.paused {
@@ -376,6 +448,7 @@ impl State {
                 entry.since = now;
             }
             self.moved_since.clear();
+            self.place_retry.clear();
         }
 
         self.desktop = desktop;
@@ -389,6 +462,52 @@ impl State {
             self.pushed_labels.insert(key.clone(), label.to_string());
         }
         self.label_retry.remove(&key);
+    }
+
+    /// Marks `tokens` on `(space_id, provider, tab)` as renamed to `label`.
+    pub fn mark_tab_renamed(
+        &mut self,
+        space_id: &str,
+        provider: &str,
+        tab: u8,
+        label: Option<&str>,
+        tokens: &[String],
+    ) {
+        for tok in tokens {
+            let h = Handle {
+                provider: provider.to_string(),
+                token: tok.clone(),
+            };
+            if self.known_attached.contains_key(&h) {
+                self.pushed_tab_labels.insert(h, label.map(String::from));
+            }
+        }
+        self.tab_retry
+            .remove(&(space_id.to_string(), provider.to_string(), tab));
+    }
+
+    /// Marks `handle` as placed at `placement`, clearing any pending move and
+    /// recording its destination `tab_label`.
+    pub fn mark_placed(&mut self, handle: &Handle, placement: &Placement) {
+        self.moved_since.remove(handle);
+        self.place_retry.remove(handle);
+        if self.known_attached.contains_key(handle) {
+            self.pushed_tab_labels
+                .insert(handle.clone(), placement.tab_label.clone());
+        }
+    }
+
+    /// Records a failed `place` call so it retries with backoff.
+    pub fn mark_place_failed(&mut self, handle: &Handle, now: Instant) {
+        let entry = self
+            .place_retry
+            .entry(handle.clone())
+            .or_insert(RetryEntry {
+                last_attempt: now,
+                attempts: 0,
+            });
+        entry.last_attempt = now;
+        entry.attempts = entry.attempts.saturating_add(1);
     }
 
     /// Marks the start of a new `watch` connection for `provider`.
@@ -424,6 +543,14 @@ impl State {
                 if let Some(burst) = self.initial_burst.get_mut(provider) {
                     burst.insert(key.clone());
                 }
+                // Seed known tab label when the provider already reports it
+                // (e.g. from `open` or across `watch` restarts) so we don't
+                // fire a redundant `tab_rename`.
+                if item.tab_label.is_some() {
+                    self.pushed_tab_labels
+                        .entry(key.clone())
+                        .or_insert_with(|| item.tab_label.clone());
+                }
                 // If the provider now reports this item in the same placement
                 // as desktop, clear any pending move for it.
                 if let Some(att) = self.desktop.attached.get(&key)
@@ -440,6 +567,7 @@ impl State {
                         next_peers == desktop_peers && prev_peers != desktop_peers;
                     if cross_space_synced || same_space_peers_synced {
                         self.moved_since.remove(&key);
+                        self.place_retry.remove(&key);
                     }
                 }
                 let seq = match self.provider_live.get(&key) {
@@ -460,6 +588,7 @@ impl State {
                 self.closing.remove(&key);
                 self.detached.remove(&key);
                 self.recent_adopted.remove(&key);
+                self.adopt_retry.remove(&key);
                 if self.known_attached.contains_key(&key) {
                     self.recently_down.insert(key);
                 }
@@ -474,6 +603,8 @@ impl State {
                         .retain(|k| k.provider != provider || seen.contains(k));
                     self.recent_adopted
                         .retain(|k, _| k.provider != provider || seen.contains(k));
+                    self.adopt_retry
+                        .retain(|k, _| k.provider != provider || seen.contains(k));
                 }
             }
         }
@@ -482,7 +613,19 @@ impl State {
     /// Records the `(space_id, tab)` chosen by `adopt_item` so sibling items
     /// arriving right after land in the same space/tab.
     pub fn record_adopted(&mut self, handle: Handle, space_id: String, tab: u8, now: Instant) {
+        self.adopt_retry.remove(&handle);
         self.recent_adopted.insert(handle, (space_id, tab, now));
+    }
+
+    /// Records a failed `Adopt` attempt so it backs off instead of retrying on
+    /// every desktop update.
+    pub fn mark_adopt_failed(&mut self, handle: Handle, now: Instant) {
+        let entry = self.adopt_retry.entry(handle).or_insert(RetryEntry {
+            last_attempt: now,
+            attempts: 0,
+        });
+        entry.last_attempt = now;
+        entry.attempts = entry.attempts.saturating_add(1);
     }
 
     /// Snapshot of recently adopted `(space_id, tab)` mappings for `adopt_item`.
@@ -491,6 +634,17 @@ impl State {
             .iter()
             .map(|(k, (s, t, _))| (k.clone(), (s.clone(), *t)))
             .collect()
+    }
+
+    fn tab_needs_rename(&self, provider: &str, wanted: &WantedTab) -> bool {
+        wanted.tokens.iter().any(|tok| {
+            let h = Handle {
+                provider: provider.to_string(),
+                token: tok.clone(),
+            };
+            let current = self.pushed_tab_labels.get(&h).and_then(|l| l.as_deref());
+            current != wanted.label.as_deref()
+        })
     }
 
     /// Computes reconciliation actions due at `now`.
@@ -513,27 +667,26 @@ impl State {
 
         let mut actions = Vec::new();
 
-        // 0. Push changed space labels to backing providers (with retry backoff).
-        let due_labels: Vec<(String, String, String)> = self
+        // 0a. Push changed space labels to backing providers (with retry backoff).
+        let due_labels: Vec<(String, String, String, Vec<String>)> = self
             .wanted_labels
             .iter()
-            .filter(|(k, label)| {
-                if self.pushed_labels.get(*k) == Some(*label) {
+            .filter(|(k, (label, _))| {
+                if self.pushed_labels.get(*k) == Some(label) {
                     return false;
                 }
-                match self.label_retry.get(*k) {
-                    None => true,
-                    Some(entry) => {
-                        now.saturating_duration_since(entry.last_attempt)
-                            >= retry_delay(entry.attempts)
-                    }
-                }
+                self.label_retry.get(*k).is_none_or(|r| r.due(now))
             })
-            .map(|((space_id, provider), label)| {
-                (space_id.clone(), provider.clone(), label.clone())
+            .map(|((space_id, provider), (label, tokens))| {
+                (
+                    space_id.clone(),
+                    provider.clone(),
+                    label.clone(),
+                    tokens.clone(),
+                )
             })
             .collect();
-        for (space_id, provider, label) in due_labels {
+        for (space_id, provider, label, tokens) in due_labels {
             let key = (space_id.clone(), provider.clone());
             let entry = self.label_retry.entry(key).or_insert(RetryEntry {
                 last_attempt: now,
@@ -545,6 +698,44 @@ impl State {
                 provider,
                 space_id,
                 label,
+                tokens,
+            });
+        }
+
+        // 0b. Push changed tab labels to backing providers (with retry backoff).
+        // Skip tabs whose handles still have a pending `place` (since `place`
+        // already carries the destination `tab_label`).
+        let due_tabs: Vec<(String, String, WantedTab)> = self
+            .wanted_tabs
+            .iter()
+            .filter(|((_sid, provider, _tab), wanted)| {
+                self.tab_needs_rename(provider, wanted)
+                    && !wanted.tokens.iter().any(|tok| {
+                        self.moved_since.contains_key(&Handle {
+                            provider: provider.clone(),
+                            token: tok.clone(),
+                        })
+                    })
+            })
+            .filter(|(k, _)| self.tab_retry.get(*k).is_none_or(|r| r.due(now)))
+            .map(|((space_id, provider, _), wanted)| {
+                (space_id.clone(), provider.clone(), wanted.clone())
+            })
+            .collect();
+        for (space_id, provider, wanted) in due_tabs {
+            let key = (space_id.clone(), provider.clone(), wanted.tab);
+            let entry = self.tab_retry.entry(key).or_insert(RetryEntry {
+                last_attempt: now,
+                attempts: 0,
+            });
+            entry.last_attempt = now;
+            entry.attempts = entry.attempts.saturating_add(1);
+            actions.push(Action::RenameTab {
+                provider,
+                space_id,
+                tab: wanted.tab,
+                label: wanted.label,
+                tokens: wanted.tokens,
             });
         }
 
@@ -574,17 +765,21 @@ impl State {
             }
         }
 
-        // 2. Sync desktop moves (e.g. raw Hyprland drag) after `move_settle`.
+        // 2. Sync desktop moves after `move_settle` (with retry backoff).
         let mut due_moves: Vec<Handle> = self
             .moved_since
             .iter()
-            .filter(|(_, since)| now.saturating_duration_since(**since) >= self.timings.move_settle)
+            .filter(|(k, since)| {
+                now.saturating_duration_since(**since) >= self.timings.move_settle
+                    && self.place_retry.get(*k).is_none_or(|r| r.due(now))
+            })
             .map(|(k, _)| k.clone())
             .collect();
         due_moves.sort();
         for key in due_moves {
-            self.moved_since.remove(&key);
             let Some(att) = self.desktop.attached.get(&key) else {
+                self.moved_since.remove(&key);
+                self.place_retry.remove(&key);
                 continue;
             };
             let space_info = self.desktop.spaces.get(&att.space_id);
@@ -621,6 +816,7 @@ impl State {
                         && !self.closing.contains_key(*key)
                         && !self.detached.contains(*key)
                         && !self.recent_adopted.contains_key(*key)
+                        && !self.adopt_retry.get(*key).is_some_and(|r| !r.due(now))
                         && !is_pending(key)
                 })
                 .map(|(key, entry)| {
@@ -656,13 +852,23 @@ impl State {
             });
         };
 
-        for (key, label) in &self.wanted_labels {
+        for (key, (label, _)) in &self.wanted_labels {
             if self.pushed_labels.get(key) == Some(label) {
                 continue;
             }
             let at = match self.label_retry.get(key) {
                 None => now,
-                Some(entry) => entry.last_attempt + retry_delay(entry.attempts),
+                Some(entry) => entry.next_at(),
+            };
+            consider(at);
+        }
+        for (key, wanted) in &self.wanted_tabs {
+            if !self.tab_needs_rename(&key.1, wanted) {
+                continue;
+            }
+            let at = match self.tab_retry.get(key) {
+                None => now,
+                Some(entry) => entry.next_at(),
             };
             consider(at);
         }
@@ -675,8 +881,21 @@ impl State {
             };
             consider(at);
         }
-        for since in self.moved_since.values() {
-            consider(*since + self.timings.move_settle);
+        for (key, since) in &self.moved_since {
+            let mut at = *since + self.timings.move_settle;
+            if let Some(retry) = self.place_retry.get(key) {
+                at = at.max(retry.next_at());
+            }
+            consider(at);
+        }
+        for (key, retry) in &self.adopt_retry {
+            if self.provider_live.contains_key(key)
+                && !self.desktop.attached.contains_key(key)
+                && !self.closing.contains_key(key)
+                && !self.detached.contains(key)
+            {
+                consider(retry.next_at());
+            }
         }
         if has_opening
             && self.provider_live.iter().any(|(k, entry)| {
@@ -843,6 +1062,9 @@ fn spawn_worker() -> Sender<Msg> {
         let mut unsupported: HashSet<String> = HashSet::new();
         let mut warned: HashSet<String> = HashSet::new();
         let mut label_warned: HashSet<(String, String)> = HashSet::new();
+        let mut tab_warned: HashSet<(String, String, u8)> = HashSet::new();
+        let mut place_warned: HashSet<Handle> = HashSet::new();
+        let mut adopt_warned: HashSet<Handle> = HashSet::new();
         let mut backoff: HashMap<String, WatchBackoff> = HashMap::new();
 
         // Wait for the first desktop observation before spawning provider watchers.
@@ -876,6 +1098,9 @@ fn spawn_worker() -> Sender<Msg> {
             backoff.retain(|p, _| wanted.contains(p));
             warned.retain(|p| wanted.contains(p));
             label_warned.retain(|k| state.wanted_labels.contains_key(k));
+            tab_warned.retain(|k| state.wanted_tabs.contains_key(k));
+            place_warned.retain(|h| state.moved_since.contains_key(h));
+            adopt_warned.retain(|h| wanted.contains(&h.provider));
 
             // Ensure every wanted, watchable provider has a running `watch` child.
             for provider in &wanted {
@@ -924,8 +1149,9 @@ fn spawn_worker() -> Sender<Msg> {
                             provider,
                             space_id,
                             label,
+                            tokens,
                         } => match by_name(&provider)
-                            .and_then(|p| p.space_rename(&space_id, Some(&label)))
+                            .and_then(|p| p.space_rename(&space_id, Some(&label), &tokens))
                         {
                             Ok(()) => {
                                 state.mark_renamed(&space_id, &provider, &label);
@@ -935,6 +1161,33 @@ fn spawn_worker() -> Sender<Msg> {
                                 if label_warned.insert((space_id.clone(), provider.clone())) {
                                     eprintln!(
                                         "space: warning: can't rename {space_id} on {provider}: {e:#}"
+                                    );
+                                }
+                            }
+                        },
+                        Action::RenameTab {
+                            provider,
+                            space_id,
+                            tab,
+                            label,
+                            tokens,
+                        } => match by_name(&provider)
+                            .and_then(|p| p.tab_rename(&space_id, tab, label.as_deref(), &tokens))
+                        {
+                            Ok(()) => {
+                                state.mark_tab_renamed(
+                                    &space_id,
+                                    &provider,
+                                    tab,
+                                    label.as_deref(),
+                                    &tokens,
+                                );
+                                tab_warned.remove(&(space_id, provider, tab));
+                            }
+                            Err(e) => {
+                                if tab_warned.insert((space_id.clone(), provider.clone(), tab)) {
+                                    eprintln!(
+                                        "space: warning: can't rename tab {tab} of {space_id} on {provider}: {e:#}"
                                     );
                                 }
                             }
@@ -950,24 +1203,44 @@ fn spawn_worker() -> Sender<Msg> {
                             }
                         }
                         Action::Place { handle, placement } => {
-                            commands::place_handles(&[handle], &placement);
+                            let req = PlaceRequest {
+                                token: handle.token.clone(),
+                                placement: placement.clone(),
+                            };
+                            match by_name(&handle.provider).and_then(|p| p.place(&req)) {
+                                Ok(()) => {
+                                    state.mark_placed(&handle, &placement);
+                                    place_warned.remove(&handle);
+                                }
+                                Err(e) => {
+                                    state.mark_place_failed(&handle, Instant::now());
+                                    if place_warned.insert(handle.clone()) {
+                                        eprintln!(
+                                            "space: warning: can't place {} on {}: {e:#}",
+                                            handle.token, handle.provider
+                                        );
+                                    }
+                                }
+                            }
                         }
                         Action::Adopt { provider, item } => {
                             let recent = state.recent_places();
+                            let handle = Handle {
+                                provider: provider.clone(),
+                                token: item.token.clone(),
+                            };
                             match commands::adopt_item(&provider, &item, &recent) {
                                 Ok((space_id, tab)) => {
-                                    state.record_adopted(
-                                        Handle {
-                                            provider,
-                                            token: item.token,
-                                        },
-                                        space_id,
-                                        tab,
-                                        Instant::now(),
-                                    );
+                                    adopt_warned.remove(&handle);
+                                    state.record_adopted(handle, space_id, tab, Instant::now());
                                 }
                                 Err(e) => {
-                                    eprintln!("space: warning: can't adopt session item: {e:#}");
+                                    state.mark_adopt_failed(handle.clone(), Instant::now());
+                                    if adopt_warned.insert(handle) {
+                                        eprintln!(
+                                            "space: warning: can't adopt session item: {e:#}"
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1171,6 +1444,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    type SpaceSpec<'a> = (&'a str, &'a str, &'a [(u8, &'a str)]);
+
     fn handle(provider: &str, token: &str) -> Handle {
         Handle {
             provider: provider.into(),
@@ -1197,9 +1472,9 @@ mod tests {
         }
     }
 
-    fn desktop_with(
+    fn desktop_full(
         provider: &str,
-        spaces: &[(&str, &str)],
+        spaces: &[SpaceSpec<'_>],
         items: &[(&str, u8, Handle, bool)],
         paused: bool,
     ) -> Desktop {
@@ -1207,12 +1482,12 @@ mod tests {
             provider: provider.into(),
             spaces: spaces
                 .iter()
-                .map(|(id, label)| {
+                .map(|(id, label, tabs)| {
                     (
                         (*id).to_string(),
                         SpaceInfo {
                             label: (*label).to_string(),
-                            tabs: BTreeMap::new(),
+                            tabs: tabs.iter().map(|(k, v)| (*k, (*v).to_string())).collect(),
                         },
                     )
                 })
@@ -1234,6 +1509,19 @@ mod tests {
         }
     }
 
+    fn desktop_with(
+        provider: &str,
+        spaces: &[(&str, &str)],
+        items: &[(&str, u8, Handle, bool)],
+        paused: bool,
+    ) -> Desktop {
+        let s: Vec<_> = spaces
+            .iter()
+            .map(|(id, label)| (*id, *label, &[][..]))
+            .collect();
+        desktop_full(provider, &s, items, paused)
+    }
+
     fn desktop(
         provider: &str,
         spaces: &[(&str, &str)],
@@ -1247,8 +1535,8 @@ mod tests {
         desktop_with(provider, spaces, &with_close, paused)
     }
 
-    /// Runs `step`, acknowledging any `RenameSpace` actions and returning the
-    /// remaining lifecycle actions so non-label tests stay focused.
+    /// Runs `step`, acknowledging `RenameSpace`, `RenameTab`, and `Place` so
+    /// non-label tests stay focused on lifecycle transitions.
     fn step_lifecycle(
         state: &mut State,
         now: Instant,
@@ -1257,15 +1545,25 @@ mod tests {
     ) -> Vec<Action> {
         let mut out = Vec::new();
         for action in state.step(now, has_opening, is_pending) {
-            if let Action::RenameSpace {
-                provider,
-                space_id,
-                label,
-            } = action
-            {
-                state.mark_renamed(&space_id, &provider, &label);
-            } else {
-                out.push(action);
+            match action {
+                Action::RenameSpace {
+                    provider,
+                    space_id,
+                    label,
+                    ..
+                } => state.mark_renamed(&space_id, &provider, &label),
+                Action::RenameTab {
+                    provider,
+                    space_id,
+                    tab,
+                    label,
+                    tokens,
+                } => state.mark_tab_renamed(&space_id, &provider, tab, label.as_deref(), &tokens),
+                Action::Place { handle, placement } => {
+                    state.mark_placed(&handle, &placement);
+                    out.push(Action::Place { handle, placement });
+                }
+                other => out.push(other),
             }
         }
         out
@@ -1278,7 +1576,6 @@ mod tests {
         let mut state = State::new(Timings::default());
         let h1 = handle("alpha", "tok:1");
 
-        // Live on both desktop and provider.
         state.observe_desktop(
             desktop("alpha", &[("s1", "demo")], &[("s1", 1, h1.clone())], false),
             at(0),
@@ -1289,10 +1586,8 @@ mod tests {
         );
         assert!(step_lifecycle(&mut state, at(0), false, |_| false).is_empty());
 
-        // Window closes on desktop (e.g. SIGKILL so fast path didn't run).
         state.observe_desktop(desktop("alpha", &[], &[], false), at(1));
 
-        // During grace window must NOT re-adopt or reap early.
         for sec in [2, 5, 10] {
             assert!(
                 step_lifecycle(&mut state, at(sec), false, |_| false).is_empty(),
@@ -1300,13 +1595,11 @@ mod tests {
             );
         }
 
-        // At 11s (10s after close), reconciler emits Close.
         assert_eq!(
             step_lifecycle(&mut state, at(11), false, |_| false),
-            vec![Action::Close(h1.clone())]
+            vec![Action::Close(h1)]
         );
 
-        // Once provider emits Down, closing entry clears cleanly.
         state.observe_event(
             "alpha",
             WatchEvent::Down {
@@ -1324,12 +1617,7 @@ mod tests {
         let h1 = handle("alpha", "tok:1");
 
         state.observe_desktop(
-            desktop_with(
-                "alpha",
-                &[("s1", "demo")],
-                &[("s1", 1, h1.clone(), false)],
-                false,
-            ),
+            desktop_with("alpha", &[("s1", "demo")], &[("s1", 1, h1, false)], false),
             at(0),
         );
         state.observe_event(
@@ -1338,11 +1626,8 @@ mod tests {
         );
         assert!(step_lifecycle(&mut state, at(0), false, |_| false).is_empty());
 
-        // User detaches (e.g. `Ctrl+\` on manual `space attach` or detach-mode
-        // provider): window disappears while provider item remains alive.
         state.observe_desktop(desktop("alpha", &[], &[], false), at(1));
 
-        // Must never reap and must not bounce into re-adoption.
         assert_eq!(state.next_deadline(at(1), false), None);
         for sec in [2, 11, 60] {
             assert!(
@@ -1351,8 +1636,6 @@ mod tests {
             );
         }
 
-        // Once the provider item actually ends (`Down`), a later reuse (`Up`)
-        // adopts normally.
         state.observe_event(
             "alpha",
             WatchEvent::Down {
@@ -1374,13 +1657,11 @@ mod tests {
         let h1 = handle("alpha", "tok:1");
         let h_gone = handle("alpha", "tok:gone");
 
-        // Persist two detached handles, simulating `space watch` exiting.
         let mut persisted = BTreeSet::new();
         persisted.insert(h1.clone());
         persisted.insert(h_gone);
         save_detached(&path, &persisted).unwrap();
 
-        // Fresh `State` after `space watch` restarts loads them back.
         let mut state = State::new(Timings::default());
         state.set_detached(load_detached(&path));
         state.observe_desktop(desktop("alpha", &[], &[], false), t0);
@@ -1391,18 +1672,15 @@ mod tests {
         state.observe_event("alpha", WatchEvent::Up(bg));
         state.observe_event("alpha", WatchEvent::Ready);
 
-        // Neither the persisted detached handle nor the provider-marked
-        // `detached: true` item is adopted, and `tok:gone` is pruned on Ready.
         assert!(step_lifecycle(&mut state, t0, false, |_| false).is_empty());
         assert_eq!(state.detached(), &BTreeSet::from([h1]));
 
-        // Saving an empty detached set removes the file cleanly.
         save_detached(&path, &BTreeSet::new()).unwrap();
         assert!(!path.exists());
     }
 
     #[test]
-    fn syncs_space_labels_per_provider_retries_and_pauses_on_restore() {
+    fn syncs_space_and_tab_labels_per_provider_retries_and_pauses_on_restore() {
         let t0 = Instant::now();
         let at = |s| t0 + Duration::from_secs(s);
         let mut state = State::new(Timings::default());
@@ -1411,22 +1689,22 @@ mod tests {
 
         // One space backed by two providers; paused during restore emits nothing.
         state.observe_desktop(
-            desktop(
+            desktop_full(
                 "alpha",
-                &[("s1", "web")],
-                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                &[("s1", "web", &[(1, "editor")])],
+                &[("s1", 1, a.clone(), true), ("s1", 1, b.clone(), true)],
                 true,
             ),
             at(0),
         );
         assert!(state.step(at(0), false, |_| false).is_empty());
 
-        // Unpausing pushes to both providers.
+        // Unpausing pushes both space and tab labels with live tokens.
         state.observe_desktop(
-            desktop(
+            desktop_full(
                 "alpha",
-                &[("s1", "web")],
-                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                &[("s1", "web", &[(1, "editor")])],
+                &[("s1", 1, a.clone(), true), ("s1", 1, b.clone(), true)],
                 false,
             ),
             at(1),
@@ -1438,17 +1716,35 @@ mod tests {
                     provider: "alpha".into(),
                     space_id: "s1".into(),
                     label: "web".into(),
+                    tokens: vec!["tok:1".into()],
                 },
                 Action::RenameSpace {
                     provider: "beta".into(),
                     space_id: "s1".into(),
                     label: "web".into(),
+                    tokens: vec!["tok:2".into()],
+                },
+                Action::RenameTab {
+                    provider: "alpha".into(),
+                    space_id: "s1".into(),
+                    tab: 1,
+                    label: Some("editor".into()),
+                    tokens: vec!["tok:1".into()],
+                },
+                Action::RenameTab {
+                    provider: "beta".into(),
+                    space_id: "s1".into(),
+                    tab: 1,
+                    label: Some("editor".into()),
+                    tokens: vec!["tok:2".into()],
                 },
             ]
         );
 
         // `alpha` succeeds, `beta` fails -> only `beta` retries after backoff.
         state.mark_renamed("s1", "alpha", "web");
+        state.mark_tab_renamed("s1", "alpha", 1, Some("editor"), &["tok:1".into()]);
+        state.mark_tab_renamed("s1", "beta", 1, Some("editor"), &["tok:2".into()]);
         assert!(state.step(at(2), false, |_| false).is_empty());
         assert_eq!(
             state.step(at(3), false, |_| false),
@@ -1456,33 +1752,63 @@ mod tests {
                 provider: "beta".into(),
                 space_id: "s1".into(),
                 label: "web".into(),
+                tokens: vec!["tok:2".into()],
             }]
         );
         state.mark_renamed("s1", "beta", "web");
         assert!(state.step(at(10), false, |_| false).is_empty());
 
-        // Changing label pushes immediately to both providers again.
+        // Renumbering the named tab (tab 1 -> tab 2) does NOT re-send tab_rename.
         state.observe_desktop(
-            desktop(
+            desktop_full(
                 "alpha",
-                &[("s1", "api")],
-                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                &[("s1", "web", &[(2, "editor")])],
+                &[("s1", 2, a.clone(), true), ("s1", 2, b.clone(), true)],
                 false,
             ),
             at(11),
         );
+        assert!(state.step(at(11), false, |_| false).is_empty());
+
+        // Clearing the tab name sends `RenameTab { label: None }`, and renaming
+        // the space pushes immediately to both providers.
+        state.observe_desktop(
+            desktop_full(
+                "alpha",
+                &[("s1", "api", &[])],
+                &[("s1", 2, a, true), ("s1", 2, b, true)],
+                false,
+            ),
+            at(12),
+        );
         assert_eq!(
-            state.step(at(11), false, |_| false),
+            state.step(at(12), false, |_| false),
             vec![
                 Action::RenameSpace {
                     provider: "alpha".into(),
                     space_id: "s1".into(),
                     label: "api".into(),
+                    tokens: vec!["tok:1".into()],
                 },
                 Action::RenameSpace {
                     provider: "beta".into(),
                     space_id: "s1".into(),
                     label: "api".into(),
+                    tokens: vec!["tok:2".into()],
+                },
+                Action::RenameTab {
+                    provider: "alpha".into(),
+                    space_id: "s1".into(),
+                    tab: 2,
+                    label: None,
+                    tokens: vec!["tok:1".into()],
+                },
+                Action::RenameTab {
+                    provider: "beta".into(),
+                    space_id: "s1".into(),
+                    tab: 2,
+                    label: None,
+                    tokens: vec!["tok:2".into()],
                 },
             ]
         );
@@ -1499,10 +1825,8 @@ mod tests {
         state.observe_event("beta", WatchEvent::Up(remote.clone()));
         state.observe_event("beta", WatchEvent::Up(launching));
 
-        // While an `open` RPC is in flight, adoption waits.
         assert!(state.step(t0, true, |_| false).is_empty());
 
-        // Once `open` finishes, `t8` is marked pending so only `t7` adopts immediately.
         let actions = state.step(t0, false, |t| t.token == "t8");
         assert_eq!(
             actions,
@@ -1514,7 +1838,7 @@ mod tests {
     }
 
     #[test]
-    fn syncs_desktop_drag_after_settle() {
+    fn syncs_desktop_move_after_settle_and_retries_on_failure() {
         let t0 = Instant::now();
         let mut state = State::new(Timings::default());
         let h1 = handle("alpha", "tok:1");
@@ -1543,10 +1867,27 @@ mod tests {
             })
             .is_empty()
         );
+
+        // First attempt at 300ms fails -> retries after backoff instead of dropping.
+        let first = state.step(t0 + Duration::from_millis(300), false, |_| false);
+        assert!(
+            first
+                .iter()
+                .any(|a| matches!(a, Action::Place { handle, .. } if handle == &h1))
+        );
+        state.mark_place_failed(&h1, t0 + Duration::from_millis(300));
+
+        assert!(
+            state
+                .step(t0 + Duration::from_millis(1000), false, |_| false)
+                .iter()
+                .all(|a| !matches!(a, Action::Place { .. }))
+        );
+        let retry = step_lifecycle(&mut state, t0 + Duration::from_millis(2400), false, |_| {
+            false
+        });
         assert_eq!(
-            step_lifecycle(&mut state, t0 + Duration::from_millis(300), false, |_| {
-                false
-            }),
+            retry,
             vec![Action::Place {
                 handle: h1,
                 placement: Placement {
@@ -1557,6 +1898,12 @@ mod tests {
                     tab_peers: Vec::new(),
                 },
             }]
+        );
+        assert!(
+            step_lifecycle(&mut state, t0 + Duration::from_millis(5000), false, |_| {
+                false
+            })
+            .is_empty()
         );
     }
 
@@ -1569,23 +1916,21 @@ mod tests {
         let h3 = handle("alpha", "tok:3");
         let h4 = handle("alpha", "tok:4");
 
-        // Tab 1: {h1}, Tab 2: {h2}, Tab 3: {h3, h4}.
         state.observe_desktop(
             desktop(
                 "alpha",
                 &[("s1", "demo")],
                 &[
-                    ("s1", 1, h1.clone()),
+                    ("s1", 1, h1),
                     ("s1", 2, h2.clone()),
                     ("s1", 3, h3.clone()),
-                    ("s1", 3, h4.clone()),
+                    ("s1", 3, h4),
                 ],
                 false,
             ),
             t0,
         );
 
-        // Tab 1 closes and `space renumber` shifts tab 2 -> 1 and tab 3 -> 2.
         state.observe_desktop(
             desktop(
                 "alpha",
@@ -1593,7 +1938,7 @@ mod tests {
                 &[
                     ("s1", 1, h2.clone()),
                     ("s1", 2, h3.clone()),
-                    ("s1", 2, h4.clone()),
+                    ("s1", 2, handle("alpha", "tok:4")),
                 ],
                 false,
             ),
@@ -1607,7 +1952,6 @@ mod tests {
             "renumbering must not emit Place"
         );
 
-        // `space tab reorder` swaps tab 1 and tab 2.
         state.observe_desktop(
             desktop(
                 "alpha",
@@ -1615,7 +1959,7 @@ mod tests {
                 &[
                     ("s1", 2, h2.clone()),
                     ("s1", 1, h3.clone()),
-                    ("s1", 1, h4.clone()),
+                    ("s1", 1, handle("alpha", "tok:4")),
                 ],
                 false,
             ),
@@ -1629,12 +1973,11 @@ mod tests {
             "tab reorder must not emit Place"
         );
 
-        // Closing one pane (`h4`) of a split leaves `h3` on the same tab: no Place.
         state.observe_desktop(
             desktop(
                 "alpha",
                 &[("s1", "demo")],
-                &[("s1", 2, h2.clone()), ("s1", 1, h3.clone())],
+                &[("s1", 2, h2), ("s1", 1, h3)],
                 false,
             ),
             t0 + Duration::from_millis(810),
@@ -1655,7 +1998,6 @@ mod tests {
         let a = handle("alpha", "tok:a");
         let b = handle("alpha", "tok:b");
 
-        // Start with {a, b} split on tab 1.
         state.observe_desktop(
             desktop(
                 "alpha",
@@ -1666,7 +2008,6 @@ mod tests {
             t0,
         );
 
-        // Move `b` onto its own tab 2: ONLY `b` should fire Place (with empty tab_peers).
         state.observe_desktop(
             desktop(
                 "alpha",
@@ -1692,12 +2033,11 @@ mod tests {
             }]
         );
 
-        // Move `b` back onto tab 1 alongside `a`: ONLY `b` fires Place (with tab_peers = ["tok:a"]).
         state.observe_desktop(
             desktop(
                 "alpha",
                 &[("s1", "demo")],
-                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                &[("s1", 1, a), ("s1", 1, b.clone())],
                 false,
             ),
             t0 + Duration::from_millis(310),
@@ -1726,11 +2066,9 @@ mod tests {
         state.observe_desktop(desktop("beta", &[], &[], false), t0);
 
         state.begin_watch("beta");
-        // Provider sends asymmetric peer link during initial burst.
         state.observe_event("beta", WatchEvent::Up(live_item("t1", None, None, &[])));
         state.observe_event("beta", WatchEvent::Up(live_item("t2", None, None, &["t1"])));
 
-        // Must wait for Ready so the full split group is known before adopting `t1`.
         assert!(state.step(t0, false, |_| false).is_empty());
 
         state.observe_event("beta", WatchEvent::Ready);
@@ -1757,7 +2095,6 @@ mod tests {
         let mut state = State::new(Timings::default());
         let h1 = handle("alpha", "tok:1");
 
-        // Provider without `watch` (or before `Down` arrives).
         state.observe_desktop(
             desktop("local", &[("s1", "demo")], &[("s1", 1, h1.clone())], false),
             at(0),
@@ -1768,14 +2105,11 @@ mod tests {
         );
         state.observe_desktop(desktop("local", &[], &[], false), at(1));
 
-        // After close grace, reconciler reaps once.
         assert_eq!(
             state.step(at(11), false, |_| false),
             vec![Action::Close(h1.clone())]
         );
 
-        // Once close succeeds, it must neither reap again nor re-adopt before
-        // Down arrives, and the provider is no longer active.
         state.mark_closed(&h1);
         assert!(state.active_providers().is_empty());
         assert!(state.step(at(12), false, |_| false).is_empty());
@@ -1797,12 +2131,10 @@ mod tests {
         );
         state.observe_event("alpha", WatchEvent::Ready);
         state.observe_desktop(
-            desktop("alpha", &[("s1", "demo")], &[("s1", 1, h1.clone())], false),
+            desktop("alpha", &[("s1", "demo")], &[("s1", 1, h1)], false),
             at(0),
         );
 
-        // Fast path (`space close` / `space tab close` / `--close-on-hangup`)
-        // emits Down before Hyprland's window-close event settles.
         state.observe_event(
             "alpha",
             WatchEvent::Down {
@@ -1823,8 +2155,6 @@ mod tests {
         assert!(b.waiting(t0 + Duration::from_secs(1)));
         assert!(!b.waiting(t0 + RETRY_MIN));
 
-        // Clearing `until` on spawn keeps `delay` intact if the child exits
-        // before emitting any event.
         b.until = None;
         assert!(!b.waiting(t0));
 

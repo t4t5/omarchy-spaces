@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use space_session::{
     AliveRequest, CloseRequest, Handle, ListedItem, OpenRequest, OpenResponse, PROTOCOL_VERSION,
-    PlaceRequest, RpcRequest, RpcResponse, SpaceCloseRequest, SpaceRenameRequest, TabRenameRequest,
+    PlaceRequest, RpcRequest, RpcResponse, SpaceRenameRequest, TabRenameRequest,
 };
 
 use super::Opened;
@@ -101,12 +101,18 @@ impl ExternalProvider {
         .unwrap_or(false)
     }
 
-    pub fn space_rename(&self, space_id: &str, label: Option<&str>) -> Result<()> {
+    pub fn space_rename(
+        &self,
+        space_id: &str,
+        label: Option<&str>,
+        tokens: &[String],
+    ) -> Result<()> {
         match self.rpc::<_, Value>(
             "space_rename",
             &SpaceRenameRequest {
                 space_id: space_id.to_string(),
                 label: label.map(String::from),
+                tokens: tokens.to_vec(),
             },
         ) {
             Ok(_) => Ok(()),
@@ -128,20 +134,6 @@ impl ExternalProvider {
                 space_id: space_id.to_string(),
                 tab,
                 label: label.map(String::from),
-                tokens: tokens.to_vec(),
-            },
-        ) {
-            Ok(_) => Ok(()),
-            Err(e) if is_unknown_method(&e) => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn space_close(&self, space_id: &str, tokens: &[String]) -> Result<()> {
-        match self.rpc::<_, Value>(
-            "space_close",
-            &SpaceCloseRequest {
-                space_id: space_id.to_string(),
                 tokens: tokens.to_vec(),
             },
         ) {

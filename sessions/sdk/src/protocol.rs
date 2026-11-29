@@ -125,6 +125,9 @@ pub struct SpaceRenameRequest {
     pub space_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Opaque tokens of this provider's live items currently in `space_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<String>,
 }
 
 /// Inputs for `tab_rename`.
@@ -139,16 +142,8 @@ pub struct TabRenameRequest {
     pub tokens: Vec<String>,
 }
 
-/// Inputs for `space_close`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpaceCloseRequest {
-    pub space_id: String,
-    /// Opaque tokens of this provider's live items currently in `space_id`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tokens: Vec<String>,
-}
-
-/// Inputs for `close`: closing one live item on the provider.
+/// Inputs for `close`: closing one live item on the provider (and its
+/// container if that was its last item).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseRequest {
     pub token: String,

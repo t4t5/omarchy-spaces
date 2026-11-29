@@ -11,8 +11,8 @@ use serde::Serialize;
 use super::space::{neighbour, switch};
 use super::{
     SpaceTarget, focus, focus_with, forget, fresh_key, hold_tabs, live_selector, moved,
-    open_session_terminal, open_terminal_then, place_handles, remember, resolve_dir,
-    session_selector, session_workspace, take_turn, target_space,
+    open_session_terminal, open_terminal_then, remember, resolve_dir, session_selector,
+    session_workspace, take_turn, target_space,
 };
 use crate::context;
 use crate::hypr::{self, Hypr};
@@ -581,30 +581,6 @@ pub fn rename_tab(tab: Option<String>, new_name: String) -> Result<()> {
         None => tabs.remove(&key),
     };
     store.save()?;
-    drop(store);
-
-    if let Some((_, live)) = seen.as_ref()
-        && let Some(list) = live.terminals.get(&id)
-    {
-        let mut by_provider: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for t in list.iter().filter(|t| t.tab == key) {
-            if let Some(att) = t.shell.attached.as_ref()
-                && att.provider != "local"
-            {
-                by_provider
-                    .entry(att.provider.clone())
-                    .or_default()
-                    .push(att.token.clone());
-            }
-        }
-        for (prov_name, tokens) in by_provider {
-            if let Err(e) = crate::provider::by_name(&prov_name)
-                .and_then(|p| p.tab_rename(&id, key, new_name.as_deref(), &tokens))
-            {
-                eprintln!("space: warning: {e:#}");
-            }
-        }
-    }
 
     match (new_name, id == HOME) {
         (Some(new_name), _) => println!("Named tab {slot} '{new_name}'"),
@@ -632,24 +608,9 @@ pub fn close_tab(tab: Option<String>) -> Result<()> {
         .filter(|c| on_tab(c.workspace.id, &c.workspace.name))
         .map(|c| c.address)
         .collect();
-    let attached: Vec<crate::provider::Handle> = seen
-        .as_ref()
-        .and_then(|(_, live)| live.terminals.get(&id))
-        .into_iter()
-        .flatten()
-        .filter(|t| windows.iter().any(|addr| addr == &t.address))
-        .filter_map(|t| t.shell.attached.clone())
-        .collect();
 
     if on_tab(active.id, &active.name) {
         leave_tab(&hypr, &id, key, &active, true)?;
-    }
-    for handle in &attached {
-        if let Err(e) =
-            crate::provider::by_name(&handle.provider).and_then(|p| p.close(&handle.token))
-        {
-            eprintln!("space: warning: {e:#}");
-        }
     }
     for address in &windows {
         hypr.dispatch(&hypr::close_window(address))?;
@@ -722,14 +683,6 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
     if windows.is_empty() {
         bail!("nothing is open on tab {slot}");
     }
-    let moved_handles: Vec<crate::provider::Handle> = seen
-        .as_ref()
-        .and_then(|(_, live)| live.terminals.get(&id))
-        .into_iter()
-        .flatten()
-        .filter(|t| windows.iter().any(|w| w.address == t.address))
-        .filter_map(|t| t.shell.attached.clone())
-        .collect();
     let workspaces = hypr.workspaces()?;
     // It stays on the monitor it's on.
     let from = workspaces
@@ -774,22 +727,6 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
     went?;
 
     let row = rows.iter().find(|r| r.id == id);
-    let tab_label = row.and_then(|r| r.tabs.get(&key)).cloned();
-    place_handles(
-        &moved_handles,
-        &crate::provider::Placement {
-            space_id: to.clone(),
-            space_label: if label.is_empty() {
-                to.clone()
-            } else {
-                label.to_string()
-            },
-            tab: Some(to_key),
-            tab_label,
-            tab_peers: Vec::new(),
-        },
-    );
-
     if let Some(name) = row.and_then(|r| r.tabs.get(&key)) {
         let mut store = Store::lock(&paths::state_dir())?;
         if let Some(entry) = store.spaces.get_mut(&id) {

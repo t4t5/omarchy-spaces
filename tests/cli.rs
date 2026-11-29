@@ -5250,7 +5250,7 @@ def cmd_rpc():
     elif method == "list":
         items = [{{"token": t, "label": f"Label {{t}}"}} for t in read_alive()]
         print(json.dumps({{"ok": True, "result": items}}))
-    elif method in ("space_rename", "tab_rename", "space_close", "close", "place"):
+    elif method in ("space_rename", "tab_rename", "close", "place"):
         print(json.dumps({{"ok": True, "result": {{}}}}))
     else:
         print(json.dumps({{"ok": False, "error": f"unknown RPC method '{{method}}'"}}))
@@ -5343,8 +5343,9 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     let w1 = env.newest_window();
     env.cd(&w1, &app);
     env.set_attached(&w1, &json!({"provider": "mock", "token": "tok:1"}));
+    env.ok(&["tab", "rename", "Main"]);
 
-    // 2. `space terminal` in the same tab passes `tab_peers` of the attached terminal.
+    // 2. `space terminal` in the same tab passes `tab_peers` and `tab_label`.
     env.ok(&["terminal"]);
     let ran = env.ran(2);
     assert!(
@@ -5363,6 +5364,7 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     );
     assert_eq!(log[1]["method"], "open");
     assert_eq!(log[1]["params"]["space_id"], "s1");
+    assert_eq!(log[1]["params"]["tab_label"], "Main");
     assert_eq!(log[1]["params"]["tab_peers"], json!(["tok:1"]));
 
     // 3. `space tab new` starts a fresh tab with empty `tab_peers`.
@@ -5377,11 +5379,10 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     env.cd(&w3, &app);
     env.set_attached(&w3, &json!({"provider": "mock", "token": "tok:3"}));
 
-    // 4. `space rename` and `space tab rename` forward to the provider.
+    // 4. Rename, move, and close commands never block on synchronous provider RPCs
+    //    (the reconciler in `space watch` is the sole writer for those).
     env.ok(&["rename", "Workspace"]);
     env.ok(&["tab", "rename", "Logs"]);
-
-    // 5. `space window tab` and `space window send` call `place` with destination context.
     env.ok(&["window", "tab", "1"]);
     env.ok(&["new", other.to_str().unwrap()]);
     let _ = env.ran(4);
@@ -5390,7 +5391,7 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     env.set_attached(&w4, &json!({"provider": "mock", "token": "tok:4"}));
     env.ok(&["window", "send", "Workspace"]);
 
-    // 6. `space window ls --json` and `space ls --json` expose the attached session handle.
+    // 5. `space window ls --json` and `space ls --json` expose the attached session handle.
     let win_list: Value = serde_json::from_str(&env.ok(&["window", "ls", "--json"])).unwrap();
     let w1_item = win_list["windows"]
         .as_array()
@@ -5417,7 +5418,6 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
         "expected session handle in space ls --json: {s1_row:#?}"
     );
 
-    // 7. `space tab close` closes the attached terminals on that tab, and `space close` tears down the remaining space with its tokens.
     env.ok(&["tab", "new"]);
     let _ = env.ran(5);
     let w5 = env.newest_window();
@@ -5428,62 +5428,18 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
 
     let log = read_rpc_log(&prov_dir);
     assert!(
-        log.iter().any(|r| {
-            r["method"] == "space_rename"
-                && r["params"]["space_id"] == "s1"
-                && r["params"]["label"] == "Workspace"
-        }),
-        "expected space_rename RPC: {log:#?}"
-    );
-    assert!(
-        log.iter().any(|r| {
-            r["method"] == "tab_rename"
-                && r["params"]["space_id"] == "s1"
-                && r["params"]["label"] == "Logs"
-                && r["params"]["tokens"] == json!(["tok:3"])
-        }),
-        "expected tab_rename RPC: {log:#?}"
-    );
-    assert!(
-        log.iter().any(|r| {
-            r["method"] == "place"
-                && r["params"]["token"] == "tok:3"
-                && r["params"]["space_id"] == "s1"
-                && r["params"]["tab"] == 1
-                && r["params"]["tab_peers"] == json!(["tok:1"])
-        }),
-        "expected window-to-tab place RPC: {log:#?}"
-    );
-    assert!(
-        log.iter().any(|r| {
-            r["method"] == "place"
-                && r["params"]["token"] == "tok:4"
-                && r["params"]["space_id"] == "s1"
-        }),
-        "expected window-send place RPC: {log:#?}"
-    );
-    assert!(
-        log.iter()
-            .any(|r| r["method"] == "close" && r["params"]["token"] == "tok:1"),
-        "expected close RPC on tab close: {log:#?}"
-    );
-    assert!(
-        log.iter().any(|r| {
-            r["method"] == "space_close"
-                && r["params"]["space_id"] == "s1"
-                && r["params"]["tokens"] == json!(["tok:5"])
-        }),
-        "expected space_close RPC with remaining tokens: {log:#?}"
+        log.iter().all(|r| r["method"] == "open"),
+        "commands other than open must not invoke provider RPCs synchronously: {log:#?}"
     );
 
-    // 7. `space attach --list` and `space attach <token>` delegate cleanly.
+    // 6. `space attach --list` and `space attach <token>` delegate cleanly.
     assert_eq!(env.ok(&["attach", "--list"]), "tok:1\tLabel tok:1\n");
     assert_eq!(
         env.ok(&["attach", "--provider", "mock", "tok:1"]),
         "attached:tok:1\n"
     );
 
-    // 8. When the provider fails, Spaces warns and falls back to a local shell.
+    // 7. When the provider fails, Spaces warns and falls back to a local shell.
     fs::write(prov_dir.join("fail_open"), "1").unwrap();
     let out = env
         .command(&["new", app.to_str().unwrap()])
@@ -5622,17 +5578,26 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
     std::io::BufRead::read_line(&mut reader, &mut first_line).unwrap();
     assert!(!first_line.trim().is_empty());
 
-    // 1. Changing folder in an attached space syncs the new space label to the provider.
+    // 1. Changing folder and tab name in an attached space syncs via `space_rename` and `tab_rename`.
     env.cd(&w1, &beta);
+    env.ok(&["tab", "rename", "Logs"]);
     wait_for_rpc(&prov_dir, |log| {
-        log.iter().any(|r| {
+        let space_ok = log.iter().any(|r| {
             r["method"] == "space_rename"
                 && r["params"]["space_id"] == "s1"
                 && r["params"]["label"] == "beta"
-        })
+                && r["params"]["tokens"] == json!(["tok:existing"])
+        });
+        let tab_ok = log.iter().any(|r| {
+            r["method"] == "tab_rename"
+                && r["params"]["space_id"] == "s1"
+                && r["params"]["label"] == "Logs"
+                && r["params"]["tokens"] == json!(["tok:existing"])
+        });
+        space_ok && tab_ok
     });
 
-    // 2. A raw Hyprland move (bypassing `space window send`) syncs via `place` after settle.
+    // 2. A raw Hyprland move syncs via `place` after settle.
     env.move_window(&w1, "s2:1");
     env.event("movewindow>>1,s2:1");
     wait_for_rpc(&prov_dir, |log| {
@@ -5640,6 +5605,7 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
             r["method"] == "place"
                 && r["params"]["token"] == "tok:existing"
                 && r["params"]["space_id"] == "s2"
+                && r["params"]["tab_peers"] == json!(["tok:detached"])
         })
     });
 
