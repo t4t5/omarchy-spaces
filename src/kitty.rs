@@ -17,9 +17,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::Value;
+use space_session::status_rank;
 
 use crate::paths;
-use crate::status::{self, Input};
+use crate::status::Input;
 
 /// Escape-framed `ls` command in Kitty's remote-control wire protocol.
 const LS_REQUEST: &[u8] = b"\x1bP@kitty-cmd{\"cmd\":\"ls\",\"version\":[0,50,0]}\x1b\\";
@@ -113,6 +114,19 @@ impl Reader {
         }
         None
     }
+
+    #[cfg(test)]
+    pub fn insert_for_test(&mut self, kitty_pid: u32, shell_pid: u32, word: &'static str) {
+        let mut by_shell_pid = HashMap::new();
+        by_shell_pid.insert(shell_pid, word);
+        self.by_pid.insert(
+            kitty_pid,
+            Entry::Supported(ProcessStatus {
+                by_shell_pid,
+                any: Some(word),
+            }),
+        );
+    }
 }
 
 fn query_socket(path: &Path) -> Option<Entry> {
@@ -186,7 +200,7 @@ fn parse_ls(os_windows: &Value) -> Option<Entry> {
                     ps.by_shell_pid
                         .entry(pid)
                         .and_modify(|prev| {
-                            if status::rank(word) > status::rank(prev) {
+                            if status_rank(word) > status_rank(prev) {
                                 *prev = word;
                             }
                         })
@@ -194,7 +208,7 @@ fn parse_ls(os_windows: &Value) -> Option<Entry> {
                 }
                 if ps
                     .any
-                    .is_none_or(|prev| status::rank(word) > status::rank(prev))
+                    .is_none_or(|prev| status_rank(word) > status_rank(prev))
                 {
                     ps.any = Some(word);
                 }
@@ -219,7 +233,7 @@ fn pick_word(raw: &Value) -> Option<&'static str> {
         Value::Array(records) => records
             .iter()
             .filter_map(from_record)
-            .max_by_key(|word| status::rank(word)),
+            .max_by_key(|word| status_rank(word)),
         Value::Object(_) => from_record(raw),
         _ => None,
     }

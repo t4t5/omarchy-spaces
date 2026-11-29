@@ -9,9 +9,10 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 
 use super::{
-    focus_with, forget, fresh_space, moved, open_terminal_then, remember, resolve_dir, take_turn,
-    target_space,
+    focus_with, forget, fresh_space, moved, open_terminal_then, providers_for_space, remember,
+    resolve_dir, take_turn, target_space,
 };
+use crate::config::Config;
 use crate::context;
 use crate::folder::Folder;
 use crate::hypr::{self, Hypr};
@@ -20,6 +21,7 @@ use crate::live::{self, Row};
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
+use crate::provider::{self, OpenRequest};
 use crate::spaces::{self, Store};
 use crate::state::{self, Last};
 
@@ -64,7 +66,27 @@ pub fn new(opts: NewOptions) -> Result<()> {
     let id = fresh_space(&hypr, first, None)?;
     let workspace = name::workspace_name(&id, first);
     let env = [(context::SPACE_ID_ENV, id.as_str())];
-    let window = open_terminal_then(&hypr, &dir, &workspace, &env, &opts.command, || {
+    let space_label = custom_name
+        .clone()
+        .unwrap_or_else(|| Folder::here(&dir).checkout().name());
+    let provider_name = Config::load_or_default().sessions.provider;
+    let opened = provider::open_with_fallback(
+        &provider_name,
+        &OpenRequest {
+            space_id: id.clone(),
+            space_label,
+            tab: Some(first),
+            tab_label: None,
+            join_token: None,
+            dir: dir.clone(),
+            command: opts.command.clone(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        },
+    )?;
+    let window = open_terminal_then(&hypr, &dir, &workspace, &env, &opened, || {
         if opts.silent {
             Ok(())
         } else {
@@ -301,7 +323,21 @@ pub fn rename(target: Option<String>, new_name: String) -> Result<()> {
     let new_name = spaces::clean_name(&new_name)?;
 
     store.entry(&id).name = new_name.clone();
+    let fallback_label = store
+        .get(&id)
+        .and_then(|e| e.folder.as_ref())
+        .map(|f| f.checkout().name());
     store.save()?;
+    let effective_label = new_name
+        .as_deref()
+        .or(fallback_label.as_deref())
+        .or(Some(id.as_str()));
+    let live_ref = seen.as_ref().map(|(_, live)| live);
+    for prov in providers_for_space(live_ref, &id) {
+        if let Err(e) = prov.rename_space(&id, effective_label) {
+            eprintln!("space: warning: {e:#}");
+        }
+    }
     match new_name {
         Some(new_name) => println!("Named the space '{new_name}'"),
         None => println!("The space is called after its folder again"),
@@ -482,6 +518,11 @@ pub fn close(target: Option<String>) -> Result<()> {
             .unwrap_or(HOME)
             .to_string();
         switch(&hypr, &to)?;
+    }
+    for prov in providers_for_space(Some(&live), &id) {
+        if let Err(e) = prov.close_space(&id) {
+            eprintln!("space: warning: {e:#}");
+        }
     }
     for address in &windows {
         hypr.dispatch(&hypr::close_window(address))?;

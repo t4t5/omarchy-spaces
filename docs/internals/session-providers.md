@@ -1,0 +1,83 @@
+# Session provider protocol
+
+Spaces delegates persistent or remote terminal sessions to external executables named `space-session-<name>`. Core Spaces never learns any daemon's native model — it speaks only Spaces' own concepts (`space_id`, `space_label`, `tab`, `tab_label`, `dir`, `command`) plus one opaque `token` string per terminal window.
+
+## Lookup order
+
+When `[sessions] provider = "<name>"` is configured (or `--provider <name>` is passed to `space attach`), Spaces looks for an executable named `space-session-<name>` in:
+
+1. The directory containing the running `space` binary
+2. `$PATH`
+3. `~/.local/libexec/omarchy-spaces/` (overridable via `SPACES_LIBEXEC_DIR`)
+
+Provider names must be lowercase ASCII alphanumeric, `-`, or `_`. `local` is reserved for the built-in zero-daemon `space shell` provider.
+
+## Subcommands
+
+A provider executable implements up to three subcommands. Rust providers can use the `space-session` crate in `sessions/sdk/`, which provides the `Provider` trait, CLI dispatcher (`run_cli`), wire types, `attached/<pid>.json` helpers, and raw-TTY / signal self-pipe utilities.
+
+### `space-session-<name> rpc`
+
+Reads one JSON request line from stdin and prints one JSON response line to stdout:
+
+```json
+{"version": 1, "method": "open", "params": {...}}
+```
+
+```json
+{"ok": true, "result": {...}}
+{"ok": false, "error": "human-readable error"}
+```
+
+Methods:
+
+| Method | Required | Params | Result |
+|---|---|---|---|
+| `open` | Yes | `{ space_id, space_label, tab?, tab_label?, join_token?, dir, command, env }` | `{ token }` |
+| `alive` | Yes | `{ token }` | `bool` |
+| `rename_space` | Yes | `{ space_id, label? }` | `{}` |
+| `close_space` | Yes | `{ space_id }` | `{}` |
+| `list` | Yes | `{}` | `[{ token, label? }]` |
+| `rename_tab` | Optional | `{ space_id, tab, label?, tokens }` | `{}` |
+| `close_terminal` | Optional | `{ token }` | `{}` |
+| `place` | Optional | `{ token, space_id, space_label, tab?, tab_label?, join_token? }` | `{}` |
+
+Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`; Spaces treats that as a no-op.
+
+### `space-session-<name> attach [--close-on-hangup] [TOKEN]`
+
+Executed directly via `exec` by `space attach` so the provider owns the terminal TTY with no wrapper process.
+
+- When `--close-on-hangup` is set and the outer terminal window closes (`SIGHUP`/`SIGTERM`/TTY EOF), the provider should tear down the terminal if Hyprland is still running and the machine is not shutting down (`space_session::should_close_on_hangup()`), and detach otherwise so terminals survive Hyprland restarts and logouts.
+- While attached, the client writes ephemeral runtime state atomically to `$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json` and removes it on exit:
+
+```json
+{
+  "version": 1,
+  "pid": 12345,
+  "started": "987654",
+  "terminal": { "provider": "myprovider", "token": "tok:1" },
+  "child_pid": 23456,
+  "foreground_pid": 23457,
+  "folder": "/home/user/project",
+  "program": "claude",
+  "status": "working",
+  "status_rev": 4
+}
+```
+
+`started` is field 22 (start time in clock ticks) of `/proc/<pid>/stat`, preventing recycled PIDs from reading stale state. `status` accepts normalized Spaces status words (`working`, `waiting`, `done`, `idle`); bumping `status_rev` lets repeated `done` reports start a new unseen turn.
+
+### `space-session-<name> watch` (optional)
+
+A long-lived process supervised by the primary `space watch` whenever the provider is configured or has attached windows. Prints one JSON event per line to stdout:
+
+```json
+{"event": "terminal_up", "token": "tok:1", "space_id": "s1", "same_space_as": null, "same_tab_as": null, "space_label": "demo", "tab_label": null, "dir": "/home/user/demo"}
+{"event": "terminal_down", "token": "tok:1"}
+{"event": "ready"}
+```
+
+- Emit `terminal_up` for every currently live terminal on connect, followed by `ready`, then stream incremental `terminal_up` and `terminal_down` events.
+- If a provider does not support `watch`, exit with an error containing `watch is not supported` or `unknown command 'watch'`; Spaces disables inbound adoption for that provider without retrying.
+- When `space watch` stops supervising a provider, it sends `SIGTERM` before `SIGKILL` so `watch` can disconnect cleanly from its daemon.

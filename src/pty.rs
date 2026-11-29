@@ -15,9 +15,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
 
 use anyhow::{Context, Result};
+use space_session::{RawGuard, WinchPipe, status_rank, write_all_fd};
 
 use crate::paths;
 use crate::status::{self, Input, Target};
@@ -39,19 +39,6 @@ const MAX_RECORDS: usize = 256;
 /// stop reading from the opposite fd until the queue drains via `POLLOUT`.
 const MAX_QUEUE: usize = 64 * 1024;
 
-/// Write end of the `SIGWINCH` self-pipe (-1 when not installed).
-static WINCH_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_sigwinch(_: libc::c_int) {
-    let fd = WINCH_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-}
-
 /// Returns whether stdin and stdout are both interactive TTYs and we aren't
 /// already inside a `space shell` PTY proxy.
 pub fn should_proxy() -> bool {
@@ -59,81 +46,6 @@ pub fn should_proxy() -> bool {
         && unsafe {
             libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1
         }
-}
-
-/// Restores the outer terminal's termios attributes on drop.
-struct RawGuard {
-    orig: libc::termios,
-}
-
-impl RawGuard {
-    fn enter() -> io::Result<Self> {
-        let mut orig = unsafe { std::mem::zeroed::<libc::termios>() };
-        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut raw = orig;
-        unsafe { libc::cfmakeraw(&mut raw) };
-        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self { orig })
-    }
-}
-
-impl Drop for RawGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
-        }
-    }
-}
-
-/// Restores `WINCH_WRITE_FD` and closes the self-pipe on drop.
-struct WinchPipe {
-    read: OwnedFd,
-    _write: OwnedFd,
-}
-
-impl WinchPipe {
-    fn install() -> io::Result<Self> {
-        let mut fds = [-1; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        WINCH_WRITE_FD.store(write.as_raw_fd(), Ordering::Release);
-
-        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa.sa_sigaction = on_sigwinch as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART;
-        unsafe {
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
-        }
-        Ok(Self {
-            read,
-            _write: write,
-        })
-    }
-
-    fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let n =
-                unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
-    }
-}
-
-impl Drop for WinchPipe {
-    fn drop(&mut self) {
-        WINCH_WRITE_FD.store(-1, Ordering::Release);
-    }
 }
 
 /// Runs `command` inside a transparent PTY, sniffing OSC 7501 into
@@ -150,7 +62,7 @@ pub fn run(mut command: Command) -> Result<ExitStatus> {
             &mut master_fd,
             &mut slave_fd,
             std::ptr::null_mut(),
-            &raw_guard.orig as *const libc::termios as *mut libc::termios,
+            raw_guard.orig() as *const libc::termios as *mut libc::termios,
             if has_ws {
                 &mut ws
             } else {
@@ -236,7 +148,7 @@ pub fn run(mut command: Command) -> Result<ExitStatus> {
                 revents: 0,
             },
             libc::pollfd {
-                fd: winch.read.as_raw_fd(),
+                fd: winch.read_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -476,24 +388,6 @@ fn sync_winsize(master: RawFd) {
     }
 }
 
-fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
-    while !data.is_empty() {
-        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
-        if n > 0 {
-            data = &data[n as usize..];
-        } else if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        } else {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "short write"));
-        }
-    }
-    Ok(())
-}
-
 /// Incremental byte-stream scanner for OSC 7501 and OSC 133;A sequences.
 ///
 /// Only sequences starting with `ESC ] 7501;` or `ESC ] 133;` are buffered;
@@ -593,7 +487,7 @@ impl Osc7501Tracker {
         self.records
             .values()
             .copied()
-            .max_by_key(|word| status::rank(word))
+            .max_by_key(|word| status_rank(word))
     }
 
     fn flush_osc(&mut self, to_stdout: &mut Vec<u8>) {

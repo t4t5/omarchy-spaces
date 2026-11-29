@@ -4,7 +4,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand};
 
-use omarchy_spaces::{commands, events, name, shell, watch};
+use omarchy_spaces::{commands, events, name, provider, shell, watch};
 
 /// Spaces for Hyprland: a set of tabs for each thing you work on.
 #[derive(Parser)]
@@ -141,6 +141,22 @@ enum Cmd {
     /// the conversation that was in it.
     #[command(hide = true)]
     Shell,
+    /// Attach this terminal interactively to a terminal on a session provider
+    /// (`space-session-<name>`), or list live ones with `--list`.
+    Attach {
+        /// Session provider name (defaults to `[sessions] provider` in config).
+        #[arg(short, long)]
+        provider: Option<String>,
+        /// List live sessions or terminals on the provider instead of attaching.
+        #[arg(long)]
+        list: bool,
+        /// Close the provider terminal (and empty session) when this terminal
+        /// window closes instead of detaching, unless Hyprland is exiting.
+        #[arg(long)]
+        close_on_hangup: bool,
+        /// Opaque terminal token or session/terminal name (defaults to the first live one).
+        token: Option<String>,
+    },
     /// Run by Hyprland as a workspace comes or goes: number each space's tabs
     /// 1, 2, 3, ... again, closing the gap one that ended left.
     #[command(hide = true)]
@@ -356,6 +372,28 @@ fn space_target(raw: &str) -> Result<commands::SpaceTarget, String> {
     Ok(commands::SpaceTarget::of(raw))
 }
 
+fn run_attach(
+    provider_name: Option<String>,
+    list: bool,
+    close_on_hangup: bool,
+    token: Option<String>,
+) -> anyhow::Result<()> {
+    let prov = match provider_name.as_deref() {
+        Some(name) => provider::by_name(name)?,
+        None => provider::active()?,
+    };
+    if list {
+        for item in prov.list()? {
+            match item.label {
+                Some(label) => println!("{}\t{label}", item.token),
+                None => println!("{}", item.token),
+            }
+        }
+        return Ok(());
+    }
+    prov.attach(token.as_deref(), close_on_hangup)
+}
+
 fn run_tab(command: TabCmd) -> anyhow::Result<()> {
     match command {
         TabCmd::New {
@@ -409,6 +447,7 @@ fn main() -> ExitCode {
             | Cmd::Status(..)
             | Cmd::Watch { .. }
             | Cmd::Shell
+            | Cmd::Attach { .. }
             | Cmd::Renumber
     ) && !std::io::stderr().is_terminal();
 
@@ -470,6 +509,12 @@ fn main() -> ExitCode {
         Cmd::Events { types, no_snapshot } => events::events(types, no_snapshot),
         Cmd::Watch { sounds } => watch::watch(sounds),
         Cmd::Shell => shell::shell(),
+        Cmd::Attach {
+            provider,
+            list,
+            close_on_hangup,
+            token,
+        } => run_attach(provider, list, close_on_hangup, token),
         Cmd::Renumber => commands::renumber(),
         Cmd::Tab(command) => run_tab(command),
         Cmd::Window(WindowCmd::Ls { json }) => commands::list_windows(json),

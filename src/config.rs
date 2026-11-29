@@ -7,10 +7,11 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
 
 use crate::paths;
+use crate::provider;
 
 /// Settings that aren't ours: misspelled, or an older or newer Spaces'. Each
 /// table takes its own, to warn of them; the rest of the file still counts.
@@ -23,6 +24,8 @@ pub struct Config {
     pub restore: Restore,
     /// The sounds when an agent needs you (`sound.rs`).
     pub sounds: Sounds,
+    /// Where Spaces runs terminal sessions (`provider/`).
+    pub sessions: Sessions,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -67,6 +70,33 @@ pub struct Sounds {
     unknown: Unknown,
 }
 
+/// `[sessions]`: where Spaces runs terminal sessions.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Sessions {
+    /// `local` (default): run shells directly via `space shell`.
+    /// Any other name resolves `space-session-<name>` beside `space`, on
+    /// `PATH`, or in `~/.local/libexec/omarchy-spaces/`.
+    #[serde(deserialize_with = "deserialize_provider")]
+    pub provider: String,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            provider: "local".into(),
+            unknown: Unknown::new(),
+        }
+    }
+}
+
+fn deserialize_provider<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    provider::clean_name(&raw).map_err(serde::de::Error::custom)
+}
+
 impl Config {
     /// Reads the config file, or the defaults when there is none.
     pub fn load() -> Result<Self> {
@@ -106,6 +136,7 @@ impl Config {
             ("", &self.unknown),
             ("restore.", &self.restore.unknown),
             ("sounds.", &self.sounds.unknown),
+            ("sessions.", &self.sessions.unknown),
         ]
         .into_iter()
         .flat_map(|(table, unknown)| unknown.keys().map(move |key| format!("{table}{key}")))
@@ -131,6 +162,19 @@ mod tests {
         let restore = config.restore;
         assert!(restore.auto && restore.agents && restore.browsers);
         assert!(!config.sounds.enabled, "no new noises unless you ask");
+        assert_eq!(config.sessions.provider, "local");
+    }
+
+    #[test]
+    fn reads_sessions_provider() {
+        let local = read("[sessions]\nprovider = \"local\"\n").unwrap();
+        assert_eq!(local.sessions.provider, "local");
+        let custom = read("[sessions]\nprovider = \"tmux\"\n").unwrap();
+        assert_eq!(custom.sessions.provider, "tmux");
+        let upper = read("[sessions]\nprovider = \" Custom_1 \"\n").unwrap();
+        assert_eq!(upper.sessions.provider, "custom_1");
+        assert!(read("[sessions]\nprovider = \"../bad\"\n").is_err());
+        assert!(read("[sessions]\nprovider = \"\"\n").is_err());
     }
 
     #[test]
@@ -160,14 +204,22 @@ mod tests {
             "roots = [\"~/dev\"]\n\
              [restore]\nbrowsers = false\napps = true\n\
              [sounds]\nenabled = true\nbell = { a = 1.5 }\n\
+             [sessions]\nprovider = \"tmux\"\nsocket = \"/tmp/s\"\n\
              [icons]\nsize = 2\n",
         )
         .unwrap();
         assert!(!config.restore.browsers && config.restore.auto);
         assert!(config.sounds.enabled);
+        assert_eq!(config.sessions.provider, "tmux");
         assert_eq!(
             config.unknown(),
-            ["icons", "roots", "restore.apps", "sounds.bell"]
+            [
+                "icons",
+                "roots",
+                "restore.apps",
+                "sounds.bell",
+                "sessions.socket"
+            ]
         );
 
         // A value of the wrong kind is still a mistake.

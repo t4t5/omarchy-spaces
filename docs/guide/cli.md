@@ -86,6 +86,7 @@ space events                 # a line of JSON each time something changes, for s
 space restore                # open the spaces from before the last restart again
 space restore <file>         # or those of an earlier session
 space terminal [-s <space>] [-- <cmd...>]  # a terminal in the folder you are in, or a space's; optionally runs a command
+space attach [-p <provider>] [--list] [--close-on-hangup] [token]  # attach to or list live terminals on an external session provider
 space watch [--sounds]       # what the plugin runs, and for it alone; --sounds also rings for agents
 ```
 

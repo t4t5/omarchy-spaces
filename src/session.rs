@@ -27,6 +27,7 @@ use crate::agent::Conversation;
 use crate::browser::Browser;
 use crate::folder::Folder;
 use crate::layout::{Rect, Tree};
+use crate::provider::Terminal as ProviderTerminal;
 use crate::state;
 
 /// The version of session files (`session.json`, `session-previous.json`,
@@ -127,7 +128,8 @@ pub enum WindowKind {
     Browser(Browser),
 }
 
-/// A terminal window's folder and any agent conversation in it.
+/// A terminal window's folder, any agent conversation, and any attached
+/// session-provider handle.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Terminal {
     #[serde(flatten)]
@@ -135,6 +137,10 @@ pub struct Terminal {
     /// The agent's conversation in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
+    /// The opaque session-provider terminal handle, so `space restore` can
+    /// re-attach to the live terminal instead of starting a fresh shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<ProviderTerminal>,
 }
 
 impl Window {
@@ -340,6 +346,15 @@ pub fn lock_restore(state_dir: &Path) -> Result<Option<File>> {
     }
 }
 
+/// Whether a `space restore` currently holds `.restore.lock`.
+pub fn is_restore_locked(state_dir: &Path) -> bool {
+    let path = state_dir.join(".restore.lock");
+    let Ok(file) = File::open(&path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
 /// Moves a session saved under another Hyprland aside, for `restore`, after
 /// any spaces an earlier restore didn't get to. `watch` and `restore` both
 /// do this as the plugin starts, so one waits for the other.
@@ -496,7 +511,7 @@ impl Saver {
 }
 
 /// Whether logind is shutting the computer down. No when it can't say.
-fn shutting_down() -> bool {
+pub(crate) fn shutting_down() -> bool {
     Command::new("busctl")
         .args([
             "--system",
@@ -528,6 +543,7 @@ mod tests {
                         kind: WindowKind::Terminal(Terminal {
                             folder: Some(Folder::here(folder)),
                             conversation: None,
+                            attached: None,
                         }),
                         address: format!("0x{folder}"),
                         floating: None,
@@ -592,6 +608,7 @@ mod tests {
             now.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
                 folder: Some(Folder::here(format!("/x/{}", secs / 2))),
                 conversation: None,
+                attached: None,
             });
             saver.update(now, at(secs)).unwrap();
         }
@@ -614,6 +631,7 @@ mod tests {
                 id: "id".into(),
                 folder: "/x".into(),
             }),
+            attached: None,
         });
         saver.update(talking.clone(), at(0)).unwrap();
         saver.update(talking.clone(), at(1)).unwrap();

@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 use crate::agent::{self, Conversation};
 use crate::folder::Folder;
 use crate::hypr;
+use crate::paths;
+use crate::provider::{self, Terminal};
 
 /// What the shell of a terminal window is doing: the folder it's in, and
 /// the program it's running, unless it's at its prompt.
@@ -18,6 +20,12 @@ use crate::hypr;
 pub struct Shell {
     /// Its process, to tell it from others of the same terminal app's.
     pub pid: u32,
+    /// The actual shell PID inside a session provider, when different from
+    /// `pid`. Lets `context::from_ancestors` and PID-targeted status reports
+    /// from inside an attached shell match its Hyprland window.
+    pub inner_pid: Option<u32>,
+    /// The opaque provider terminal handle backing this window, if attached.
+    pub attached: Option<Terminal>,
     pub folder: Folder,
     /// The command running in the terminal's foreground (`claude`, `nvim`),
     /// or `None` at the prompt.
@@ -140,6 +148,12 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             .filter(|p| !p.is_empty());
         return Some(Shell {
             pid: shell,
+            inner_pid: std::fs::read_to_string(fake.join(format!("{shell}.inner_pid")))
+                .ok()
+                .and_then(|p| p.trim().parse().ok()),
+            attached: std::fs::read_to_string(fake.join(format!("{shell}.attached")))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok()),
             folder: Folder::here(cwd),
             program,
             agent: std::fs::read_to_string(fake.join(format!("{shell}.agent")))
@@ -151,6 +165,10 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
         });
     }
     let stat = Stat::read(shell)?;
+    let attached_dir = paths::attached_dir();
+    if is_attached_client(shell, &attached_dir) {
+        return attached_shell(shell, stat.started, &attached_dir);
+    }
     let known = std::fs::read_to_string("/etc/shells").unwrap_or_default();
     let cwd = std::fs::canonicalize(format!("/proc/{shell}/cwd")).ok()?;
     let program = if is_shell_binary(shell, &known) {
@@ -163,11 +181,59 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     let noted = program.and_then(agent::noted);
     Some(Shell {
         pid: shell,
+        inner_pid: None,
+        attached: None,
         folder: Folder::here(cwd),
         program: program.and_then(program_name),
         agent: noted
             .as_ref()
             .map(|(process, noted)| Agent::new(&process.key(), noted.word)),
+        conversation: noted.and_then(|(_, noted)| noted.conversation),
+    })
+}
+
+/// Builds a `Shell` for any live `space attach` client from its ephemeral
+/// runtime state file (`$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json`).
+fn attached_shell(pid: u32, started: u64, attached_dir: &Path) -> Option<Shell> {
+    let fallback_cwd = || {
+        std::fs::canonicalize(format!("/proc/{pid}/cwd"))
+            .map(Folder::here)
+            .unwrap_or_else(|_| Folder::here(paths::home()))
+    };
+    let Some(state) = provider::read_attached_state(attached_dir, pid, &started.to_string()) else {
+        return Some(Shell {
+            pid,
+            inner_pid: None,
+            attached: None,
+            folder: fallback_cwd(),
+            program: None,
+            agent: None,
+            conversation: None,
+        });
+    };
+    let folder = state
+        .folder
+        .as_deref()
+        .map(Folder::here)
+        .unwrap_or_else(fallback_cwd);
+    let noted = state.foreground_pid.and_then(agent::noted);
+    let agent = match state.status.as_deref() {
+        Some(word) => Some(Agent::reported(
+            &format!("{}:{}", state.terminal.provider, state.terminal.token),
+            word,
+            state.status_rev,
+        )),
+        None => noted
+            .as_ref()
+            .map(|(process, noted)| Agent::new(&process.key(), noted.word)),
+    };
+    Some(Shell {
+        pid,
+        inner_pid: state.child_pid,
+        attached: Some(state.terminal),
+        folder,
+        program: state.program,
+        agent,
         conversation: noted.and_then(|(_, noted)| noted.conversation),
     })
 }
@@ -200,6 +266,7 @@ fn shells(pid: u32) -> Vec<u32> {
         };
     }
     let known = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let attached_dir = paths::attached_dir();
     let mut shells: Vec<(u64, u32)> = Vec::new();
     for child in child_pids(pid) {
         if let Some(stat) = Stat::read(child)
@@ -216,6 +283,11 @@ fn shells(pid: u32) -> Vec<u32> {
                     shells.push((stat.started, grandchild));
                 }
             }
+        } else if is_attached_client(child, &attached_dir)
+            && let Some(stat) = Stat::read(child)
+            && stat.tty != 0
+        {
+            shells.push((stat.started, child));
         }
     }
     shells.sort_unstable();
@@ -249,6 +321,29 @@ fn is_space_shell(pid: u32) -> bool {
         return false;
     };
     arg0.rsplit('/').next() == Some("space") && arg1 == b"shell"
+}
+
+/// Whether `pid` is an attached session-provider client (`space-session-*`,
+/// `space attach` before `exec`, or any process with a live `attached/<pid>.json`).
+fn is_attached_client(pid: u32, attached_dir: &Path) -> bool {
+    if attached_dir.join(format!("{pid}.json")).is_file() {
+        return true;
+    }
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    let mut args = cmdline.split(|&b| b == 0);
+    let Some(arg0) = args.next().and_then(|a| std::str::from_utf8(a).ok()) else {
+        return false;
+    };
+    let base = arg0.rsplit('/').next().unwrap_or("");
+    if base.starts_with("space-session-") {
+        return true;
+    }
+    let Some(arg1) = args.next() else {
+        return false;
+    };
+    base == "space" && arg1 == b"attach"
 }
 
 /// The fields of `/proc/<pid>/stat` that say how a process sits on its tty.
@@ -478,6 +573,8 @@ mod tests {
     fn labels_a_terminal_by_its_program_else_its_folder() {
         let at = |cwd: &Path, program: Option<&str>| Shell {
             pid: 1,
+            inner_pid: None,
+            attached: None,
             folder: Folder::here(cwd),
             program: program.map(String::from),
             agent: None,
@@ -486,5 +583,52 @@ mod tests {
         assert_eq!(at(Path::new("/p/ren"), Some("claude")).label(), "claude");
         assert_eq!(at(Path::new("/p/ren/src"), None).label(), "src");
         assert_eq!(at(&crate::paths::home(), None).label(), "~");
+    }
+
+    #[test]
+    fn reads_attached_state_into_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = provider::AttachedState {
+            version: provider::ATTACHED_STATE_VERSION,
+            pid: 42,
+            started: "12345".into(),
+            terminal: Terminal {
+                provider: "custom".into(),
+                token: "t7".into(),
+            },
+            child_pid: Some(9001),
+            foreground_pid: Some(9002),
+            folder: Some("/p/app".into()),
+            program: Some("pi".into()),
+            status: Some("working".into()),
+            status_rev: 3,
+        };
+        std::fs::write(
+            dir.path().join("42.json"),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+
+        let shell = attached_shell(42, 12345, dir.path()).unwrap();
+        assert_eq!(shell.pid, 42);
+        assert_eq!(shell.inner_pid, Some(9001));
+        assert_eq!(
+            shell.attached,
+            Some(Terminal {
+                provider: "custom".into(),
+                token: "t7".into(),
+            })
+        );
+        assert_eq!(shell.folder, Folder::here("/p/app"));
+        assert_eq!(shell.program.as_deref(), Some("pi"));
+        assert_eq!(
+            shell.agent,
+            Some(Agent::reported("custom:t7", "working", 3))
+        );
+
+        // Recycled PID (mismatched `started`) ignores stale state.
+        let recycled = attached_shell(42, 99999, dir.path()).unwrap();
+        assert_eq!(recycled.attached, None);
+        assert_eq!(recycled.inner_pid, None);
     }
 }

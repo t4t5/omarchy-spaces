@@ -7,7 +7,9 @@ use anyhow::Result;
 use serde::Serialize;
 
 use super::space::{landing_tab, neighbour};
-use super::{SpaceTarget, forget, hold_tabs, remember, selector, take_turn};
+use super::{
+    SpaceTarget, forget, hold_tabs, join_token_for, place_terminals, remember, selector, take_turn,
+};
 use crate::hypr::{self, Hypr};
 use crate::list;
 use crate::live;
@@ -63,6 +65,13 @@ impl Mover {
         }))
     }
 
+    /// Its address: the named one, or the focused window's.
+    fn address(&self, hypr: &Hypr) -> Option<String> {
+        self.address
+            .clone()
+            .or_else(|| hypr.active_window_address().ok().flatten())
+    }
+
     /// Moves it to a workspace by selector, and goes along unless `silent`.
     fn to(&self, hypr: &Hypr, selector: &str, silent: bool) -> Result<()> {
         hypr.dispatch(&hypr::move_window(
@@ -105,12 +114,40 @@ pub fn window_to_tab(slot: u8, silent: bool, window: Option<&str>) -> Result<()>
     if here.key() == Some(key) {
         return Ok(());
     }
+    let moved_addr = mover.address(&hypr);
+    let (rows, seen) = live::load_rows(Some(&hypr))?;
+    let moved_terminal = moved_addr.as_deref().and_then(|addr| {
+        seen.as_ref()?
+            .1
+            .terminals
+            .get(here.space())?
+            .iter()
+            .find(|t| t.address == addr)
+            .and_then(|t| t.shell.attached.clone())
+    });
+    let dest_join = moved_terminal.as_ref().and_then(|term| {
+        seen.as_ref()
+            .and_then(|(_, live)| join_token_for(live, here.space(), key, &term.provider))
+    });
+    let space_row = rows.iter().find(|r| r.id == here.space());
+    let space_label = space_row.map_or(here.space(), |r| r.label.as_str());
+    let dest_tab_label = space_row.and_then(|r| r.tabs.get(&key)).map(String::as_str);
 
     match &here {
         Location::Space { name, .. } => {
             mover.to(&hypr, &selector(&workspaces, name, key), silent)?
         }
         Location::Home { .. } => mover.to_home(&hypr, slot, key, silent)?,
+    }
+    if let Some(term) = moved_terminal {
+        place_terminals(
+            &[term],
+            here.space(),
+            space_label,
+            Some(key),
+            dest_join.as_deref(),
+            dest_tab_label,
+        );
     }
     if !silent {
         remember(here.space(), key);
@@ -131,7 +168,8 @@ pub fn send_window(target: SpaceTarget, silent: bool, window: Option<&str>) -> R
     let Some(mover) = Mover::find(&hypr, window)? else {
         return Ok(());
     };
-    let (rows, _) = live::load_rows(Some(&hypr))?;
+    let moved_addr = mover.address(&hypr);
+    let (rows, seen) = live::load_rows(Some(&hypr))?;
     let id = match target {
         SpaceTarget::Named(target) => live::resolve(&rows, &target)?,
         SpaceTarget::Next | SpaceTarget::Prev => {
@@ -147,6 +185,19 @@ pub fn send_window(target: SpaceTarget, silent: bool, window: Option<&str>) -> R
     if here.space() == id {
         return Ok(());
     }
+    let to_label = rows
+        .iter()
+        .find(|r| r.id == id)
+        .map_or(id.as_str(), |r| r.label.as_str());
+    let moved_terminal = moved_addr.as_deref().and_then(|addr| {
+        seen.as_ref()?
+            .1
+            .terminals
+            .get(here.space())?
+            .iter()
+            .find(|t| t.address == addr)
+            .and_then(|t| t.shell.attached.clone())
+    });
 
     let last = Last::load(&paths::state_dir())?;
     let key = landing_tab(&hypr, &last, &active, &id)?;
@@ -154,6 +205,24 @@ pub fn send_window(target: SpaceTarget, silent: bool, window: Option<&str>) -> R
         mover.to_home(&hypr, name::slot_of(key), key, silent)?;
     } else {
         mover.to(&hypr, &selector(&hypr.workspaces()?, &id, key), silent)?;
+    }
+    if let Some(term) = moved_terminal {
+        let dest_join = seen
+            .as_ref()
+            .and_then(|(_, live)| join_token_for(live, &id, key, &term.provider));
+        let dest_tab_label = rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.tabs.get(&key))
+            .map(String::as_str);
+        place_terminals(
+            &[term],
+            &id,
+            to_label,
+            Some(key),
+            dest_join.as_deref(),
+            dest_tab_label,
+        );
     }
 
     if silent {

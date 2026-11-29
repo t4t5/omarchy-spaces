@@ -210,6 +210,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "space-session",
  "tempfile",
  "toml",
 ]
@@ -313,6 +314,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "space-session"
+version = "0.3.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

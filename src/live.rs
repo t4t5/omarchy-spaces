@@ -118,7 +118,9 @@ pub(crate) struct Live {
 impl Live {
     /// Applies OSC 7501 statuses read directly from Kitty's remote-control
     /// sockets (`$XDG_RUNTIME_DIR/omarchy-kitty-<pid>`), overriding built-in
-    /// adapters when Kitty reports an active status for a window.
+    /// adapters when Kitty reports an active status for a window. Terminals
+    /// attached to a session provider keep their provider-pushed status and
+    /// revision from `attached/<pid>.json`.
     pub fn apply_kitty(&mut self, snapshot: &Snapshot, kitty: &kitty::Reader) {
         let places: HashMap<&str, (u32, usize)> = snapshot
             .space_windows
@@ -127,6 +129,9 @@ impl Live {
             .collect();
         for list in self.terminals.values_mut() {
             for t in list {
+                if t.shell.attached.is_some() {
+                    continue;
+                }
                 let Some(&(kitty_pid, of)) = places.get(t.address.as_str()) else {
                     continue;
                 };
@@ -163,6 +168,9 @@ impl Live {
         for list in self.terminals.values() {
             for t in list {
                 by_shell_pid.insert(t.shell.pid, t.address.clone());
+                if let Some(inner) = t.shell.inner_pid {
+                    by_shell_pid.insert(inner, t.address.clone());
+                }
             }
         }
         let mut by_client_pid: HashMap<u32, String> = HashMap::new();
@@ -182,8 +190,8 @@ impl Live {
             let replace = match map.get(&addr) {
                 None => true,
                 Some((prev_tier, prev)) => {
-                    (tier, status::rank(&agent.word), agent.rev)
-                        >= (*prev_tier, status::rank(&prev.word), prev.rev)
+                    (tier, space_session::status_rank(&agent.word), agent.rev)
+                        >= (*prev_tier, space_session::status_rank(&prev.word), prev.rev)
                 }
             };
             if replace {
@@ -866,6 +874,8 @@ mod tests {
             pid,
             shell: terminal::Shell {
                 pid: 1,
+                inner_pid: None,
+                attached: None,
                 folder: Folder::here(cwd),
                 program: None,
                 agent: None,
@@ -964,5 +974,57 @@ mod tests {
         );
         let err = resolve(&rows, "rne").unwrap_err().to_string();
         assert!(err.contains("Did you mean ren?"), "{err}");
+    }
+
+    #[test]
+    fn apply_kitty_preserves_attached_provider_status_and_rev() {
+        let mut snapshot = Snapshot::default();
+        let sw = |addr: &str, pid: u32| SpaceWindow {
+            address: addr.into(),
+            place: terminal::Place { pid, nth: 0, of: 1 },
+            space: "s1".into(),
+            tab: Some(1),
+            class: "kitty".into(),
+            title: String::new(),
+            rect: Rect::default(),
+            floating: false,
+            fullscreen: 0,
+            grouped: Vec::new(),
+            focus: 0,
+        };
+        snapshot.space_windows.push(sw("0x1", 100));
+        snapshot.space_windows.push(sw("0x2", 200));
+
+        let mut attached = terminal("0x1", 1, 100, "/p/a");
+        attached.shell.pid = 101;
+        attached.shell.attached = Some(crate::provider::Terminal {
+            provider: "custom".into(),
+            token: "t7".into(),
+        });
+        attached.shell.agent = Some(terminal::Agent::reported("custom:t7", "done", 5));
+
+        let mut plain = terminal("0x2", 1, 200, "/p/b");
+        plain.shell.pid = 201;
+
+        let mut live = Live::default();
+        live.terminals.insert("s1".into(), vec![attached, plain]);
+
+        let mut kitty = kitty::Reader::default();
+        kitty.insert_for_test(100, 101, "idle");
+        kitty.insert_for_test(200, 201, "working");
+
+        live.apply_kitty(&snapshot, &kitty);
+
+        let terms = &live.terminals["s1"];
+        assert_eq!(
+            terms[0].shell.agent,
+            Some(terminal::Agent::reported("custom:t7", "done", 5)),
+            "provider-pushed status and rev must not be clobbered by Kitty"
+        );
+        assert_eq!(
+            terms[1].shell.agent,
+            Some(terminal::Agent::new("kitty:0x2", "working")),
+            "unattached Kitty terminal still receives Kitty OSC 7501 status"
+        );
     }
 }

@@ -70,6 +70,9 @@ browsers = true   # reopen browser windows
 enabled = false   # chime when an agent finishes or waits for input
 # done = "~/ding.oga"
 # waiting = "~/dong.oga"
+
+[sessions]
+provider = "local" # "local" (default), or any `space-session-<name>`
 ```
 
 ## Keybindings (`~/.config/hypr/bindings.lua`)
@@ -104,6 +107,7 @@ space current [--json]          # the space and tab a command run here acts on
 space new [dir] --silent --json [-- <cmd...>] # open a space without going there; prints its id; optionally runs a command
 space tab new --silent --json [-- <cmd...>]   # the same for a tab; -s <space> for another space
 space terminal [-s <space>] [-- <cmd...>]     # open a terminal in a space's folder, optionally running a command
+space attach [-p <provider>] [--list] [token] # attach to or list live terminals on a session provider
 space go <space>                # go to a space
 space go --nth <n>              # the space n places down the sidebar, home being 0
 space rename [space] <name>     # "" for its folder's name

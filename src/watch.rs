@@ -37,6 +37,7 @@ use crate::config::Config;
 use crate::hypr::Hypr;
 use crate::live;
 use crate::paths;
+use crate::provider;
 use crate::restore;
 use crate::session;
 use crate::spaces::Store;
@@ -111,6 +112,12 @@ pub fn watch(sounds: bool) -> Result<()> {
     // without it, and without it when another watch already serves them,
     // retrying on the slow tick so an overlapping restart takes over cleanly.
     let mut hub = serve_hub();
+    // Pushes space labels to external session providers as they change, off this loop.
+    let mut labels = provider::labels::Labels::default();
+    // Reconciles desktop windows with external session providers (authoritative
+    // close backstop + eager silent adoption of live provider terminals), off this loop.
+    let mut reconciler = provider::sync::Reconciler::default();
+    let started_at = Instant::now();
 
     loop {
         let now = Instant::now();
@@ -157,10 +164,17 @@ pub fn watch(sounds: bool) -> Result<()> {
 
         // OSC 7501 status from Kitty's remote-control sockets (Omarchy sets
         // `listen_on unix:${XDG_RUNTIME_DIR}/omarchy-kitty-{kitty_pid}`).
+        // Attached provider terminals report status directly via `attached/<pid>.json`.
         let live_pids: HashSet<u32> = snapshot.space_windows.iter().map(|w| w.place.pid).collect();
         kitty.retain(&live_pids);
         let mut refreshed_kitty = HashSet::new();
         for window in &snapshot.space_windows {
+            if shells
+                .get(&window.address)
+                .is_some_and(|(_, s)| s.as_ref().is_some_and(|sh| sh.attached.is_some()))
+            {
+                continue;
+            }
             let pid = window.place.pid;
             if (refresh_all
                 || snapshot.active() == Some(window.space.as_str())
@@ -270,6 +284,18 @@ pub fn watch(sounds: bool) -> Result<()> {
                 .map(session::Saver::before)
                 .unwrap_or_default(),
         );
+        let space_infos: HashMap<String, provider::sync::SpaceInfo> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.id.clone(),
+                    provider::sync::SpaceInfo {
+                        label: row.label.clone(),
+                        tabs: row.tabs.clone(),
+                    },
+                )
+            })
+            .collect();
         // Unlocked before printing, which waits for the reader.
         drop(store);
         if let Some(saver) = &mut saver
@@ -279,6 +305,53 @@ pub fn watch(sounds: bool) -> Result<()> {
         }
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows));
+            labels.set(
+                rows.iter()
+                    .filter_map(|row| {
+                        let provider = live.terminals.get(&row.id)?.iter().find_map(|t| {
+                            let p = &t.shell.attached.as_ref()?.provider;
+                            (p != "local").then(|| p.clone())
+                        })?;
+                        Some((
+                            row.id.clone(),
+                            provider::labels::Wanted {
+                                provider,
+                                label: row.label.clone(),
+                            },
+                        ))
+                    })
+                    .collect(),
+            );
+            let restore_auto = config.as_ref().is_none_or(|c| c.restore.auto);
+            let pending_restore = restore_auto
+                && started_at.elapsed() < Duration::from_secs(30)
+                && session::previous(&state_dir).ok().flatten().is_some();
+            let paused = session::is_restore_locked(&state_dir) || pending_restore;
+            let attached = live
+                .terminals
+                .iter()
+                .flat_map(|(space_id, list)| {
+                    list.iter().filter_map(move |t| {
+                        let att = t.shell.attached.as_ref()?;
+                        Some((
+                            att.clone(),
+                            provider::sync::AttachedDesktop {
+                                space_id: space_id.clone(),
+                                tab: t.tab,
+                            },
+                        ))
+                    })
+                })
+                .collect();
+            reconciler.update(provider::sync::Desktop {
+                provider: config
+                    .as_ref()
+                    .map(|c| c.sessions.provider.clone())
+                    .unwrap_or_else(|| "local".into()),
+                spaces: space_infos,
+                attached,
+                paused,
+            });
         }
         let json = serde_json::to_string(&view::state(&snapshot, &live, &rows))?;
         if json != printed {

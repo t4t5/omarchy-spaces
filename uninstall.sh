@@ -15,6 +15,7 @@ plugin="$HOME/.config/omarchy/plugins/$id"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-spaces"
 link="$HOME/.config/hypr/omarchy-spaces.lua"
 space="$HOME/.local/bin/space"
+libexec="$HOME/.local/libexec/omarchy-spaces"
 
 # `omarchy plugin remove` deletes the folder just after it ends the service.
 removed() {
@@ -86,6 +87,7 @@ main() {
   # One built from source stays, as cargo keeps track of it.
   if [[ -f $space && $(sha256sum "$space" | awk '{print $1}') == "$(cat "$state/installed" 2>/dev/null)" ]]; then
     rm -f "$space"
+    rm -rf "$libexec"
   fi
   rm -rf "$state"
 }

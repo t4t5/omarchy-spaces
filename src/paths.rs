@@ -53,10 +53,33 @@ pub fn reserved_dir() -> PathBuf {
     runtime_dir().join("reserved")
 }
 
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/pending/`: markers for session-provider
+/// terminals Spaces is currently launching so `space watch` doesn't adopt them.
+pub fn pending_dir() -> PathBuf {
+    runtime_dir().join("pending")
+}
+
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/status/`: ephemeral status reports from
 /// terminals, scripts and agents (`space status`).
 pub fn status_dir() -> PathBuf {
     runtime_dir().join("status")
+}
+
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/attached/`: ephemeral state files written
+/// by live `space-session-* attach` clients so Spaces can track cwd,
+/// foreground command, shell PID, and OSC 7501 status without polling the
+/// provider.
+pub fn attached_dir() -> PathBuf {
+    space_session::attached_dir()
+}
+
+/// `~/.local/libexec/omarchy-spaces/`: where `install.sh` puts bundled
+/// `space-session-*` provider binaries.
+pub fn libexec_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("SPACES_LIBEXEC_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    home().join(".local/libexec/omarchy-spaces")
 }
 
 /// `$XDG_RUNTIME_DIR/omarchy-kitty-<pid>`: the remote-control socket Omarchy's

@@ -38,6 +38,7 @@ x86_64 | aarch64) ;;
 esac
 
 bin="$HOME/.local/bin"
+libexec="$HOME/.local/libexec/omarchy-spaces"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-spaces"
 marker="$state/installed"
 replaced="$state/bar"
@@ -141,11 +142,19 @@ for file in "$archive" "$archive.sha256"; do
 done
 (cd "$tmp" && sha256sum --quiet --check "$archive.sha256") ||
   fail "$archive isn't what the release says it is. Nothing was changed"
-tar -xzf "$tmp/$archive" -C "$tmp" space
+tar -xzf "$tmp/$archive" -C "$tmp"
 
 # In one step, so that nothing runs half of it.
 install -Dm755 "$tmp/space" "$bin/.space.$$"
 mv "$bin/.space.$$" "$bin/space"
+shopt -s nullglob
+for provider in "$tmp"/space-session-*; do
+  [[ -f $provider ]] || continue
+  name=$(basename "$provider")
+  install -Dm755 "$provider" "$libexec/.$name.$$"
+  mv "$libexec/.$name.$$" "$libexec/$name"
+done
+shopt -u nullglob
 mkdir -p "$state"
 sha256sum "$bin/space" | awk '{print $1}' >"$marker.tmp.$$"
 mv "$marker.tmp.$$" "$marker"

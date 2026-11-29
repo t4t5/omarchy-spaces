@@ -2,12 +2,14 @@
 //! where things are, then dispatches. What Hyprland can't hold about a space,
 //! its name and the terminal it follows, is in the store (`spaces.rs`).
 
+pub mod adopt;
 pub mod space;
 pub mod status;
 pub mod tab;
 pub mod window;
 
 pub use crate::restore::restore;
+pub(crate) use adopt::adopt_terminal;
 pub use space::{
     NewOptions, close, current, go, go_nth, icon, ls, meta_get, meta_rm, meta_set, new, rename,
     reorder, step,
@@ -19,18 +21,20 @@ pub use tab::{
 };
 pub use window::{go_to_window, list_windows, send_window, window_to_tab};
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::config::Config;
 use crate::context;
+use crate::folder::Folder;
 use crate::hypr::{self, Hypr};
-use crate::launch;
 use crate::live;
 use crate::name::{self, HOME};
 use crate::paths;
+use crate::provider::{self, OpenRequest, Opened, PlaceRequest, SessionProvider, Terminal};
 use crate::reserve;
-use crate::shell;
 use crate::spaces::Store;
 use crate::state::{self, Last};
 use crate::terminal;
@@ -62,36 +66,228 @@ impl SpaceTarget {
 /// are in, or the target space's, so an empty tab opens on its folder rather
 /// than home.
 pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
-    let encoded_run = if run.is_empty() {
-        None
-    } else {
-        Some(shell::encode_run(&run)?)
-    };
-    let (dir, space_id) = match Hypr::from_env() {
+    if !run.is_empty() {
+        crate::shell::encode_run(&run)?;
+    }
+    let provider_name = Config::load_or_default().sessions.provider;
+    let (dir, space_id, tab, join_token) = match Hypr::from_env() {
         Ok(hypr) => match space {
             Some(target) => {
-                let (rows, _) = live::load_rows(Some(&hypr))?;
+                let (rows, seen) = live::load_rows(Some(&hypr))?;
                 let id = live::resolve(&rows, &target)?;
                 let dir = live::space_folder(&hypr, &id)?;
-                (dir, Some(id))
+                let (tab, join_token) = seen
+                    .as_ref()
+                    .and_then(|(snapshot, live)| {
+                        let active_tab = if snapshot.active() == Some(id.as_str()) {
+                            snapshot.active_tab()
+                        } else {
+                            rows.iter().find(|r| r.id == id).map(|r| r.last)
+                        }?;
+                        Some((
+                            Some(active_tab),
+                            join_token_for(live, &id, active_tab, &provider_name),
+                        ))
+                    })
+                    .unwrap_or((None, None));
+                (dir, Some(id), tab, join_token)
             }
-            None => live::caller_folder(&hypr)?,
+            None => {
+                let (dir, id) = live::caller_folder(&hypr)?;
+                let (tab, join_token) = if provider_name != "local"
+                    && let Ok((snapshot, live)) = live::inspect(&hypr)
+                {
+                    let target_id = id.as_deref().unwrap_or(HOME);
+                    let caller_tab = context::resolve(&snapshot, Some(&live))
+                        .filter(|c| c.space == target_id)
+                        .and_then(|c| c.tab_key)
+                        .or_else(|| {
+                            (snapshot.active() == Some(target_id))
+                                .then(|| snapshot.active_tab())
+                                .flatten()
+                        });
+                    (
+                        caller_tab,
+                        caller_tab
+                            .and_then(|k| join_token_for(&live, target_id, k, &provider_name)),
+                    )
+                } else {
+                    (None, None)
+                };
+                (dir, id, tab, join_token)
+            }
         },
         Err(e) if space.is_some() => return Err(e),
-        Err(_) => (paths::home(), None),
+        Err(_) => (paths::home(), None, None, None),
     };
     let mut env: Vec<(&str, &str)> = Vec::new();
     if let Some(id) = space_id.as_deref() {
         env.push((context::SPACE_ID_ENV, id));
     }
-    let command = match encoded_run.as_deref() {
-        Some(encoded) => {
-            env.push((shell::RUN, encoded));
-            launch::resuming_terminal()
+    let opened = open_session_terminal(
+        space_id.as_deref().unwrap_or(HOME),
+        None,
+        tab,
+        None,
+        join_token.as_deref(),
+        &dir,
+        &run,
+        &env,
+    )?;
+    for (k, v) in &opened.extra_env {
+        env.push((k, v.as_str()));
+    }
+    terminal::launch_env(&opened.launcher, &dir, &env)
+}
+
+/// Finds the opaque token of an already-attached terminal on `(space_id, tab_key)`
+/// for `provider`, so a new split or moved window can join that same tab.
+pub(super) fn join_token_for(
+    live: &live::Live,
+    space_id: &str,
+    tab_key: u8,
+    provider: &str,
+) -> Option<String> {
+    live.terminals.get(space_id)?.iter().find_map(|t| {
+        if t.tab != tab_key {
+            return None;
         }
-        None => launch::terminal(),
-    };
-    terminal::launch_env(&command, &dir, &env)
+        let att = t.shell.attached.as_ref()?;
+        (att.provider == provider).then(|| att.token.clone())
+    })
+}
+
+/// Opens a terminal for `space_id` via the configured session provider (falling
+/// back to `local` if the provider binary is missing or its daemon isn't
+/// reachable).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_session_terminal(
+    space_id: &str,
+    space_label: Option<&str>,
+    tab: Option<u8>,
+    tab_label: Option<&str>,
+    join_token: Option<&str>,
+    dir: &Path,
+    command: &[String],
+    env: &[(&str, &str)],
+) -> Result<Opened> {
+    let state_dir = paths::state_dir();
+    let label = space_label
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            if space_id == HOME {
+                Some(HOME.to_string())
+            } else {
+                Store::load(&state_dir)
+                    .ok()
+                    .and_then(|s| s.get(space_id)?.name.clone())
+            }
+        })
+        .unwrap_or_else(|| Folder::here(dir).checkout().name());
+    let provider_name = Config::load_or_default().sessions.provider;
+    provider::open_with_fallback(
+        &provider_name,
+        &OpenRequest {
+            space_id: space_id.to_string(),
+            space_label: label,
+            tab,
+            tab_label: tab_label.map(String::from),
+            join_token: join_token.map(String::from),
+            dir: dir.to_path_buf(),
+            command: command.to_vec(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        },
+    )
+}
+
+/// Returns the non-local session providers backing `space_id` based on its live
+/// attached terminals, falling back to the configured default provider.
+pub(super) fn providers_for_space(
+    live: Option<&live::Live>,
+    space_id: &str,
+) -> Vec<SessionProvider> {
+    let mut names = BTreeSet::new();
+    if let Some(live) = live
+        && let Some(list) = live.terminals.get(space_id)
+    {
+        for t in list {
+            if let Some(att) = t.shell.attached.as_ref()
+                && att.provider != "local"
+            {
+                names.insert(att.provider.clone());
+            }
+        }
+    }
+    if names.is_empty() {
+        let configured = Config::load_or_default().sessions.provider;
+        if !configured.is_empty() && configured != "local" {
+            names.insert(configured);
+        }
+    }
+    names
+        .into_iter()
+        .filter_map(|name| match provider::by_name(&name) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("space: warning: {e:#}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Assigns or moves one or more attached provider terminals into `space_id`
+/// (and optional `tab` / `join_token`) on their session providers. When moving
+/// multiple terminals together (e.g. `space tab send`) with `join_token == None`,
+/// the first terminal's token per provider becomes `join_token` for the rest so
+/// they stay grouped in the same destination tab.
+pub(crate) fn place_terminals(
+    terminals: &[Terminal],
+    space_id: &str,
+    space_label: &str,
+    tab: Option<u8>,
+    join_token: Option<&str>,
+    tab_label: Option<&str>,
+) {
+    if terminals.is_empty() {
+        return;
+    }
+    let mut group_tokens: HashMap<String, String> = HashMap::new();
+    if let Some(tok) = join_token
+        && let Some(first) = terminals.first()
+    {
+        group_tokens.insert(first.provider.clone(), tok.to_string());
+    }
+
+    for term in terminals {
+        let join = group_tokens
+            .get(&term.provider)
+            .filter(|t| t.as_str() != term.token)
+            .cloned();
+        let req = PlaceRequest {
+            token: term.token.clone(),
+            space_id: space_id.to_string(),
+            space_label: space_label.to_string(),
+            tab,
+            tab_label: tab_label.map(String::from),
+            join_token: join,
+        };
+        match provider::by_name(&term.provider).and_then(|p| p.place(&req)) {
+            Ok(()) => {
+                group_tokens
+                    .entry(term.provider.clone())
+                    .or_insert_with(|| term.token.clone());
+            }
+            Err(e) => eprintln!(
+                "space: warning: can't place {} on {}: {e:#}",
+                term.token, term.provider
+            ),
+        }
+    }
 }
 
 /// Resolves an optional space argument: explicit target, else the caller's
@@ -157,24 +353,15 @@ pub(super) fn open_terminal_then(
     dir: &Path,
     workspace: &str,
     env: &[(&str, &str)],
-    run: &[String],
+    opened: &Opened,
     arrive: impl FnOnce() -> Result<()>,
 ) -> Result<Option<String>> {
-    let encoded_run = if run.is_empty() {
-        None
-    } else {
-        Some(shell::encode_run(run)?)
-    };
     let mut full_env = env.to_vec();
-    let launcher = match encoded_run.as_deref() {
-        Some(encoded) => {
-            full_env.push((shell::RUN, encoded));
-            launch::resuming_terminal()
-        }
-        None => launch::terminal(),
-    };
+    for (k, v) in &opened.extra_env {
+        full_env.push((k, v.as_str()));
+    }
     let events = hypr.events().ok();
-    let command = terminal::command_in(&launcher, dir, &full_env);
+    let command = terminal::command_in(&opened.launcher, dir, &full_env);
     let on = hypr::selector_for(&hypr.workspaces().unwrap_or_default(), workspace);
     let placed = hypr
         .dispatch(&hypr::exec_on(&command, &format!("{on} silent")))
@@ -183,7 +370,7 @@ pub(super) fn open_terminal_then(
         (true, Some(events)) => wait_for_window(&events, workspace, OPEN_TIMEOUT, |_| true),
         (true, None) => None,
         (false, _) => {
-            terminal::launch_env(&launcher, dir, &full_env)?;
+            terminal::launch_env(&opened.launcher, dir, &full_env)?;
             None
         }
     };

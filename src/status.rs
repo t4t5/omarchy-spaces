@@ -258,18 +258,6 @@ fn read_reports_with(
     out
 }
 
-/// Urgency rank for normalized status words (`waiting` > `done` > `working` >
-/// `idle`).
-pub fn rank(word: &str) -> u8 {
-    match word {
-        "waiting" => 4,
-        "done" => 3,
-        "working" => 2,
-        "idle" => 1,
-        _ => 0,
-    }
-}
-
 /// A terminal's status from its agent's word. `done` holds until you've seen
 /// it, which `seen` says.
 pub fn from_report(word: &str, seen: bool) -> Option<Status> {

@@ -625,6 +625,13 @@ impl Env {
         std::os::unix::fs::symlink(dir, link).unwrap();
     }
 
+    /// Marks the fake terminal at `address` as attached to a session provider.
+    fn set_attached(&self, address: &str, attached: &Value) {
+        let pid = 1000 + u32::from_str_radix(address.trim_start_matches("0x"), 16).unwrap();
+        let file = self.cwds().join(format!("{pid}.attached"));
+        fs::write(file, attached.to_string()).unwrap();
+    }
+
     /// The terminal at `address` starts running `program`, or goes back to
     /// its prompt with `None`.
     fn run_program(&self, address: &str, program: Option<&str>) {
@@ -708,7 +715,17 @@ impl Env {
     /// The folders the first `count` terminals were opened in, waiting a
     /// moment for them: the terminal command runs on its own.
     fn launched(&self, count: usize) -> Vec<String> {
-        let file = self.home().join("launched");
+        self.wait_lines("launched", count)
+    }
+
+    /// The arguments passed to `xdg-terminal-exec` for the first `count`
+    /// terminals.
+    fn ran(&self, count: usize) -> Vec<String> {
+        self.wait_lines("ran", count)
+    }
+
+    fn wait_lines(&self, name: &str, count: usize) -> Vec<String> {
+        let file = self.home().join(name);
         let mut lines = Vec::new();
         for _ in 0..100 {
             let text = fs::read_to_string(&file).unwrap_or_default();
@@ -5168,4 +5185,496 @@ exit 0
         remaining.is_empty(),
         "status file should be cleared on shell exit: {remaining:?}"
     );
+}
+
+/// Installs a fake `space-session-<name>` executable in `$HOME/stubs/` backed
+/// by files under `state_dir`:
+/// - `rpc.jsonl`: every RPC request received (`{"version", "method", "params"}`)
+/// - `alive.json`: JSON array of tokens for which `alive` returns `true`
+/// - `watch.jsonl`: NDJSON `WatchEvent` lines tailed by `watch`
+/// - `fail_open`: if present, `open` returns an error
+fn install_mock_provider(env: &Env, name: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = env.root.path().join(format!("provider-{name}"));
+    fs::create_dir_all(&dir).unwrap();
+    let script_path = env
+        .home()
+        .join("stubs")
+        .join(format!("space-session-{name}"));
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, signal, sys, time
+
+STATE = {state_dir:?}
+LOG = os.path.join(STATE, "rpc.jsonl")
+COUNTER = os.path.join(STATE, "counter")
+ALIVE = os.path.join(STATE, "alive.json")
+WATCH = os.path.join(STATE, "watch.jsonl")
+FAIL_OPEN = os.path.join(STATE, "fail_open")
+
+def next_token():
+    n = 0
+    if os.path.exists(COUNTER):
+        with open(COUNTER) as f:
+            n = int(f.read().strip() or "0")
+    n += 1
+    with open(COUNTER, "w") as f:
+        f.write(str(n))
+    return f"tok:{{n}}"
+
+def read_alive():
+    if not os.path.exists(ALIVE):
+        return []
+    with open(ALIVE) as f:
+        return json.load(f)
+
+def cmd_rpc():
+    raw = sys.stdin.read().strip()
+    req = json.loads(raw)
+    if req.get("version") != 1:
+        print(json.dumps({{"ok": False, "error": f"bad version {{req.get('version')}}"}}))
+        return
+    with open(LOG, "a") as f:
+        f.write(json.dumps(req) + "\n")
+    method = req["method"]
+    params = req.get("params") or {{}}
+    if method == "open":
+        if os.path.exists(FAIL_OPEN):
+            print(json.dumps({{"ok": False, "error": "mock daemon unavailable"}}))
+            return
+        print(json.dumps({{"ok": True, "result": {{"token": next_token()}}}}))
+    elif method == "alive":
+        live = params.get("token") in read_alive()
+        print(json.dumps({{"ok": True, "result": live}}))
+    elif method == "list":
+        items = [{{"token": t, "label": f"Label {{t}}"}} for t in read_alive()]
+        print(json.dumps({{"ok": True, "result": items}}))
+    elif method in ("rename_space", "rename_tab", "close_space", "close_terminal", "place"):
+        print(json.dumps({{"ok": True, "result": {{}}}}))
+    else:
+        print(json.dumps({{"ok": False, "error": f"unknown RPC method '{{method}}'"}}))
+
+def cmd_attach(args):
+    print("attached:" + " ".join(args))
+
+def cmd_watch():
+    stopped = False
+    def handle_term(signum, frame):
+        nonlocal stopped
+        stopped = True
+    signal.signal(signal.SIGTERM, handle_term)
+    pos = 0
+    while not stopped:
+        if os.path.exists(WATCH):
+            with open(WATCH, "r") as f:
+                f.seek(pos)
+                while True:
+                    line = f.readline()
+                    if not line:
+                        break
+                    pos = f.tell()
+                    if line.strip():
+                        sys.stdout.write(line)
+                        sys.stdout.flush()
+        time.sleep(0.02)
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "rpc":
+    cmd_rpc()
+elif cmd == "attach":
+    cmd_attach(sys.argv[2:])
+elif cmd == "watch":
+    cmd_watch()
+else:
+    sys.stderr.write(f"unknown command '{{cmd}}'\n")
+    sys.exit(1)
+"#,
+        state_dir = dir.to_str().unwrap()
+    );
+    fs::write(&script_path, script).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+fn read_rpc_log(provider_dir: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(provider_dir.join("rpc.jsonl")).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn wait_for_rpc(provider_dir: &Path, predicate: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log = read_rpc_log(provider_dir);
+        if predicate(&log) {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for RPC; log so far: {log:#?}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
+    let env = Env::new();
+    let prov_dir = install_mock_provider(&env, "mock");
+    fs::write(prov_dir.join("alive.json"), r#"["tok:1"]"#).unwrap();
+    env.write_config("[sessions]\nprovider = \"mock\"\n");
+
+    let app = env.dir("app");
+    let other = env.dir("other");
+    env.add_window("1");
+    env.set_active("1");
+
+    // 1. `space new` opens a terminal via the provider and launches `space attach`.
+    env.ok(&["new", app.to_str().unwrap()]);
+    let ran = env.ran(1);
+    assert!(
+        ran[0].contains("attach --provider mock --close-on-hangup tok:1"),
+        "expected provider attach launcher, got: {}",
+        ran[0]
+    );
+    let w1 = env.newest_window();
+    env.cd(&w1, &app);
+    env.set_attached(&w1, &json!({"provider": "mock", "token": "tok:1"}));
+
+    // 2. `space terminal` in the same tab passes `join_token` of the attached terminal.
+    env.ok(&["terminal"]);
+    let ran = env.ran(2);
+    assert!(
+        ran[1].contains("attach --provider mock --close-on-hangup tok:2"),
+        "expected second token, got: {}",
+        ran[1]
+    );
+    let log = read_rpc_log(&prov_dir);
+    assert_eq!(log[0]["version"], 1);
+    assert_eq!(log[0]["method"], "open");
+    assert_eq!(log[0]["params"]["space_id"], "s1");
+    assert_eq!(log[0]["params"]["join_token"], Value::Null);
+    assert_eq!(log[1]["method"], "open");
+    assert_eq!(log[1]["params"]["space_id"], "s1");
+    assert_eq!(log[1]["params"]["join_token"], "tok:1");
+
+    // 3. `space tab new` starts a fresh tab with no `join_token`.
+    env.ok(&["tab", "new"]);
+    let ran = env.ran(3);
+    assert!(
+        ran[2].contains("attach --provider mock --close-on-hangup tok:3"),
+        "{}",
+        ran[2]
+    );
+    let w3 = env.newest_window();
+    env.cd(&w3, &app);
+    env.set_attached(&w3, &json!({"provider": "mock", "token": "tok:3"}));
+
+    // 4. `space rename` and `space tab rename` forward to the provider.
+    env.ok(&["rename", "Workspace"]);
+    env.ok(&["tab", "rename", "Logs"]);
+
+    // 5. `space window tab` and `space window send` call `place` with destination context.
+    env.ok(&["window", "tab", "1"]);
+    env.ok(&["new", other.to_str().unwrap()]);
+    let _ = env.ran(4);
+    let w4 = env.newest_window();
+    env.cd(&w4, &other);
+    env.set_attached(&w4, &json!({"provider": "mock", "token": "tok:4"}));
+    env.ok(&["window", "send", "Workspace"]);
+
+    // 6. `space tab close` closes the attached terminals on that tab, and `space close` tears down the remaining space.
+    env.ok(&["tab", "new"]);
+    let _ = env.ran(5);
+    let w5 = env.newest_window();
+    env.cd(&w5, &app);
+    env.set_attached(&w5, &json!({"provider": "mock", "token": "tok:5"}));
+    env.ok(&["tab", "close", "s1:1"]);
+    env.ok(&["close", "s1"]);
+
+    let log = read_rpc_log(&prov_dir);
+    assert!(
+        log.iter().any(|r| {
+            r["method"] == "rename_space"
+                && r["params"]["space_id"] == "s1"
+                && r["params"]["label"] == "Workspace"
+        }),
+        "expected rename_space RPC: {log:#?}"
+    );
+    assert!(
+        log.iter().any(|r| {
+            r["method"] == "rename_tab"
+                && r["params"]["space_id"] == "s1"
+                && r["params"]["label"] == "Logs"
+                && r["params"]["tokens"] == json!(["tok:3"])
+        }),
+        "expected rename_tab RPC: {log:#?}"
+    );
+    assert!(
+        log.iter().any(|r| {
+            r["method"] == "place"
+                && r["params"]["token"] == "tok:3"
+                && r["params"]["space_id"] == "s1"
+                && r["params"]["tab"] == 1
+                && r["params"]["join_token"] == "tok:1"
+        }),
+        "expected window-to-tab place RPC: {log:#?}"
+    );
+    assert!(
+        log.iter().any(|r| {
+            r["method"] == "place"
+                && r["params"]["token"] == "tok:4"
+                && r["params"]["space_id"] == "s1"
+        }),
+        "expected window-send place RPC: {log:#?}"
+    );
+    assert!(
+        log.iter()
+            .any(|r| r["method"] == "close_terminal" && r["params"]["token"] == "tok:1"),
+        "expected close_terminal RPC on tab close: {log:#?}"
+    );
+    assert!(
+        log.iter()
+            .any(|r| r["method"] == "close_space" && r["params"]["space_id"] == "s1"),
+        "expected close_space RPC: {log:#?}"
+    );
+
+    // 7. `space attach --list` and `space attach <token>` delegate cleanly.
+    assert_eq!(env.ok(&["attach", "--list"]), "tok:1\tLabel tok:1\n");
+    assert_eq!(
+        env.ok(&["attach", "--provider", "mock", "tok:1"]),
+        "attached:tok:1\n"
+    );
+
+    // 8. When the provider fails, Spaces warns and falls back to a local shell.
+    fs::write(prov_dir.join("fail_open"), "1").unwrap();
+    let out = env
+        .command(&["new", app.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("opening a local terminal instead"),
+        "expected fallback warning, got: {stderr}"
+    );
+    let ran = env.ran(6);
+    assert!(
+        !ran[5].contains("attach --provider mock"),
+        "fallback should open a local terminal, got: {}",
+        ran[5]
+    );
+}
+
+#[test]
+fn session_provider_restore_reattaches_live_and_recreates_gone() {
+    let env = Env::new();
+    let prov_dir = install_mock_provider(&env, "mock");
+    fs::write(prov_dir.join("alive.json"), r#"["tok:live"]"#).unwrap();
+    env.write_config("[sessions]\nprovider = \"mock\"\n");
+
+    let app = env.dir("app");
+    env.add_window("1");
+    env.set_active("1");
+
+    let session_file = env.state().join("saved.json");
+    fs::create_dir_all(env.state()).unwrap();
+    let saved = json!({
+        "version": 1,
+        "instance": "old",
+        "saved_at": 1,
+        "active": "s1",
+        "spaces": [{
+            "id": "s1",
+            "name": "App",
+            "folder": app.to_str().unwrap(),
+            "last": 1,
+            "windows": [
+                {
+                    "tab": 1,
+                    "terminal": {
+                        "folder": app.to_str().unwrap(),
+                        "attached": { "provider": "mock", "token": "tok:live" }
+                    }
+                },
+                {
+                    "tab": 1,
+                    "terminal": {
+                        "folder": app.to_str().unwrap(),
+                        "attached": { "provider": "mock", "token": "tok:gone" }
+                    }
+                }
+            ]
+        }]
+    });
+    fs::write(&session_file, serde_json::to_string_pretty(&saved).unwrap()).unwrap();
+
+    env.ok(&["restore", session_file.to_str().unwrap()]);
+    let ran = env.ran(2);
+    assert!(
+        ran[0].contains("attach --provider mock --close-on-hangup tok:live"),
+        "live token should reattach directly, got: {}",
+        ran[0]
+    );
+    assert!(
+        ran[1].contains("attach --provider mock --close-on-hangup tok:1"),
+        "gone token should recreate via provider open, got: {}",
+        ran[1]
+    );
+
+    let log = read_rpc_log(&prov_dir);
+    let opens: Vec<&Value> = log.iter().filter(|r| r["method"] == "open").collect();
+    assert_eq!(
+        opens.len(),
+        1,
+        "only gone terminal should call open: {log:#?}"
+    );
+    assert_eq!(
+        opens[0]["params"]["join_token"], "tok:live",
+        "second terminal on same tab should join the reattached live token"
+    );
+}
+
+#[test]
+fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
+    let env = Env::new();
+    let prov_dir = install_mock_provider(&env, "mock");
+    env.write_config("[sessions]\nprovider = \"mock\"\n");
+
+    let alpha = env.dir("alpha");
+    let beta = env.dir("beta");
+    let remote_dir = env.dir("remote-proj");
+
+    env.add_window("1");
+    let w1 = env.add_terminal("s1:1", &alpha);
+    env.set_attached(&w1, &json!({"provider": "mock", "token": "tok:existing"}));
+    let _w2 = env.add_terminal("s2:1", &beta);
+    env.set_active("s1:1");
+
+    // Pre-mark `tok:pending` in `pending/` so watch must NOT adopt it.
+    let pending_dir = env.root.path().join("run/omarchy-spaces/pending");
+    omarchy_spaces::provider::pending::mark(
+        &pending_dir,
+        &omarchy_spaces::provider::Terminal {
+            provider: "mock".into(),
+            token: "tok:pending".into(),
+        },
+    );
+
+    let mut watch = env
+        .command(&["watch"])
+        .env("SPACES_CLOSE_GRACE_MS", "150")
+        .env("SPACES_MOVE_SETTLE_MS", "100")
+        .env("SPACES_PENDING_TTL_MS", "30000")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for watch to emit its initial snapshot line so the reconciler is up.
+    let mut reader = std::io::BufReader::new(watch.stdout.take().unwrap());
+    let mut first_line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut first_line).unwrap();
+    assert!(!first_line.trim().is_empty());
+
+    // 1. Changing folder in an attached space syncs the new space label to the provider.
+    env.cd(&w1, &beta);
+    wait_for_rpc(&prov_dir, |log| {
+        log.iter().any(|r| {
+            r["method"] == "rename_space"
+                && r["params"]["space_id"] == "s1"
+                && r["params"]["label"] == "beta"
+        })
+    });
+
+    // 2. A raw Hyprland move (bypassing `space window send`) syncs via `place` after settle.
+    env.move_window(&w1, "s2:1");
+    env.event("movewindow>>1,s2:1");
+    wait_for_rpc(&prov_dir, |log| {
+        log.iter().any(|r| {
+            r["method"] == "place"
+                && r["params"]["token"] == "tok:existing"
+                && r["params"]["space_id"] == "s2"
+        })
+    });
+
+    // 3. Remote terminals from `watch` are silently adopted (grouping `same_tab_as`),
+    //    while `tok:pending` is skipped.
+    let events = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({
+            "event": "terminal_up",
+            "token": "tok:remote1",
+            "space_label": "Mobile",
+            "dir": remote_dir.to_str().unwrap()
+        }),
+        json!({
+            "event": "terminal_up",
+            "token": "tok:remote2",
+            "same_tab_as": "tok:remote1",
+            "dir": remote_dir.to_str().unwrap()
+        }),
+        json!({
+            "event": "terminal_up",
+            "token": "tok:pending",
+            "dir": remote_dir.to_str().unwrap()
+        }),
+        json!({"event": "ready"}),
+    );
+    fs::write(prov_dir.join("watch.jsonl"), events).unwrap();
+
+    let ran = env.ran(2);
+    assert!(
+        ran.iter()
+            .any(|l| l.contains("attach --provider mock --close-on-hangup tok:remote1")),
+        "expected remote1 adoption, got: {ran:#?}"
+    );
+    assert!(
+        ran.iter()
+            .any(|l| l.contains("attach --provider mock --close-on-hangup tok:remote2")),
+        "expected remote2 adoption, got: {ran:#?}"
+    );
+    assert!(
+        !ran.iter().any(|l| l.contains("tok:pending")),
+        "pending token must not be adopted: {ran:#?}"
+    );
+    let log = wait_for_rpc(&prov_dir, |log| {
+        let p1 = log
+            .iter()
+            .find(|r| r["method"] == "place" && r["params"]["token"] == "tok:remote1");
+        let p2 = log
+            .iter()
+            .find(|r| r["method"] == "place" && r["params"]["token"] == "tok:remote2");
+        p1.is_some() && p2.is_some()
+    });
+    let p1 = log
+        .iter()
+        .find(|r| r["method"] == "place" && r["params"]["token"] == "tok:remote1")
+        .unwrap();
+    let p2 = log
+        .iter()
+        .find(|r| r["method"] == "place" && r["params"]["token"] == "tok:remote2")
+        .unwrap();
+    assert_eq!(
+        p1["params"]["space_id"], p2["params"]["space_id"],
+        "same_tab_as sibling must adopt into the same space"
+    );
+    assert_eq!(
+        p1["params"]["tab"], p2["params"]["tab"],
+        "same_tab_as sibling must adopt onto the same tab"
+    );
+
+    // 4. Closing an attached desktop window triggers the close backstop after `close_grace`.
+    env.close_window(&w1);
+    env.event("closewindow>>1");
+    wait_for_rpc(&prov_dir, |log| {
+        log.iter()
+            .any(|r| r["method"] == "close_terminal" && r["params"]["token"] == "tok:existing")
+    });
+
+    let _ = watch.kill();
+    let _ = watch.wait();
 }

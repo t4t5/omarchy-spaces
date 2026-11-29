@@ -31,6 +31,18 @@ pub fn resuming_terminal() -> String {
     terminal_running(Some(&space_shell()))
 }
 
+/// The command that opens a terminal attached to a session provider
+/// via `space attach --provider <name> --close-on-hangup <token>`.
+pub fn attach_terminal(provider: &str, token: &str) -> String {
+    let program = format!(
+        "{} attach --provider {} --close-on-hangup {}",
+        space_exe(),
+        crate::terminal::shell_quote(provider),
+        crate::terminal::shell_quote(token),
+    );
+    terminal_running(Some(&program))
+}
+
 fn terminal_running(program: Option<&str>) -> String {
     let ghostty = prefers_ghostty(&paths::config_dir()) && on_path("ghostty");
     omarchy_terminal(ghostty, program)
@@ -77,13 +89,19 @@ pub fn app_launcher() -> &'static str {
     }
 }
 
-/// This program, to run as `space shell`, by its path so it needn't be on
+/// This program's executable path, single-quoted for `sh`, so it needn't be on
 /// the terminal's PATH.
-fn space_shell() -> String {
+fn space_exe() -> String {
     let exe = std::env::current_exe()
         .map(|exe| exe.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "space".into());
-    format!("'{}' shell", exe.replace('\'', "'\\''"))
+    crate::terminal::shell_quote(&exe)
+}
+
+/// This program, to run as `space shell`, by its path so it needn't be on
+/// the terminal's PATH.
+fn space_shell() -> String {
+    format!("{} shell", space_exe())
 }
 
 pub fn on_path(program: &str) -> bool {

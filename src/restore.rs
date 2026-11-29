@@ -19,6 +19,7 @@ use crate::live::{Live, Row, Snapshot, SpaceWindow};
 use crate::monitors::Blocks;
 use crate::name::{self, HOME};
 use crate::paths;
+use crate::provider::{self, OpenRequest, pending};
 use crate::reserve;
 use crate::session::{self, Session};
 use crate::shell;
@@ -74,6 +75,7 @@ pub(crate) fn session_of(
                     let kind = session::WindowKind::Terminal(session::Terminal {
                         folder: Some(folder),
                         conversation,
+                        attached: t.shell.attached.clone(),
                     });
                     session_window(snapshot, window, kind, before)
                 })
@@ -277,6 +279,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             id: String::new(),
             // In the sidebar, they keep their order.
             order: now + spaces.len() as u64,
+            tab_tokens: HashMap::new(),
         };
         if !space.saved.windows.is_empty() {
             space.open_terminals(&hypr, &config, &mut opened, || {
@@ -379,6 +382,9 @@ struct Restoring {
     /// The windows of `saved`, those open by now.
     addresses: Vec<Option<String>>,
     order: u64,
+    /// First opaque terminal token opened/reattached per tab key, so multiple
+    /// terminals restored on the same tab can pass `join_token`.
+    tab_tokens: HashMap<(u8, String), String>,
 }
 
 impl Restoring {
@@ -419,6 +425,15 @@ impl Restoring {
             }
             _ => HOME.to_string(),
         };
+        let space_label = if self.saved.home {
+            HOME.to_string()
+        } else {
+            self.saved
+                .name
+                .clone()
+                .or_else(|| self.saved.folder.as_ref().map(|f| f.checkout().name()))
+                .unwrap_or_else(|| self.id.clone())
+        };
         let mut opening = Some(opening);
         for n in 0..self.saved.windows.len() {
             let window = &self.saved.windows[n];
@@ -427,8 +442,18 @@ impl Restoring {
             };
             let token = format!("{}-{}-{n}", std::process::id(), self.id);
             let opening = || opening.take().map_or(Ok(()), |opening| opening());
+            let tab_label = self.saved.tabs.get(&window.tab).map(String::as_str);
             let address = reopen_terminal(
-                hypr, config, &self.id, window.tab, terminal, &token, opening,
+                hypr,
+                config,
+                &self.id,
+                &space_label,
+                &mut self.tab_tokens,
+                window.tab,
+                tab_label,
+                terminal,
+                &token,
+                opening,
             )?;
             self.opened(n, address, opened);
         }
@@ -541,11 +566,15 @@ impl Restoring {
 
 /// Opens a saved terminal, calling `opening` once it's on its way, and
 /// returns its window once it's up. `token` tells its window from others.
+#[allow(clippy::too_many_arguments)]
 fn reopen_terminal(
     hypr: &Hypr,
     config: &Config,
     id: &str,
+    space_label: &str,
+    tab_tokens: &mut HashMap<(u8, String), String>,
     tab: u8,
+    tab_label: Option<&str>,
     terminal: &session::Terminal,
     token: &str,
     opening: impl FnOnce() -> Result<()>,
@@ -553,7 +582,16 @@ fn reopen_terminal(
     let workspace = session_workspace(id, tab);
     let events = hypr.events()?;
     hypr.dispatch(&hypr::exec_on(
-        &restored_command(config, id, terminal, token),
+        &restored_command(
+            config,
+            id,
+            space_label,
+            tab_tokens,
+            tab,
+            tab_label,
+            terminal,
+            token,
+        ),
         &format!("{} silent", live_selector(hypr, id, tab)),
     ))?;
     opening()?;
@@ -621,9 +659,14 @@ fn open_browser(
 }
 
 /// The command for a saved terminal.
+#[allow(clippy::too_many_arguments)]
 fn restored_command(
     config: &Config,
     id: &str,
+    space_label: &str,
+    tab_tokens: &mut HashMap<(u8, String), String>,
+    tab: u8,
+    tab_label: Option<&str>,
     terminal: &session::Terminal,
     token: &str,
 ) -> String {
@@ -634,14 +677,65 @@ fn restored_command(
         .map(Folder::path)
         .and_then(|dir| dir.ancestors().find(|dir| dir.is_dir()))
         .map_or_else(paths::home, Path::to_path_buf);
-    let resume = terminal
+    let mut env = vec![(shell::RESTORE, token), (crate::context::SPACE_ID_ENV, id)];
+
+    // If this terminal was backed by a session provider terminal that is still
+    // alive (e.g. after a Hyprland restart), re-attach straight to it.
+    if let Some(saved_ref) = &terminal.attached
+        && let Ok(prov) = provider::by_name(&saved_ref.provider)
+        && prov.alive(&saved_ref.token)
+    {
+        pending::mark(&paths::pending_dir(), saved_ref);
+        tab_tokens
+            .entry((tab, saved_ref.provider.clone()))
+            .or_insert_with(|| saved_ref.token.clone());
+        let launcher = launch::attach_terminal(&saved_ref.provider, &saved_ref.token);
+        return terminal::command_in(&launcher, &dir, &env);
+    }
+
+    let resume_conv = terminal
         .conversation
         .as_ref()
         // Its conversations are by folder.
         .filter(|c| config.restore.agents && dir == c.folder)
-        .filter(|c| c.command().is_some())
-        .map(|c| format!("{} {}", c.agent, c.id));
-    let mut env = vec![(shell::RESTORE, token), (crate::context::SPACE_ID_ENV, id)];
+        .filter(|c| c.command().is_some());
+
+    if config.sessions.provider != "local" {
+        let resume_argv: Vec<String> = resume_conv
+            .and_then(|c| c.command())
+            // A shell line (`claude --resume <id> || claude`), and the
+            // provider runs an argv, so a shell has to read it.
+            .map(|cmd| vec!["sh".into(), "-c".into(), cmd])
+            .unwrap_or_default();
+        let join_token = tab_tokens
+            .get(&(tab, config.sessions.provider.clone()))
+            .cloned();
+        if let Ok(opened) = provider::open_with_fallback(
+            &config.sessions.provider,
+            &OpenRequest {
+                space_id: id.to_string(),
+                space_label: space_label.to_string(),
+                tab: Some(tab),
+                tab_label: tab_label.map(String::from),
+                join_token,
+                dir: dir.clone(),
+                command: resume_argv,
+                env: vec![(crate::context::SPACE_ID_ENV.to_string(), id.to_string())],
+            },
+        ) {
+            if let Some(term) = &opened.terminal {
+                tab_tokens
+                    .entry((tab, term.provider.clone()))
+                    .or_insert_with(|| term.token.clone());
+            }
+            for (k, v) in &opened.extra_env {
+                env.push((k, v.as_str()));
+            }
+            return terminal::command_in(&opened.launcher, &dir, &env);
+        }
+    }
+
+    let resume = resume_conv.map(|c| format!("{} {}", c.agent, c.id));
     let command = match &resume {
         Some(resume) => {
             env.push((shell::RESUME, resume));
