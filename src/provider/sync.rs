@@ -28,7 +28,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
+use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -191,8 +194,10 @@ pub struct State {
     /// alive on provider.
     closing: HashMap<Handle, ClosingEntry>,
     /// Handles whose desktop window (`close_on_hangup: false`) disappeared
-    /// without `Down`; suppresses re-adoption without reaping.
-    detached: HashSet<Handle>,
+    /// without `Down`; suppresses re-adoption without reaping. Persisted in
+    /// `$XDG_RUNTIME_DIR/omarchy-spaces/detached.json` across `space watch`
+    /// restarts.
+    detached: BTreeSet<Handle>,
     /// Desired provider space labels `(space_id, provider) -> label`.
     wanted_labels: BTreeMap<(String, String), String>,
     /// Last successfully pushed space labels `(space_id, provider) -> label`.
@@ -223,7 +228,7 @@ impl State {
             known_place: HashMap::new(),
             moved_since: HashMap::new(),
             closing: HashMap::new(),
-            detached: HashSet::new(),
+            detached: BTreeSet::new(),
             wanted_labels: BTreeMap::new(),
             pushed_labels: HashMap::new(),
             label_retry: HashMap::new(),
@@ -232,6 +237,16 @@ impl State {
             recently_down: HashSet::new(),
             recent_adopted: HashMap::new(),
         }
+    }
+
+    /// Seeds the detached-handle set from persisted runtime state on startup.
+    pub fn set_detached(&mut self, detached: BTreeSet<Handle>) {
+        self.detached = detached;
+    }
+
+    /// Handles currently suppressed from re-adoption after detaching on desktop.
+    pub fn detached(&self) -> &BTreeSet<Handle> {
+        &self.detached
     }
 
     /// Which non-local providers currently need a live `watch` stream (the
@@ -599,8 +614,9 @@ impl State {
             let mut candidates: Vec<(u64, Handle, LiveItem)> = self
                 .provider_live
                 .iter()
-                .filter(|(key, _)| {
-                    !self.initial_burst.contains_key(&key.provider)
+                .filter(|(key, entry)| {
+                    !entry.item.detached
+                        && !self.initial_burst.contains_key(&key.provider)
                         && !self.desktop.attached.contains_key(*key)
                         && !self.closing.contains_key(*key)
                         && !self.detached.contains(*key)
@@ -663,8 +679,9 @@ impl State {
             consider(*since + self.timings.move_settle);
         }
         if has_opening
-            && self.provider_live.keys().any(|k| {
-                !self.initial_burst.contains_key(&k.provider)
+            && self.provider_live.iter().any(|(k, entry)| {
+                !entry.item.detached
+                    && !self.initial_burst.contains_key(&k.provider)
                     && !self.desktop.attached.contains_key(k)
                     && !self.closing.contains_key(k)
                     && !self.detached.contains(k)
@@ -818,7 +835,10 @@ fn spawn_worker() -> Sender<Msg> {
     std::thread::spawn(move || {
         let timings = Timings::from_env();
         let pending_dir = paths::pending_dir();
+        let detached_path = paths::detached_file();
+        let mut saved_detached = load_detached(&detached_path);
         let mut state = State::new(timings);
+        state.set_detached(saved_detached.clone());
         let mut watchers: HashMap<String, WatchProcess> = HashMap::new();
         let mut unsupported: HashSet<String> = HashSet::new();
         let mut warned: HashSet<String> = HashSet::new();
@@ -955,6 +975,12 @@ fn spawn_worker() -> Sender<Msg> {
                 }
             }
 
+            if state.detached() != &saved_detached
+                && save_detached(&detached_path, state.detached()).is_ok()
+            {
+                saved_detached = state.detached().clone();
+            }
+
             // Sleep until either an event arrives or the next timer deadline hits.
             let now = Instant::now();
             let mut next_wake = state.next_deadline(now, has_opening);
@@ -1059,6 +1085,36 @@ fn handle_msg(
     }
 }
 
+fn load_detached(path: &Path) -> BTreeSet<Handle> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_detached(path: &Path, detached: &BTreeSet<Handle>) -> std::io::Result<()> {
+    if detached.is_empty() {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        };
+    }
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let body = serde_json::to_string(detached).map_err(std::io::Error::other)? + "\n";
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(
+        ".detached-tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 fn spawn_provider_watch(provider: &str, tx: Sender<Msg>) -> anyhow::Result<WatchProcess> {
     let prov = by_name(provider)?;
     let Some(mut proc) = prov.spawn_watch()? else {
@@ -1137,6 +1193,7 @@ mod tests {
             tab_label: None,
             tab_peers: tab_peers.iter().map(|s| (*s).to_string()).collect(),
             dir: Some(PathBuf::from("/tmp")),
+            detached: false,
         }
     }
 
@@ -1307,6 +1364,41 @@ mod tests {
             step_lifecycle(&mut state, at(61), false, |_| false).as_slice(),
             [Action::Adopt { provider, item }] if provider == "alpha" && item.token == "tok:1"
         ));
+    }
+
+    #[test]
+    fn provider_detached_item_and_persisted_detached_survive_watch_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("detached.json");
+        let t0 = Instant::now();
+        let h1 = handle("alpha", "tok:1");
+        let h_gone = handle("alpha", "tok:gone");
+
+        // Persist two detached handles, simulating `space watch` exiting.
+        let mut persisted = BTreeSet::new();
+        persisted.insert(h1.clone());
+        persisted.insert(h_gone);
+        save_detached(&path, &persisted).unwrap();
+
+        // Fresh `State` after `space watch` restarts loads them back.
+        let mut state = State::new(Timings::default());
+        state.set_detached(load_detached(&path));
+        state.observe_desktop(desktop("alpha", &[], &[], false), t0);
+        state.begin_watch("alpha");
+        state.observe_event("alpha", WatchEvent::Up(live_item("tok:1", None, None, &[])));
+        let mut bg = live_item("tok:bg", None, None, &[]);
+        bg.detached = true;
+        state.observe_event("alpha", WatchEvent::Up(bg));
+        state.observe_event("alpha", WatchEvent::Ready);
+
+        // Neither the persisted detached handle nor the provider-marked
+        // `detached: true` item is adopted, and `tok:gone` is pruned on Ready.
+        assert!(step_lifecycle(&mut state, t0, false, |_| false).is_empty());
+        assert_eq!(state.detached(), &BTreeSet::from([h1]));
+
+        // Saving an empty detached set removes the file cleanly.
+        save_detached(&path, &BTreeSet::new()).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

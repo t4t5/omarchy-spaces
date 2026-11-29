@@ -5644,9 +5644,9 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
     });
 
     // 3. Remote terminals from `watch` are silently adopted (grouping `tab_peers`),
-    //    while `tok:pending` is skipped.
+    //    while `tok:pending` and provider-marked `detached: true` items are skipped.
     let events = format!(
-        "{}\n{}\n{}\n{}\n",
+        "{}\n{}\n{}\n{}\n{}\n",
         json!({
             "event": "up",
             "token": "tok:remote1",
@@ -5663,6 +5663,12 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
         json!({
             "event": "up",
             "token": "tok:pending",
+            "dir": remote_dir.to_str().unwrap()
+        }),
+        json!({
+            "event": "up",
+            "token": "tok:background",
+            "detached": true,
             "dir": remote_dir.to_str().unwrap()
         }),
         json!({"event": "ready"}),
@@ -5683,6 +5689,10 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
     assert!(
         !ran.iter().any(|l| l.contains("tok:pending")),
         "pending token must not be adopted: {ran:#?}"
+    );
+    assert!(
+        !ran.iter().any(|l| l.contains("tok:background")),
+        "detached: true token must not be adopted: {ran:#?}"
     );
     let log = wait_for_rpc(&prov_dir, |log| {
         let p1 = log
@@ -5734,6 +5744,14 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
         !log.iter()
             .any(|r| r["method"] == "close" && r["params"]["token"] == "tok:detached"),
         "window without close_on_hangup must not be reaped: {log:#?}"
+    );
+    let detached_file = env.root.path().join("run/omarchy-spaces/detached.json");
+    let detached_json: Value =
+        serde_json::from_str(&fs::read_to_string(&detached_file).unwrap()).unwrap();
+    assert_eq!(
+        detached_json,
+        json!([{"provider": "mock", "token": "tok:detached"}]),
+        "detached handle must persist across watch restarts"
     );
 
     let _ = watch.kill();

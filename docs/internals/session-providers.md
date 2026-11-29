@@ -76,11 +76,12 @@ Executed directly via `exec` by `space attach` so the provider owns the terminal
 A long-lived process supervised by the primary `space watch` whenever the provider is configured or has attached windows. Prints one JSON event per line to stdout:
 
 ```json
-{"event": "up", "token": "tok:1", "space_id": "s1", "same_space_as": null, "space_label": "demo", "tab": 1, "tab_label": null, "tab_peers": ["tok:2"], "dir": "/home/user/demo"}
+{"event": "up", "token": "tok:1", "space_id": "s1", "same_space_as": null, "space_label": "demo", "tab": 1, "tab_label": null, "tab_peers": ["tok:2"], "dir": "/home/user/demo", "detached": false}
 {"event": "down", "token": "tok:1"}
 {"event": "ready"}
 ```
 
 - Emit `up` for every currently live item on connect, followed by `ready`, then stream incremental `up` and `down` events.
+- Set `"detached": true` on `up` (optional, defaults to `false`) for live background items that Spaces should not auto-adopt onto the desktop. Spaces also persists desktop-detached (`close_on_hangup: false`) handles in `$XDG_RUNTIME_DIR/omarchy-spaces/detached.json` so `space watch` restarts don't re-adopt them even for providers that don't track `detached`.
 - If a provider does not support `watch`, exit with an error containing `watch is not supported` or `unknown command 'watch'`; Spaces disables inbound adoption for that provider without retrying.
 - When `space watch` stops supervising a provider, it sends `SIGTERM` before `SIGKILL` so `watch` can disconnect cleanly from its daemon.

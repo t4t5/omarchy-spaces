@@ -201,6 +201,10 @@ pub struct LiveItem {
     pub tab_peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<PathBuf>,
+    /// When `true`, the item is live in the background (detached) and Spaces
+    /// should not auto-adopt a desktop window for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detached: bool,
 }
 
 /// One newline-delimited JSON event printed by `space-session-<name> watch`.

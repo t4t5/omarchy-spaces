@@ -59,6 +59,13 @@ pub fn pending_dir() -> PathBuf {
     runtime_dir().join("pending")
 }
 
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/detached.json`: handles detached on
+/// desktop (`close_on_hangup: false`) so `space watch` restarts don't
+/// re-adopt them while they remain live on their provider.
+pub fn detached_file() -> PathBuf {
+    runtime_dir().join("detached.json")
+}
+
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/status/`: ephemeral status reports from
 /// terminals, scripts and agents (`space status`).
 pub fn status_dir() -> PathBuf {
