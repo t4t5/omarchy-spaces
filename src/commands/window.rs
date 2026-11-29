@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::space::{landing_tab, neighbour};
 use super::{
-    SpaceTarget, forget, hold_tabs, join_token_for, place_terminals, remember, selector, take_turn,
+    SpaceTarget, forget, hold_tabs, join_token_for, place_handles, remember, selector, take_turn,
 };
 use crate::hypr::{self, Hypr};
 use crate::list;
@@ -139,9 +139,9 @@ pub fn window_to_tab(slot: u8, silent: bool, window: Option<&str>) -> Result<()>
         }
         Location::Home { .. } => mover.to_home(&hypr, slot, key, silent)?,
     }
-    if let Some(term) = moved_terminal {
-        place_terminals(
-            &[term],
+    if let Some(handle) = moved_terminal {
+        place_handles(
+            &[handle],
             here.space(),
             space_label,
             Some(key),
@@ -206,17 +206,17 @@ pub fn send_window(target: SpaceTarget, silent: bool, window: Option<&str>) -> R
     } else {
         mover.to(&hypr, &selector(&hypr.workspaces()?, &id, key), silent)?;
     }
-    if let Some(term) = moved_terminal {
+    if let Some(handle) = moved_terminal {
         let dest_join = seen
             .as_ref()
-            .and_then(|(_, live)| join_token_for(live, &id, key, &term.provider));
+            .and_then(|(_, live)| join_token_for(live, &id, key, &handle.provider));
         let dest_tab_label = rows
             .iter()
             .find(|r| r.id == id)
             .and_then(|r| r.tabs.get(&key))
             .map(String::as_str);
-        place_terminals(
-            &[term],
+        place_handles(
+            &[handle],
             &id,
             to_label,
             Some(key),

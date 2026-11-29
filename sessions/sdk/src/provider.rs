@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::protocol::{
-    AliveRequest, CloseSpaceRequest, CloseTerminalRequest, ListedItem, OpenRequest, OpenResponse,
-    PROTOCOL_VERSION, PlaceRequest, RenameSpaceRequest, RenameTabRequest, RpcRequest, RpcResponse,
+    AliveRequest, CloseRequest, ListedItem, OpenRequest, OpenResponse, PROTOCOL_VERSION,
+    PlaceRequest, RpcRequest, RpcResponse, SpaceCloseRequest, SpaceRenameRequest, TabRenameRequest,
     WatchEvent,
 };
 
@@ -17,45 +17,44 @@ pub trait Provider {
     /// Short lowercase provider name (e.g. `tmux`, `ssh`, ...).
     fn name(&self) -> &'static str;
 
-    /// Opens a new terminal in a space and returns its opaque token.
+    /// Opens a new session item in a space and returns its opaque token.
     fn open(&self, req: &OpenRequest) -> Result<OpenResponse>;
 
-    /// Returns whether `token` still points to a live terminal on the provider.
+    /// Returns whether `token` still points to a live item on the provider.
     fn alive(&self, token: &str) -> Result<bool>;
 
     /// Updates a space's display name on the provider, if applicable.
-    fn rename_space(&self, req: &RenameSpaceRequest) -> Result<()>;
+    fn space_rename(&self, req: &SpaceRenameRequest) -> Result<()>;
 
     /// Updates a tab's display name on the provider, if applicable.
-    fn rename_tab(&self, _req: &RenameTabRequest) -> Result<()> {
+    fn tab_rename(&self, _req: &TabRenameRequest) -> Result<()> {
         Ok(())
     }
 
-    /// Tears down the provider's session/terminals when `space close` runs.
-    fn close_space(&self, req: &CloseSpaceRequest) -> Result<()>;
+    /// Tears down the provider's session/items when `space close` runs.
+    fn space_close(&self, req: &SpaceCloseRequest) -> Result<()>;
 
-    /// Tears down a single terminal on the provider (and its container if
-    /// empty). Must be idempotent when the terminal is already gone.
-    fn close_terminal(&self, _req: &CloseTerminalRequest) -> Result<()> {
+    /// Tears down a single item on the provider (and its container if empty).
+    /// Must be idempotent when already gone.
+    fn close(&self, _req: &CloseRequest) -> Result<()> {
         Ok(())
     }
 
-    /// Assigns or moves a live terminal to `req.space_id` (and optional tab) on
+    /// Assigns or moves a live item to `req.space_id` (and optional tab) on
     /// the provider. Must be idempotent.
     fn place(&self, _req: &PlaceRequest) -> Result<()> {
         Ok(())
     }
 
-    /// Lists live sessions or terminals on this provider.
+    /// Lists live items or sessions on this provider.
     fn list(&self) -> Result<Vec<ListedItem>>;
 
-    /// Attaches the current terminal interactively to `token` (or a default
-    /// live terminal when `None`), writing live state to
-    /// `$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json`.
+    /// Attaches interactively to `token` (or a default live item when `None`),
+    /// writing live state to `$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json`.
     fn attach(&self, token: Option<&str>, close_on_hangup: bool) -> Result<()>;
 
-    /// Streams live terminal lifecycle events to `emit` until the provider
-    /// connection drops or `emit` returns an error (such as broken stdout).
+    /// Streams live lifecycle events to `emit` until the provider connection
+    /// drops or `emit` returns an error (such as broken stdout).
     fn watch(&self, _emit: &mut dyn FnMut(WatchEvent) -> Result<()>) -> Result<()> {
         bail!("watch is not supported by provider '{}'", self.name())
     }
@@ -182,28 +181,28 @@ pub fn handle_rpc_str(provider: &dyn Provider, raw: &str) -> Result<Value> {
             let live = provider.alive(&params.token)?;
             Ok(json!(live))
         }
-        "rename_space" => {
-            let params: RenameSpaceRequest =
-                serde_json::from_value(req.params).context("invalid params for rename_space")?;
-            provider.rename_space(&params)?;
+        "space_rename" => {
+            let params: SpaceRenameRequest =
+                serde_json::from_value(req.params).context("invalid params for space_rename")?;
+            provider.space_rename(&params)?;
             Ok(json!({}))
         }
-        "rename_tab" => {
-            let params: RenameTabRequest =
-                serde_json::from_value(req.params).context("invalid params for rename_tab")?;
-            provider.rename_tab(&params)?;
+        "tab_rename" => {
+            let params: TabRenameRequest =
+                serde_json::from_value(req.params).context("invalid params for tab_rename")?;
+            provider.tab_rename(&params)?;
             Ok(json!({}))
         }
-        "close_space" => {
-            let params: CloseSpaceRequest =
-                serde_json::from_value(req.params).context("invalid params for close_space")?;
-            provider.close_space(&params)?;
+        "space_close" => {
+            let params: SpaceCloseRequest =
+                serde_json::from_value(req.params).context("invalid params for space_close")?;
+            provider.space_close(&params)?;
             Ok(json!({}))
         }
-        "close_terminal" => {
-            let params: CloseTerminalRequest =
-                serde_json::from_value(req.params).context("invalid params for close_terminal")?;
-            provider.close_terminal(&params)?;
+        "close" => {
+            let params: CloseRequest =
+                serde_json::from_value(req.params).context("invalid params for close")?;
+            provider.close(&params)?;
             Ok(json!({}))
         }
         "place" => {
@@ -241,11 +240,11 @@ mod tests {
             Ok(token == "live")
         }
 
-        fn rename_space(&self, _req: &RenameSpaceRequest) -> Result<()> {
+        fn space_rename(&self, _req: &SpaceRenameRequest) -> Result<()> {
             Ok(())
         }
 
-        fn close_space(&self, _req: &CloseSpaceRequest) -> Result<()> {
+        fn space_close(&self, _req: &SpaceCloseRequest) -> Result<()> {
             Ok(())
         }
 

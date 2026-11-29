@@ -14,9 +14,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use space_session::{
-    AliveRequest, CloseSpaceRequest, CloseTerminalRequest, ListedItem, OpenRequest, OpenResponse,
-    PROTOCOL_VERSION, PlaceRequest, RenameSpaceRequest, RenameTabRequest, RpcRequest, RpcResponse,
-    Terminal,
+    AliveRequest, CloseRequest, Handle, ListedItem, OpenRequest, OpenResponse, PROTOCOL_VERSION,
+    PlaceRequest, RpcRequest, RpcResponse, SpaceCloseRequest, SpaceRenameRequest, TabRenameRequest,
 };
 
 use super::Opened;
@@ -85,7 +84,7 @@ impl ExternalProvider {
         Ok(Opened {
             launcher: launch::attach_terminal(&self.name, &resp.token),
             extra_env: Vec::new(),
-            terminal: Some(Terminal {
+            handle: Some(Handle {
                 provider: self.name.clone(),
                 token: resp.token,
             }),
@@ -102,10 +101,10 @@ impl ExternalProvider {
         .unwrap_or(false)
     }
 
-    pub fn rename_space(&self, space_id: &str, label: Option<&str>) -> Result<()> {
+    pub fn space_rename(&self, space_id: &str, label: Option<&str>) -> Result<()> {
         let _: Value = self.rpc(
-            "rename_space",
-            &RenameSpaceRequest {
+            "space_rename",
+            &SpaceRenameRequest {
                 space_id: space_id.to_string(),
                 label: label.map(String::from),
             },
@@ -113,7 +112,7 @@ impl ExternalProvider {
         Ok(())
     }
 
-    pub fn rename_tab(
+    pub fn tab_rename(
         &self,
         space_id: &str,
         tab: u8,
@@ -121,8 +120,8 @@ impl ExternalProvider {
         tokens: &[String],
     ) -> Result<()> {
         match self.rpc::<_, Value>(
-            "rename_tab",
-            &RenameTabRequest {
+            "tab_rename",
+            &TabRenameRequest {
                 space_id: space_id.to_string(),
                 tab,
                 label: label.map(String::from),
@@ -135,20 +134,20 @@ impl ExternalProvider {
         }
     }
 
-    pub fn close_space(&self, space_id: &str) -> Result<()> {
+    pub fn space_close(&self, space_id: &str) -> Result<()> {
         let _: Value = self.rpc(
-            "close_space",
-            &CloseSpaceRequest {
+            "space_close",
+            &SpaceCloseRequest {
                 space_id: space_id.to_string(),
             },
         )?;
         Ok(())
     }
 
-    pub fn close_terminal(&self, token: &str) -> Result<()> {
+    pub fn close(&self, token: &str) -> Result<()> {
         match self.rpc::<_, Value>(
-            "close_terminal",
-            &CloseTerminalRequest {
+            "close",
+            &CloseRequest {
                 token: token.to_string(),
             },
         ) {

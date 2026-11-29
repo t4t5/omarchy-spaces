@@ -3,9 +3,9 @@
 //!
 //! Spaces' core commands, restore logic, and terminal discovery speak only
 //! Spaces' own terms (`space_id`, `tab`, labels, folder, command) plus one
-//! opaque [`Terminal`] handle per terminal window — never a specific daemon's
-//! model. Adding another session provider (`tmux`, `zellij`, remote SSH, etc.)
-//! is just an executable named `space-session-<name>` on `PATH` (or in
+//! opaque [`Handle`] per session item — never a specific daemon's model.
+//! Adding another session provider (`tmux`, `zellij`, remote SSH, etc.) is
+//! just an executable named `space-session-<name>` on `PATH` (or in
 //! `~/.local/libexec/omarchy-spaces/`).
 
 pub mod external;
@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 
 pub use space_session::{
-    ATTACHED_STATE_VERSION, AliveRequest, AttachedState, CloseSpaceRequest, CloseTerminalRequest,
-    ListedItem, LiveTerminal, OpenRequest, OpenResponse, PlaceRequest, RenameSpaceRequest,
-    RenameTabRequest, Terminal, WatchEvent, read_attached_state,
+    ATTACHED_STATE_VERSION, AliveRequest, AttachedState, CloseRequest, Handle, ListedItem,
+    LiveItem, OpenRequest, OpenResponse, PlaceRequest, SpaceCloseRequest, SpaceRenameRequest,
+    TabRenameRequest, WatchEvent, read_attached_state,
 };
 
 use crate::config::Config;
@@ -36,8 +36,8 @@ pub struct Opened {
     /// Extra environment variables the terminal launcher needs (e.g.
     /// `SPACES_RUN` for `local`).
     pub extra_env: Vec<(&'static str, String)>,
-    /// Opaque provider handle for the newly created terminal, if non-local.
-    pub terminal: Option<Terminal>,
+    /// Opaque provider handle for the newly created item, if non-local.
+    pub handle: Option<Handle>,
 }
 
 /// A resolved session provider: either the built-in zero-daemon `local`
@@ -75,15 +75,15 @@ impl SessionProvider {
     }
 
     /// Updates a space's display name on the provider, if applicable.
-    pub fn rename_space(&self, space_id: &str, label: Option<&str>) -> Result<()> {
+    pub fn space_rename(&self, space_id: &str, label: Option<&str>) -> Result<()> {
         match self {
             Self::Local => Ok(()),
-            Self::External(ext) => ext.rename_space(space_id, label),
+            Self::External(ext) => ext.space_rename(space_id, label),
         }
     }
 
     /// Updates a tab's display name on the provider, if applicable.
-    pub fn rename_tab(
+    pub fn tab_rename(
         &self,
         space_id: &str,
         tab: u8,
@@ -92,24 +92,24 @@ impl SessionProvider {
     ) -> Result<()> {
         match self {
             Self::Local => Ok(()),
-            Self::External(ext) => ext.rename_tab(space_id, tab, label, tokens),
+            Self::External(ext) => ext.tab_rename(space_id, tab, label, tokens),
         }
     }
 
-    /// Tears down the provider's session/terminals when `space close` runs.
-    pub fn close_space(&self, space_id: &str) -> Result<()> {
+    /// Tears down the provider's session/items when `space close` runs.
+    pub fn space_close(&self, space_id: &str) -> Result<()> {
         match self {
             Self::Local => Ok(()),
-            Self::External(ext) => ext.close_space(space_id),
+            Self::External(ext) => ext.space_close(space_id),
         }
     }
 
-    /// Tears down one live terminal on the provider (and its container if
-    /// empty). Idempotent when already gone.
-    pub fn close_terminal(&self, token: &str) -> Result<()> {
+    /// Tears down one live item on the provider (and its container if empty).
+    /// Idempotent when already gone.
+    pub fn close(&self, token: &str) -> Result<()> {
         match self {
             Self::Local => Ok(()),
-            Self::External(ext) => ext.close_terminal(token),
+            Self::External(ext) => ext.close(token),
         }
     }
 
@@ -201,8 +201,8 @@ pub fn open_with_fallback(provider_name: &str, req: &OpenRequest) -> Result<Open
     let _opening = pending::OpeningGuard::enter(&pending_dir);
     match provider.open(req) {
         Ok(opened) => {
-            if let Some(ref terminal) = opened.terminal {
-                pending::mark(&pending_dir, terminal);
+            if let Some(ref handle) = opened.handle {
+                pending::mark(&pending_dir, handle);
             }
             Ok(opened)
         }

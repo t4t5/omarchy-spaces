@@ -11,7 +11,7 @@ use serde::Serialize;
 use super::space::{neighbour, switch};
 use super::{
     SpaceTarget, focus, focus_with, forget, fresh_key, hold_tabs, live_selector, moved,
-    open_session_terminal, open_terminal_then, place_terminals, remember, resolve_dir,
+    open_session_terminal, open_terminal_then, place_handles, remember, resolve_dir,
     session_selector, session_workspace, take_turn, target_space,
 };
 use crate::context;
@@ -599,7 +599,7 @@ pub fn rename_tab(tab: Option<String>, new_name: String) -> Result<()> {
         }
         for (prov_name, tokens) in by_provider {
             if let Err(e) = crate::provider::by_name(&prov_name)
-                .and_then(|p| p.rename_tab(&id, key, new_name.as_deref(), &tokens))
+                .and_then(|p| p.tab_rename(&id, key, new_name.as_deref(), &tokens))
             {
                 eprintln!("space: warning: {e:#}");
             }
@@ -632,7 +632,7 @@ pub fn close_tab(tab: Option<String>) -> Result<()> {
         .filter(|c| on_tab(c.workspace.id, &c.workspace.name))
         .map(|c| c.address)
         .collect();
-    let attached: Vec<crate::provider::Terminal> = seen
+    let attached: Vec<crate::provider::Handle> = seen
         .as_ref()
         .and_then(|(_, live)| live.terminals.get(&id))
         .into_iter()
@@ -644,9 +644,9 @@ pub fn close_tab(tab: Option<String>) -> Result<()> {
     if on_tab(active.id, &active.name) {
         leave_tab(&hypr, &id, key, &active, true)?;
     }
-    for term in &attached {
+    for handle in &attached {
         if let Err(e) =
-            crate::provider::by_name(&term.provider).and_then(|p| p.close_terminal(&term.token))
+            crate::provider::by_name(&handle.provider).and_then(|p| p.close(&handle.token))
         {
             eprintln!("space: warning: {e:#}");
         }
@@ -722,7 +722,7 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
     if windows.is_empty() {
         bail!("nothing is open on tab {slot}");
     }
-    let moved_terminals: Vec<crate::provider::Terminal> = seen
+    let moved_handles: Vec<crate::provider::Handle> = seen
         .as_ref()
         .and_then(|(_, live)| live.terminals.get(&id))
         .into_iter()
@@ -775,8 +775,8 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
 
     let row = rows.iter().find(|r| r.id == id);
     let tab_label = row.and_then(|r| r.tabs.get(&key)).map(String::as_str);
-    place_terminals(
-        &moved_terminals,
+    place_handles(
+        &moved_handles,
         &to,
         if label.is_empty() { &to } else { label },
         Some(to_key),

@@ -9,7 +9,7 @@ pub mod tab;
 pub mod window;
 
 pub use crate::restore::restore;
-pub(crate) use adopt::adopt_terminal;
+pub(crate) use adopt::adopt_item;
 pub use space::{
     NewOptions, close, current, go, go_nth, icon, ls, meta_get, meta_rm, meta_set, new, rename,
     reorder, step,
@@ -33,7 +33,7 @@ use crate::hypr::{self, Hypr};
 use crate::live;
 use crate::name::{self, HOME};
 use crate::paths;
-use crate::provider::{self, OpenRequest, Opened, PlaceRequest, SessionProvider, Terminal};
+use crate::provider::{self, Handle, OpenRequest, Opened, PlaceRequest, SessionProvider};
 use crate::reserve;
 use crate::spaces::Store;
 use crate::state::{self, Last};
@@ -240,51 +240,51 @@ pub(super) fn providers_for_space(
         .collect()
 }
 
-/// Assigns or moves one or more attached provider terminals into `space_id`
+/// Assigns or moves one or more attached provider handles into `space_id`
 /// (and optional `tab` / `join_token`) on their session providers. When moving
-/// multiple terminals together (e.g. `space tab send`) with `join_token == None`,
-/// the first terminal's token per provider becomes `join_token` for the rest so
+/// multiple handles together (e.g. `space tab send`) with `join_token == None`,
+/// the first handle's token per provider becomes `join_token` for the rest so
 /// they stay grouped in the same destination tab.
-pub(crate) fn place_terminals(
-    terminals: &[Terminal],
+pub(crate) fn place_handles(
+    handles: &[Handle],
     space_id: &str,
     space_label: &str,
     tab: Option<u8>,
     join_token: Option<&str>,
     tab_label: Option<&str>,
 ) {
-    if terminals.is_empty() {
+    if handles.is_empty() {
         return;
     }
     let mut group_tokens: HashMap<String, String> = HashMap::new();
     if let Some(tok) = join_token
-        && let Some(first) = terminals.first()
+        && let Some(first) = handles.first()
     {
         group_tokens.insert(first.provider.clone(), tok.to_string());
     }
 
-    for term in terminals {
+    for handle in handles {
         let join = group_tokens
-            .get(&term.provider)
-            .filter(|t| t.as_str() != term.token)
+            .get(&handle.provider)
+            .filter(|t| t.as_str() != handle.token)
             .cloned();
         let req = PlaceRequest {
-            token: term.token.clone(),
+            token: handle.token.clone(),
             space_id: space_id.to_string(),
             space_label: space_label.to_string(),
             tab,
             tab_label: tab_label.map(String::from),
             join_token: join,
         };
-        match provider::by_name(&term.provider).and_then(|p| p.place(&req)) {
+        match provider::by_name(&handle.provider).and_then(|p| p.place(&req)) {
             Ok(()) => {
                 group_tokens
-                    .entry(term.provider.clone())
-                    .or_insert_with(|| term.token.clone());
+                    .entry(handle.provider.clone())
+                    .or_insert_with(|| handle.token.clone());
             }
             Err(e) => eprintln!(
                 "space: warning: can't place {} on {}: {e:#}",
-                term.token, term.provider
+                handle.token, handle.provider
             ),
         }
     }

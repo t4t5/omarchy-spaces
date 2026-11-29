@@ -723,10 +723,10 @@ fn restored_command(
                 env: vec![(crate::context::SPACE_ID_ENV.to_string(), id.to_string())],
             },
         ) {
-            if let Some(term) = &opened.terminal {
+            if let Some(handle) = &opened.handle {
                 tab_tokens
-                    .entry((tab, term.provider.clone()))
-                    .or_insert_with(|| term.token.clone());
+                    .entry((tab, handle.provider.clone()))
+                    .or_insert_with(|| handle.token.clone());
             }
             for (k, v) in &opened.extra_env {
                 env.push((k, v.as_str()));

@@ -35,11 +35,11 @@ Methods:
 |---|---|---|---|
 | `open` | Yes | `{ space_id, space_label, tab?, tab_label?, join_token?, dir, command, env }` | `{ token }` |
 | `alive` | Yes | `{ token }` | `bool` |
-| `rename_space` | Yes | `{ space_id, label? }` | `{}` |
-| `close_space` | Yes | `{ space_id }` | `{}` |
+| `space_rename` | Yes | `{ space_id, label? }` | `{}` |
+| `space_close` | Yes | `{ space_id }` | `{}` |
 | `list` | Yes | `{}` | `[{ token, label? }]` |
-| `rename_tab` | Optional | `{ space_id, tab, label?, tokens }` | `{}` |
-| `close_terminal` | Optional | `{ token }` | `{}` |
+| `tab_rename` | Optional | `{ space_id, tab, label?, tokens }` | `{}` |
+| `close` | Optional | `{ token }` | `{}` |
 | `place` | Optional | `{ token, space_id, space_label, tab?, tab_label?, join_token? }` | `{}` |
 
 Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`; Spaces treats that as a no-op.
@@ -48,7 +48,7 @@ Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`
 
 Executed directly via `exec` by `space attach` so the provider owns the terminal TTY with no wrapper process.
 
-- When `--close-on-hangup` is set and the outer terminal window closes (`SIGHUP`/`SIGTERM`/TTY EOF), the provider should tear down the terminal if Hyprland is still running and the machine is not shutting down (`space_session::should_close_on_hangup()`), and detach otherwise so terminals survive Hyprland restarts and logouts.
+- When `--close-on-hangup` is set and the outer window closes (`SIGHUP`/`SIGTERM`/TTY EOF), the provider should tear down the item if Hyprland is still running and the machine is not shutting down (`space_session::should_close_on_hangup()`), and detach otherwise so sessions survive Hyprland restarts and logouts.
 - While attached, the client writes ephemeral runtime state atomically to `$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json` and removes it on exit:
 
 ```json
@@ -56,7 +56,7 @@ Executed directly via `exec` by `space attach` so the provider owns the terminal
   "version": 1,
   "pid": 12345,
   "started": "987654",
-  "terminal": { "provider": "myprovider", "token": "tok:1" },
+  "handle": { "provider": "myprovider", "token": "tok:1" },
   "child_pid": 23456,
   "foreground_pid": 23457,
   "folder": "/home/user/project",
@@ -73,11 +73,11 @@ Executed directly via `exec` by `space attach` so the provider owns the terminal
 A long-lived process supervised by the primary `space watch` whenever the provider is configured or has attached windows. Prints one JSON event per line to stdout:
 
 ```json
-{"event": "terminal_up", "token": "tok:1", "space_id": "s1", "same_space_as": null, "same_tab_as": null, "space_label": "demo", "tab_label": null, "dir": "/home/user/demo"}
-{"event": "terminal_down", "token": "tok:1"}
+{"event": "up", "token": "tok:1", "space_id": "s1", "same_space_as": null, "same_tab_as": null, "space_label": "demo", "tab_label": null, "dir": "/home/user/demo"}
+{"event": "down", "token": "tok:1"}
 {"event": "ready"}
 ```
 
-- Emit `terminal_up` for every currently live terminal on connect, followed by `ready`, then stream incremental `terminal_up` and `terminal_down` events.
+- Emit `up` for every currently live item on connect, followed by `ready`, then stream incremental `up` and `down` events.
 - If a provider does not support `watch`, exit with an error containing `watch is not supported` or `unknown command 'watch'`; Spaces disables inbound adoption for that provider without retrying.
 - When `space watch` stops supervising a provider, it sends `SIGTERM` before `SIGKILL` so `watch` can disconnect cleanly from its daemon.

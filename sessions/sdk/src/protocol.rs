@@ -3,9 +3,9 @@
 //! `$XDG_RUNTIME_DIR/omarchy-spaces/attached/`.
 //!
 //! Spaces speaks only its own terms (`space_id`, `space_label`, `tab`,
-//! `tab_label`, `dir`, `command`) plus one opaque [`Terminal`] token per
-//! terminal window. Any provider-specific space, session, or tab identifiers
-//! stay private to the provider.
+//! `tab_label`, `dir`, `command`) plus one opaque [`Handle`] token per
+//! item. Any provider-specific space, session, or tab identifiers stay private
+//! to the provider.
 
 use std::path::PathBuf;
 
@@ -22,14 +22,14 @@ fn default_attached_state_version() -> u32 {
     ATTACHED_STATE_VERSION
 }
 
-/// Identifies one live terminal inside a session provider.
+/// Identifies one live session item inside a session provider.
 ///
 /// `token` is completely opaque to Spaces: a provider might store a tmux pane
 /// ID, a remote daemon handle, or a host-qualified identifier. Spaces persists
 /// `(provider, token)` in `session.json` and `attached/<pid>.json` and passes
 /// `token` back unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Terminal {
+pub struct Handle {
     pub provider: String,
     pub token: String,
 }
@@ -42,8 +42,8 @@ pub struct AttachedState {
     pub version: u32,
     pub pid: u32,
     pub started: String,
-    /// Opaque provider handle for the attached terminal.
-    pub terminal: Terminal,
+    /// Opaque provider handle for the attached item.
+    pub handle: Handle,
     /// Inner shell PID inside the provider (for `context::from_ancestors` and
     /// PID-targeted `space status` reports).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,7 +51,7 @@ pub struct AttachedState {
     /// Foreground process PID inside the provider (for built-in agent fallback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_pid: Option<u32>,
-    /// Current working directory of the shell.
+    /// Current working directory of the process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     /// Foreground command name (`claude`, `nvim`), or `None` at the prompt.
@@ -67,7 +67,7 @@ pub struct AttachedState {
     pub status_rev: u64,
 }
 
-/// Inputs for `open`: creating a new terminal inside a space.
+/// Inputs for `open`: creating a new session item inside a space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenRequest {
     pub space_id: String,
@@ -78,7 +78,7 @@ pub struct OpenRequest {
     /// Custom tab name, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_label: Option<String>,
-    /// Opaque token of an existing terminal already on this tab when opening a
+    /// Opaque token of an existing item already on this tab when opening a
     /// split alongside it (`None` when starting a new tab).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_token: Option<String>,
@@ -89,53 +89,53 @@ pub struct OpenRequest {
     pub env: Vec<(String, String)>,
 }
 
-/// Result of `open`: the opaque terminal token to attach to.
+/// Result of `open`: the opaque token to attach to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenResponse {
     pub token: String,
 }
 
-/// Inputs for `alive`: checking whether a saved terminal token still lives.
+/// Inputs for `alive`: checking whether a saved token still lives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AliveRequest {
     pub token: String,
 }
 
-/// Inputs for `rename_space`.
+/// Inputs for `space_rename`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenameSpaceRequest {
+pub struct SpaceRenameRequest {
     pub space_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
-/// Inputs for `rename_tab`.
+/// Inputs for `tab_rename`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RenameTabRequest {
+pub struct TabRenameRequest {
     pub space_id: String,
     pub tab: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Opaque tokens of this provider's live terminals currently on `tab`.
+    /// Opaque tokens of this provider's live items currently on `tab`.
     #[serde(default)]
     pub tokens: Vec<String>,
 }
 
-/// Inputs for `close_space`.
+/// Inputs for `space_close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloseSpaceRequest {
+pub struct SpaceCloseRequest {
     pub space_id: String,
 }
 
-/// Inputs for `close_terminal`: closing one live terminal on the provider.
+/// Inputs for `close`: closing one live item on the provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloseTerminalRequest {
+pub struct CloseRequest {
     pub token: String,
 }
 
-/// Inputs for `place`: assigning or moving a live terminal to a space and tab.
-/// Called both when a terminal moves between spaces/tabs and after Spaces
-/// adopts a remotely created terminal into a space.
+/// Inputs for `place`: assigning or moving a live item to a space and tab.
+/// Called both when a window moves between spaces/tabs and after Spaces adopts
+/// a remotely created item into a space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaceRequest {
     pub token: String,
@@ -145,13 +145,13 @@ pub struct PlaceRequest {
     pub tab: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_label: Option<String>,
-    /// Opaque token of an existing terminal on the destination tab to group
+    /// Opaque token of an existing item on the destination tab to group
     /// alongside (`None` starts a new tab when the provider models tabs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_token: Option<String>,
 }
 
-/// A live terminal or session returned by `list` (`space attach --list`).
+/// A live session item returned by `list` (`space attach --list`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListedItem {
     pub token: String,
@@ -159,19 +159,19 @@ pub struct ListedItem {
     pub label: Option<String>,
 }
 
-/// One live terminal announced by `space-session-<name> watch`.
+/// One live item announced by `space-session-<name> watch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveTerminal {
-    /// Opaque provider token for this terminal.
+pub struct LiveItem {
+    /// Opaque provider token for this item.
     pub token: String,
     /// Spaces `space_id` if the provider already knows which space owns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_id: Option<String>,
-    /// Another live terminal's token in the same space (groups terminals of a
-    /// remotely created space before Spaces assigns a `space_id`).
+    /// Another live item's token in the same space (groups items of a remotely
+    /// created space before Spaces assigns a `space_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_space_as: Option<String>,
-    /// Another live terminal's token on the same tab (tiles panes added to an
+    /// Another live item's token on the same tab (tiles panes added to an
     /// existing remote tab onto the same desktop tab).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_tab_as: Option<String>,
@@ -187,11 +187,11 @@ pub struct LiveTerminal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum WatchEvent {
-    /// A live terminal exists or updated its space/tab placement on the provider.
-    TerminalUp(LiveTerminal),
-    /// A terminal exited or was destroyed on the provider.
-    TerminalDown { token: String },
-    /// End of the initial connect/reconnect burst of `TerminalUp` events.
+    /// A live item exists or updated its space/tab placement on the provider.
+    Up(LiveItem),
+    /// An item exited or was destroyed on the provider.
+    Down { token: String },
+    /// End of the initial connect/reconnect burst of `Up` events.
     Ready,
 }
 

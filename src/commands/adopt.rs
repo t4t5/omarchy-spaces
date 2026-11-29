@@ -1,10 +1,10 @@
-//! Silent adoption of live session-provider terminals into Spaces.
+//! Silent adoption of live session-provider items into Spaces.
 //!
-//! When an external session provider emits `TerminalUp` for a live terminal
-//! that isn't currently attached to any desktop window — for example started
-//! from another client, by a script, or left running across a disconnect —
-//! [`adopt_terminal`] opens a terminal window for it silently without stealing
-//! focus, using only Spaces' own terms and the terminal's opaque token.
+//! When an external session provider emits `Up` for a live item that isn't
+//! currently attached to any desktop window — for example started from another
+//! client, by a script, or left running across a disconnect — [`adopt_item`]
+//! opens a window for it silently without stealing focus, using only Spaces'
+//! own terms and the item's opaque token.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -20,30 +20,30 @@ use crate::live;
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
-use crate::provider::{self, LiveTerminal, Opened, PlaceRequest, Terminal, pending};
+use crate::provider::{self, Handle, LiveItem, Opened, PlaceRequest, pending};
 use crate::reserve;
 use crate::spaces::{self, Store};
 use crate::state;
 
-/// Silently adopts one unattached live provider terminal into Spaces and
-/// returns the `(space_id, tab_key)` it was placed into.
+/// Silently adopts one unattached live provider item into Spaces and returns
+/// the `(space_id, tab_key)` it was placed into.
 ///
-/// `recent_places` holds `(space_id, tab_key)` for terminals adopted moments
+/// `recent_places` holds `(space_id, tab_key)` for items adopted moments
 /// earlier whose Hyprland windows may not yet have appeared in `live::inspect`,
-/// so multi-terminal remote spaces and split tabs group accurately.
-pub(crate) fn adopt_terminal(
+/// so multi-window remote spaces and split tabs group accurately.
+pub(crate) fn adopt_item(
     provider_name: &str,
-    term: &LiveTerminal,
-    recent_places: &HashMap<Terminal, (String, u8)>,
+    item: &LiveItem,
+    recent_places: &HashMap<Handle, (String, u8)>,
 ) -> Result<(String, u8)> {
-    let handle = Terminal {
+    let handle = Handle {
         provider: provider_name.to_string(),
-        token: term.token.clone(),
+        token: item.token.clone(),
     };
     let opened = Opened {
-        launcher: launch::attach_terminal(provider_name, &term.token),
+        launcher: launch::attach_terminal(provider_name, &item.token),
         extra_env: Vec::new(),
-        terminal: Some(handle.clone()),
+        handle: Some(handle.clone()),
     };
 
     let hypr = Hypr::from_env()?;
@@ -76,11 +76,11 @@ pub(crate) fn adopt_terminal(
         }
     }
 
-    let same_tab_place = term
+    let same_tab_place = item
         .same_tab_as
         .as_deref()
         .and_then(|tok| token_places.get(tok).cloned());
-    let same_space = term
+    let same_space = item
         .same_space_as
         .as_deref()
         .and_then(|tok| token_places.get(tok).map(|(sid, _)| sid.clone()));
@@ -90,19 +90,19 @@ pub(crate) fn adopt_terminal(
         .map(|(sid, _)| sid.clone())
         .or(same_space)
         .or_else(|| {
-            term.space_id
+            item.space_id
                 .as_ref()
                 .filter(|id| id.as_str() == HOME || live_spaces.contains(id.as_str()))
                 .cloned()
         });
 
-    let dir = adopted_dir(term);
+    let dir = adopted_dir(item);
     let blocks = Blocks::load();
 
     let (space_id, tab_key, is_new_space, is_new_tab) = match existing_space {
         None => {
             let first = name::key_in(blocks.of(&active), 1);
-            let preferred = term.space_id.as_deref().filter(|id| *id != HOME);
+            let preferred = item.space_id.as_deref().filter(|id| *id != HOME);
             let id = fresh_space(&hypr, first, preferred)?;
             (id, first, true, true)
         }
@@ -146,7 +146,7 @@ pub(crate) fn adopt_terminal(
         let entry = store.entry(&space_id);
         if is_new_space {
             entry.folder.get_or_insert(Folder::here(&dir));
-            if let Some(raw_label) = term.space_label.as_deref()
+            if let Some(raw_label) = item.space_label.as_deref()
                 && let Ok(Some(clean)) = spaces::clean_name(raw_label)
             {
                 let folder_name = Folder::here(&dir).checkout().name();
@@ -159,7 +159,7 @@ pub(crate) fn adopt_terminal(
             }
         }
         if is_new_tab
-            && let Some(tab_label) = term.tab_label.as_deref()
+            && let Some(tab_label) = item.tab_label.as_deref()
             && let Ok(Some(clean)) = spaces::clean_name(tab_label)
         {
             entry.tabs.entry(tab_key).or_insert(clean);
@@ -181,12 +181,12 @@ pub(crate) fn adopt_terminal(
     // it can record its private mapping (e.g. remote-created session -> space_id).
     if let Ok(prov) = provider::by_name(provider_name) {
         let _ = prov.place(&PlaceRequest {
-            token: term.token.clone(),
+            token: item.token.clone(),
             space_id: space_id.clone(),
             space_label,
             tab: Some(tab_key),
-            tab_label: term.tab_label.clone(),
-            join_token: term.same_tab_as.clone(),
+            tab_label: item.tab_label.clone(),
+            join_token: item.same_tab_as.clone(),
         });
     }
 
@@ -238,8 +238,8 @@ fn open_in(workspaces: &[hypr::Workspace], space: &str) -> BTreeSet<u8> {
     by_name.chain(by_address).filter_map(|l| l.key()).collect()
 }
 
-fn adopted_dir(term: &LiveTerminal) -> PathBuf {
-    term.dir
+fn adopted_dir(item: &LiveItem) -> PathBuf {
+    item.dir
         .as_deref()
         .and_then(|dir| dir.ancestors().find(|d| d.is_dir()))
         .map(PathBuf::from)

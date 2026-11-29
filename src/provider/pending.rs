@@ -8,8 +8,8 @@
 //!    `opening-<pid>-<seq>` file so `watch` pauses adoption briefly until the
 //!    returned token is recorded.
 //! 2. Before releasing the guard, Spaces writes a per-token marker via [`mark`].
-//!    `watch` ignores `TerminalUp` for marked tokens until either the desktop
-//!    window attaches (calling [`clear`]) or [`PENDING_TTL`] elapses.
+//!    `watch` ignores `Up` for marked tokens until either the desktop window
+//!    attaches (calling [`clear`]) or [`PENDING_TTL`] elapses.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use super::Terminal;
+use super::Handle;
 
 /// How long a pending-token marker suppresses adoption while waiting for the
 /// desktop terminal window to start and write `attached/<pid>.json`.
@@ -84,26 +84,26 @@ pub fn has_opening(dir: &Path) -> bool {
     false
 }
 
-/// Marks `terminal` as launching on desktop so `space watch` won't adopt it
-/// while its terminal window starts up.
-pub fn mark(dir: &Path, terminal: &Terminal) {
+/// Marks `handle` as launching on desktop so `space watch` won't adopt it
+/// while its window starts up.
+pub fn mark(dir: &Path, handle: &Handle) {
     if fs::create_dir_all(dir).is_err() {
         return;
     }
-    let path = token_path(dir, terminal);
+    let path = token_path(dir, handle);
     if let Ok(mut f) = File::create(&path) {
-        let _ = writeln!(f, "{}:{}", terminal.provider, terminal.token);
+        let _ = writeln!(f, "{}:{}", handle.provider, handle.token);
     }
 }
 
-/// Clears the pending marker for `terminal` once its window has attached.
-pub fn clear(dir: &Path, terminal: &Terminal) {
-    let _ = fs::remove_file(token_path(dir, terminal));
+/// Clears the pending marker for `handle` once its window has attached.
+pub fn clear(dir: &Path, handle: &Handle) {
+    let _ = fs::remove_file(token_path(dir, handle));
 }
 
-/// Returns `true` if `terminal` has a non-expired pending-launch marker.
-pub fn is_pending(dir: &Path, terminal: &Terminal, ttl: Duration) -> bool {
-    let path = token_path(dir, terminal);
+/// Returns `true` if `handle` has a non-expired pending-launch marker.
+pub fn is_pending(dir: &Path, handle: &Handle, ttl: Duration) -> bool {
+    let path = token_path(dir, handle);
     if !path.exists() {
         return false;
     }
@@ -115,24 +115,24 @@ pub fn is_pending(dir: &Path, terminal: &Terminal, ttl: Duration) -> bool {
     }
 }
 
-fn token_path(dir: &Path, terminal: &Terminal) -> PathBuf {
+fn token_path(dir: &Path, handle: &Handle) -> PathBuf {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in terminal
+    for b in handle
         .provider
         .as_bytes()
         .iter()
         .chain(std::iter::once(&0u8))
-        .chain(terminal.token.as_bytes())
+        .chain(handle.token.as_bytes())
     {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
     let mut safe = String::with_capacity(64);
-    for b in terminal
+    for b in handle
         .provider
         .bytes()
         .chain(std::iter::once(b'_'))
-        .chain(terminal.token.bytes())
+        .chain(handle.token.bytes())
         .take(48)
     {
         if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
@@ -168,18 +168,18 @@ mod tests {
     #[test]
     fn marks_checks_and_clears_pending_tokens() {
         let dir = tempfile::tempdir().unwrap();
-        let term = Terminal {
+        let handle = Handle {
             provider: "custom".into(),
             token: "tok:abc/123".into(),
         };
-        assert!(!is_pending(dir.path(), &term, PENDING_TTL));
-        mark(dir.path(), &term);
-        assert!(is_pending(dir.path(), &term, PENDING_TTL));
-        assert!(!is_pending(dir.path(), &term, Duration::ZERO));
+        assert!(!is_pending(dir.path(), &handle, PENDING_TTL));
+        mark(dir.path(), &handle);
+        assert!(is_pending(dir.path(), &handle, PENDING_TTL));
+        assert!(!is_pending(dir.path(), &handle, Duration::ZERO));
 
-        mark(dir.path(), &term);
-        clear(dir.path(), &term);
-        assert!(!is_pending(dir.path(), &term, PENDING_TTL));
+        mark(dir.path(), &handle);
+        clear(dir.path(), &handle);
+        assert!(!is_pending(dir.path(), &handle, PENDING_TTL));
     }
 
     #[test]

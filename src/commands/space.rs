@@ -334,7 +334,7 @@ pub fn rename(target: Option<String>, new_name: String) -> Result<()> {
         .or(Some(id.as_str()));
     let live_ref = seen.as_ref().map(|(_, live)| live);
     for prov in providers_for_space(live_ref, &id) {
-        if let Err(e) = prov.rename_space(&id, effective_label) {
+        if let Err(e) = prov.space_rename(&id, effective_label) {
             eprintln!("space: warning: {e:#}");
         }
     }
@@ -520,7 +520,7 @@ pub fn close(target: Option<String>) -> Result<()> {
         switch(&hypr, &to)?;
     }
     for prov in providers_for_space(Some(&live), &id) {
-        if let Err(e) = prov.close_space(&id) {
+        if let Err(e) = prov.space_close(&id) {
             eprintln!("space: warning: {e:#}");
         }
     }

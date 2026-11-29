@@ -27,7 +27,7 @@ use crate::agent::Conversation;
 use crate::browser::Browser;
 use crate::folder::Folder;
 use crate::layout::{Rect, Tree};
-use crate::provider::Terminal as ProviderTerminal;
+use crate::provider::Handle;
 use crate::state;
 
 /// The version of session files (`session.json`, `session-previous.json`,
@@ -137,10 +137,10 @@ pub struct Terminal {
     /// The agent's conversation in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
-    /// The opaque session-provider terminal handle, so `space restore` can
-    /// re-attach to the live terminal instead of starting a fresh shell.
+    /// The opaque session-provider handle, so `space restore` can re-attach to
+    /// the live item instead of starting a fresh shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attached: Option<ProviderTerminal>,
+    pub attached: Option<Handle>,
 }
 
 impl Window {

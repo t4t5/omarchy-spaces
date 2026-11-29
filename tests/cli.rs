@@ -5250,7 +5250,7 @@ def cmd_rpc():
     elif method == "list":
         items = [{{"token": t, "label": f"Label {{t}}"}} for t in read_alive()]
         print(json.dumps({{"ok": True, "result": items}}))
-    elif method in ("rename_space", "rename_tab", "close_space", "close_terminal", "place"):
+    elif method in ("space_rename", "tab_rename", "space_close", "close", "place"):
         print(json.dumps({{"ok": True, "result": {{}}}}))
     else:
         print(json.dumps({{"ok": False, "error": f"unknown RPC method '{{method}}'"}}))
@@ -5398,20 +5398,20 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     let log = read_rpc_log(&prov_dir);
     assert!(
         log.iter().any(|r| {
-            r["method"] == "rename_space"
+            r["method"] == "space_rename"
                 && r["params"]["space_id"] == "s1"
                 && r["params"]["label"] == "Workspace"
         }),
-        "expected rename_space RPC: {log:#?}"
+        "expected space_rename RPC: {log:#?}"
     );
     assert!(
         log.iter().any(|r| {
-            r["method"] == "rename_tab"
+            r["method"] == "tab_rename"
                 && r["params"]["space_id"] == "s1"
                 && r["params"]["label"] == "Logs"
                 && r["params"]["tokens"] == json!(["tok:3"])
         }),
-        "expected rename_tab RPC: {log:#?}"
+        "expected tab_rename RPC: {log:#?}"
     );
     assert!(
         log.iter().any(|r| {
@@ -5433,13 +5433,13 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     );
     assert!(
         log.iter()
-            .any(|r| r["method"] == "close_terminal" && r["params"]["token"] == "tok:1"),
-        "expected close_terminal RPC on tab close: {log:#?}"
+            .any(|r| r["method"] == "close" && r["params"]["token"] == "tok:1"),
+        "expected close RPC on tab close: {log:#?}"
     );
     assert!(
         log.iter()
-            .any(|r| r["method"] == "close_space" && r["params"]["space_id"] == "s1"),
-        "expected close_space RPC: {log:#?}"
+            .any(|r| r["method"] == "space_close" && r["params"]["space_id"] == "s1"),
+        "expected space_close RPC: {log:#?}"
     );
 
     // 7. `space attach --list` and `space attach <token>` delegate cleanly.
@@ -5558,7 +5558,7 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
     let pending_dir = env.root.path().join("run/omarchy-spaces/pending");
     omarchy_spaces::provider::pending::mark(
         &pending_dir,
-        &omarchy_spaces::provider::Terminal {
+        &omarchy_spaces::provider::Handle {
             provider: "mock".into(),
             token: "tok:pending".into(),
         },
@@ -5584,7 +5584,7 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
     env.cd(&w1, &beta);
     wait_for_rpc(&prov_dir, |log| {
         log.iter().any(|r| {
-            r["method"] == "rename_space"
+            r["method"] == "space_rename"
                 && r["params"]["space_id"] == "s1"
                 && r["params"]["label"] == "beta"
         })
@@ -5606,19 +5606,19 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
     let events = format!(
         "{}\n{}\n{}\n{}\n",
         json!({
-            "event": "terminal_up",
+            "event": "up",
             "token": "tok:remote1",
             "space_label": "Mobile",
             "dir": remote_dir.to_str().unwrap()
         }),
         json!({
-            "event": "terminal_up",
+            "event": "up",
             "token": "tok:remote2",
             "same_tab_as": "tok:remote1",
             "dir": remote_dir.to_str().unwrap()
         }),
         json!({
-            "event": "terminal_up",
+            "event": "up",
             "token": "tok:pending",
             "dir": remote_dir.to_str().unwrap()
         }),
@@ -5672,7 +5672,7 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
     env.event("closewindow>>1");
     wait_for_rpc(&prov_dir, |log| {
         log.iter()
-            .any(|r| r["method"] == "close_terminal" && r["params"]["token"] == "tok:existing")
+            .any(|r| r["method"] == "close" && r["params"]["token"] == "tok:existing")
     });
 
     let _ = watch.kill();

@@ -59,7 +59,7 @@ fn spawn_worker() -> Sender<Spaces> {
         let mut sync = Sync::default();
         let mut retry = RETRY_MIN;
         let mut push = |space_id: &str, wanted: &Wanted| {
-            by_name(&wanted.provider)?.rename_space(space_id, Some(&wanted.label))
+            by_name(&wanted.provider)?.space_rename(space_id, Some(&wanted.label))
         };
         loop {
             let received = if sync.behind() {

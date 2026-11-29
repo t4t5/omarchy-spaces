@@ -17,7 +17,7 @@ pub fn open(req: &OpenRequest) -> Result<Opened> {
     Ok(Opened {
         launcher,
         extra_env,
-        terminal: None,
+        handle: None,
     })
 }
 

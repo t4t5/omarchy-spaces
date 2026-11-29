@@ -12,7 +12,7 @@ use crate::agent::{self, Conversation};
 use crate::folder::Folder;
 use crate::hypr;
 use crate::paths;
-use crate::provider::{self, Terminal};
+use crate::provider::{self, Handle};
 
 /// What the shell of a terminal window is doing: the folder it's in, and
 /// the program it's running, unless it's at its prompt.
@@ -24,8 +24,8 @@ pub struct Shell {
     /// `pid`. Lets `context::from_ancestors` and PID-targeted status reports
     /// from inside an attached shell match its Hyprland window.
     pub inner_pid: Option<u32>,
-    /// The opaque provider terminal handle backing this window, if attached.
-    pub attached: Option<Terminal>,
+    /// The opaque provider handle backing this window, if attached.
+    pub attached: Option<Handle>,
     pub folder: Folder,
     /// The command running in the terminal's foreground (`claude`, `nvim`),
     /// or `None` at the prompt.
@@ -219,7 +219,7 @@ fn attached_shell(pid: u32, started: u64, attached_dir: &Path) -> Option<Shell> 
     let noted = state.foreground_pid.and_then(agent::noted);
     let agent = match state.status.as_deref() {
         Some(word) => Some(Agent::reported(
-            &format!("{}:{}", state.terminal.provider, state.terminal.token),
+            &format!("{}:{}", state.handle.provider, state.handle.token),
             word,
             state.status_rev,
         )),
@@ -230,7 +230,7 @@ fn attached_shell(pid: u32, started: u64, attached_dir: &Path) -> Option<Shell> 
     Some(Shell {
         pid,
         inner_pid: state.child_pid,
-        attached: Some(state.terminal),
+        attached: Some(state.handle),
         folder,
         program: state.program,
         agent,
@@ -592,7 +592,7 @@ mod tests {
             version: provider::ATTACHED_STATE_VERSION,
             pid: 42,
             started: "12345".into(),
-            terminal: Terminal {
+            handle: Handle {
                 provider: "custom".into(),
                 token: "t7".into(),
             },
@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(shell.inner_pid, Some(9001));
         assert_eq!(
             shell.attached,
-            Some(Terminal {
+            Some(Handle {
                 provider: "custom".into(),
                 token: "t7".into(),
             })

@@ -997,7 +997,7 @@ mod tests {
 
         let mut attached = terminal("0x1", 1, 100, "/p/a");
         attached.shell.pid = 101;
-        attached.shell.attached = Some(crate::provider::Terminal {
+        attached.shell.attached = Some(crate::provider::Handle {
             provider: "custom".into(),
             token: "t7".into(),
         });
