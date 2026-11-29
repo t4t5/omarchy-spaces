@@ -200,6 +200,7 @@ mod tests {
                     pid: 450,
                     inner_pid: Some(7777),
                     attached: None,
+                    close_on_hangup: false,
                     folder: Folder::here("/p"),
                     program: None,
                     agent: None,

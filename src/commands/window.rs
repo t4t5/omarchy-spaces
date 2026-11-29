@@ -16,7 +16,7 @@ use crate::live;
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
-use crate::provider::Placement;
+use crate::provider::{Handle, Placement};
 use crate::state::Last;
 
 /// The window a command moves, and the workspace it is on.
@@ -288,6 +288,8 @@ struct WindowItem {
     class: String,
     title: String,
     focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<Handle>,
 }
 
 /// `space window ls [--json]`: every window across spaces (`home` included),
@@ -309,6 +311,13 @@ pub fn list_windows(json: bool) -> Result<()> {
             .enumerate()
             .map(|(index, tab)| (tab.id.as_str(), (index, tab.slot, tab.monitor.as_str())))
             .collect();
+        let sessions: HashMap<&str, &Handle> = live
+            .terminals
+            .get(&space.id)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| Some((t.address.as_str(), t.shell.attached.as_ref()?)))
+            .collect();
 
         let mut space_windows: Vec<(Option<usize>, WindowItem)> = snapshot
             .windows_of(&space.id)
@@ -329,6 +338,7 @@ pub fn list_windows(json: bool) -> Result<()> {
                     focused: focused
                         .as_deref()
                         .is_some_and(|addr| addr.eq_ignore_ascii_case(&w.address)),
+                    session: sessions.get(w.address.as_str()).copied().cloned(),
                 };
                 (order, item)
             })

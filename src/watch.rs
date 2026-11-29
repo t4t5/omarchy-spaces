@@ -112,10 +112,9 @@ pub fn watch(sounds: bool) -> Result<()> {
     // without it, and without it when another watch already serves them,
     // retrying on the slow tick so an overlapping restart takes over cleanly.
     let mut hub = serve_hub();
-    // Pushes space labels to external session providers as they change, off this loop.
-    let mut labels = provider::labels::Labels::default();
-    // Reconciles desktop windows with external session providers (authoritative
-    // close backstop + eager silent adoption of live provider terminals), off this loop.
+    // Reconciles desktop windows with external session providers (space label
+    // sync, authoritative close backstop, raw-drag placement sync, and silent
+    // adoption of live provider terminals), off this loop.
     let mut reconciler = provider::sync::Reconciler::default();
     let started_at = Instant::now();
 
@@ -305,23 +304,6 @@ pub fn watch(sounds: bool) -> Result<()> {
         }
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows));
-            labels.set(
-                rows.iter()
-                    .filter_map(|row| {
-                        let provider = live.terminals.get(&row.id)?.iter().find_map(|t| {
-                            let p = &t.shell.attached.as_ref()?.provider;
-                            (p != "local").then(|| p.clone())
-                        })?;
-                        Some((
-                            row.id.clone(),
-                            provider::labels::Wanted {
-                                provider,
-                                label: row.label.clone(),
-                            },
-                        ))
-                    })
-                    .collect(),
-            );
             let restore_auto = config.as_ref().is_none_or(|c| c.restore.auto);
             let pending_restore = restore_auto
                 && started_at.elapsed() < Duration::from_secs(30)
@@ -338,6 +320,7 @@ pub fn watch(sounds: bool) -> Result<()> {
                             provider::sync::AttachedDesktop {
                                 space_id: space_id.clone(),
                                 tab: t.tab,
+                                close_on_hangup: t.shell.close_on_hangup,
                             },
                         ))
                     })

@@ -26,6 +26,9 @@ pub struct Shell {
     pub inner_pid: Option<u32>,
     /// The opaque provider handle backing this window, if attached.
     pub attached: Option<Handle>,
+    /// Whether closing this window owns the attached session's lifecycle
+    /// (enables Spaces' close backstop in `provider::sync`).
+    pub close_on_hangup: bool,
     pub folder: Folder,
     /// The command running in the terminal's foreground (`claude`, `nvim`),
     /// or `None` at the prompt.
@@ -141,19 +144,34 @@ fn in_place(shells: &[u32], place: Place, before: Option<u32>) -> Option<u32> {
 pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     let shell = in_place(&shells(place.pid), place, before)?;
     if let Some(fake) = fakes() {
+        #[derive(serde::Deserialize)]
+        struct FakeAttached {
+            provider: String,
+            token: String,
+            #[serde(default)]
+            close_on_hangup: bool,
+        }
         let cwd = std::fs::read_link(fake.join(shell.to_string())).ok()?;
         let program = std::fs::read_to_string(fake.join(format!("{shell}.program")))
             .ok()
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty());
+        let fake_attached: Option<FakeAttached> =
+            std::fs::read_to_string(fake.join(format!("{shell}.attached")))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok());
+        let close_on_hangup = fake_attached.as_ref().is_some_and(|a| a.close_on_hangup);
+        let attached = fake_attached.map(|a| Handle {
+            provider: a.provider,
+            token: a.token,
+        });
         return Some(Shell {
             pid: shell,
             inner_pid: std::fs::read_to_string(fake.join(format!("{shell}.inner_pid")))
                 .ok()
                 .and_then(|p| p.trim().parse().ok()),
-            attached: std::fs::read_to_string(fake.join(format!("{shell}.attached")))
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok()),
+            attached,
+            close_on_hangup,
             folder: Folder::here(cwd),
             program,
             agent: std::fs::read_to_string(fake.join(format!("{shell}.agent")))
@@ -169,7 +187,9 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     if is_attached_client(shell, &attached_dir) {
         return attached_shell(shell, stat.started, &attached_dir);
     }
-    let known = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let known = space_session::parse_etc_shells(
+        &std::fs::read_to_string("/etc/shells").unwrap_or_default(),
+    );
     let cwd = std::fs::canonicalize(format!("/proc/{shell}/cwd")).ok()?;
     let program = if is_shell_binary(shell, &known) {
         foreground(&stat, &known)
@@ -183,6 +203,7 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
         pid: shell,
         inner_pid: None,
         attached: None,
+        close_on_hangup: false,
         folder: Folder::here(cwd),
         program: program.and_then(program_name),
         agent: noted
@@ -205,6 +226,7 @@ fn attached_shell(pid: u32, started: u64, attached_dir: &Path) -> Option<Shell> 
             pid,
             inner_pid: None,
             attached: None,
+            close_on_hangup: false,
             folder: fallback_cwd(),
             program: None,
             agent: None,
@@ -231,6 +253,7 @@ fn attached_shell(pid: u32, started: u64, attached_dir: &Path) -> Option<Shell> 
         pid,
         inner_pid: state.child_pid,
         attached: Some(state.handle),
+        close_on_hangup: state.close_on_hangup,
         folder,
         program: state.program,
         agent,
@@ -265,7 +288,9 @@ fn shells(pid: u32) -> Vec<u32> {
             Err(_) => vec![pid],
         };
     }
-    let known = std::fs::read_to_string("/etc/shells").unwrap_or_default();
+    let known = space_session::parse_etc_shells(
+        &std::fs::read_to_string("/etc/shells").unwrap_or_default(),
+    );
     let attached_dir = paths::attached_dir();
     let mut shells: Vec<(u64, u32)> = Vec::new();
     for child in child_pids(pid) {
@@ -383,30 +408,26 @@ impl Stat {
     }
 }
 
-fn is_shell(pid: u32, stat: &Stat, shells: &str) -> bool {
+fn is_shell(pid: u32, stat: &Stat, shells: &[String]) -> bool {
     stat.session == i64::from(pid)
         && stat.tty != 0
         && (is_shell_binary(pid, shells) || agent::noted(pid).is_some())
 }
 
 /// Whether `pid` runs one of the shells `/etc/shells` lists.
-fn is_shell_binary(pid: u32, shells: &str) -> bool {
+fn is_shell_binary(pid: u32, shells: &[String]) -> bool {
     let Ok(exe) = std::fs::canonicalize(format!("/proc/{pid}/exe")) else {
         return false;
     };
-    shells.lines().any(|line| {
-        let line = line.trim();
-        !line.starts_with('#')
-            && !line.is_empty()
-            && std::fs::canonicalize(line).is_ok_and(|shell| shell == exe)
-    })
+    exe.to_str()
+        .is_some_and(|path| space_session::is_known_shell_path(path, shells))
 }
 
 /// What runs in the foreground of the shell's tty, when it isn't the shell
 /// at its prompt: the leader of the foreground process group, which is the
 /// command you ran, or the first of a pipeline. Another shell started from
 /// this one (`bash`, `nix develop`) counts as a prompt too.
-fn foreground(shell: &Stat, shells: &str) -> Option<u32> {
+fn foreground(shell: &Stat, shells: &[String]) -> Option<u32> {
     if shell.tpgid <= 0 || shell.tpgid == shell.pgrp {
         return None;
     }
@@ -575,6 +596,7 @@ mod tests {
             pid: 1,
             inner_pid: None,
             attached: None,
+            close_on_hangup: false,
             folder: Folder::here(cwd),
             program: program.map(String::from),
             agent: None,
@@ -602,6 +624,7 @@ mod tests {
             program: Some("pi".into()),
             status: Some("working".into()),
             status_rev: 3,
+            close_on_hangup: true,
         };
         std::fs::write(
             dir.path().join("42.json"),
@@ -619,6 +642,7 @@ mod tests {
                 token: "t7".into(),
             })
         );
+        assert!(shell.close_on_hangup);
         assert_eq!(shell.folder, Folder::here("/p/app"));
         assert_eq!(shell.program.as_deref(), Some("pi"));
         assert_eq!(
@@ -629,6 +653,7 @@ mod tests {
         // Recycled PID (mismatched `started`) ignores stale state.
         let recycled = attached_shell(42, 99999, dir.path()).unwrap();
         assert_eq!(recycled.attached, None);
+        assert!(!recycled.close_on_hangup);
         assert_eq!(recycled.inner_pid, None);
     }
 }

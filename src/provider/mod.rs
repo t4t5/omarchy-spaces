@@ -9,7 +9,6 @@
 //! `~/.local/libexec/omarchy-spaces/`).
 
 pub mod external;
-pub mod labels;
 pub mod local;
 pub mod pending;
 pub mod sync;
@@ -97,10 +96,10 @@ impl SessionProvider {
     }
 
     /// Tears down the provider's session/items when `space close` runs.
-    pub fn space_close(&self, space_id: &str) -> Result<()> {
+    pub fn space_close(&self, space_id: &str, tokens: &[String]) -> Result<()> {
         match self {
             Self::Local => Ok(()),
-            Self::External(ext) => ext.space_close(space_id),
+            Self::External(ext) => ext.space_close(space_id, tokens),
         }
     }
 

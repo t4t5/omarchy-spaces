@@ -141,7 +141,8 @@ fn hyprland_alive(signature: &str) -> bool {
     stream.read_to_string(&mut reply).is_ok() && !reply.trim().is_empty()
 }
 
-fn shutting_down() -> bool {
+/// Whether logind reports the machine is shutting down (`false` if unknown).
+pub fn shutting_down() -> bool {
     Command::new("busctl")
         .args([
             "--system",

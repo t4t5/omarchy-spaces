@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::folder::{self, Folder};
 use crate::live::{Live, Row, Snapshot, TerminalRow};
 use crate::name;
+use crate::provider::Handle;
 use crate::status::Status;
 use crate::tabs;
 
@@ -103,6 +104,9 @@ pub(crate) struct Terminal {
     pub label: String,
     /// What the agent in it is doing, if one reports it and isn't idle.
     pub status: Option<Status>,
+    /// The opaque session-provider handle backing this terminal, if attached.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Handle>,
 }
 
 /// The spaces in `rows`, with their tabs if Hyprland can be reached.
@@ -175,5 +179,6 @@ fn terminal(space: &str, terminal: &TerminalRow) -> Terminal {
         program: terminal.program.clone(),
         label: terminal.label.clone(),
         status: terminal.status,
+        session: terminal.session.clone(),
     }
 }

@@ -10,11 +10,17 @@
 //!   `Up` for a live item that isn't attached on desktop, isn't closing, and
 //!   wasn't just launched by Spaces (`pending/`), adopts it immediately
 //!   without stealing focus.
+//! - **Desktop -> Provider (space label sync):** pushes each space's live
+//!   label to every external provider backing it (with capped backoff on
+//!   failure), pausing during `space restore`.
 //! - **Desktop -> Provider (authoritative close backstop):** if an attached
-//!   window disappears and its `--close-on-hangup` fast path didn't tear down
-//!   the provider item (e.g. `SIGKILL` or crash), holds it in `closing`
-//!   (preventing re-adoption) and calls `close` after `close_grace` while
-//!   Hyprland is healthy and not shutting down.
+//!   window launched with `--close-on-hangup` disappears and its fast path
+//!   didn't tear down the provider item (e.g. `SIGKILL` or crash), holds it in
+//!   `closing` (preventing re-adoption) and calls `close` after `close_grace`
+//!   while Hyprland is healthy and not shutting down. Attached windows without
+//!   `close_on_hangup` (e.g. manual `space attach` + `Ctrl+\` detach, or
+//!   detach-only providers) enter `detached` instead—suppressing re-adoption
+//!   without reaping.
 //! - **Desktop -> Provider (raw-drag move sync):** if an attached window's
 //!   `(space_id, tab)` changes on desktop (e.g. dragged with the mouse or
 //!   moved by a raw Hyprland bind), calls `place` after a short settle window
@@ -28,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use super::external::WatchProcess;
 use super::{Handle, LiveItem, Placement, WatchEvent, by_name, pending};
-use crate::{commands, paths, session};
+use crate::{commands, paths};
 
 /// How long a closed desktop terminal stays in `closing` before the reconciler
 /// actively reaps it on the provider (matches `session::Saver`'s `KEPT` so
@@ -59,6 +65,8 @@ pub struct SpaceInfo {
 pub struct AttachedDesktop {
     pub space_id: String,
     pub tab: u8,
+    /// Whether closing this window owns the session item's lifecycle.
+    pub close_on_hangup: bool,
 }
 
 /// What `space watch` observes on desktop at one moment.
@@ -120,6 +128,11 @@ fn env_ms(var: &str) -> Option<Duration> {
 /// Actions emitted by [`State`] for the worker to execute.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    RenameSpace {
+        provider: String,
+        space_id: String,
+        label: String,
+    },
     Close(Handle),
     Place {
         handle: Handle,
@@ -146,6 +159,12 @@ struct ClosingEntry {
 }
 
 #[derive(Debug, Clone)]
+struct RetryEntry {
+    last_attempt: Instant,
+    attempts: u32,
+}
+
+#[derive(Debug, Clone)]
 struct LiveEntry {
     seq: u64,
     item: LiveItem,
@@ -158,17 +177,28 @@ pub struct State {
     timings: Timings,
     desktop: Desktop,
     next_seq: u64,
-    /// Handles currently known to have a live Hyprland window attached.
-    known_attached: HashSet<Handle>,
+    /// Handles currently known to have a live Hyprland window attached, mapped
+    /// to whether that window opted into `close_on_hangup`.
+    known_attached: HashMap<Handle, bool>,
     /// Last desktop placement `(space_id, tab, sorted tab_peers)` each handle
     /// was observed in.
     known_place: HashMap<Handle, KnownPlace>,
     /// Attached handles whose desktop `(space_id, tab)` changed and await
     /// `move_settle` before calling `place`.
     moved_since: HashMap<Handle, Instant>,
-    /// Handles whose desktop window disappeared; held here to prevent
-    /// re-adoption and reaped after `close_grace` if still alive on provider.
+    /// Handles whose desktop window (`close_on_hangup: true`) disappeared; held
+    /// here to prevent re-adoption and reaped after `close_grace` if still
+    /// alive on provider.
     closing: HashMap<Handle, ClosingEntry>,
+    /// Handles whose desktop window (`close_on_hangup: false`) disappeared
+    /// without `Down`; suppresses re-adoption without reaping.
+    detached: HashSet<Handle>,
+    /// Desired provider space labels `(space_id, provider) -> label`.
+    wanted_labels: BTreeMap<(String, String), String>,
+    /// Last successfully pushed space labels `(space_id, provider) -> label`.
+    pushed_labels: HashMap<(String, String), String>,
+    /// Retry backoff state for failed `space_rename` pushes.
+    label_retry: HashMap<(String, String), RetryEntry>,
     /// Live items currently reported by each provider's `watch` stream.
     provider_live: HashMap<Handle, LiveEntry>,
     /// While a provider stream is replaying its initial burst (before `Ready`),
@@ -176,7 +206,7 @@ pub struct State {
     initial_burst: HashMap<String, HashSet<Handle>>,
     /// Handles for which `Down` arrived while their desktop window was still
     /// open (e.g. `space close` or `--close-on-hangup` finished before
-    /// Hyprland's window-close settled), so they skip `closing`.
+    /// Hyprland's window-close settled), so they skip `closing`/`detached`.
     recently_down: HashSet<Handle>,
     /// Handles we recently launched an adoption window for, storing the
     /// `(space_id, tab)` they were placed in so sibling events group cleanly.
@@ -189,10 +219,14 @@ impl State {
             timings,
             desktop: Desktop::default(),
             next_seq: 0,
-            known_attached: HashSet::new(),
+            known_attached: HashMap::new(),
             known_place: HashMap::new(),
             moved_since: HashMap::new(),
             closing: HashMap::new(),
+            detached: HashSet::new(),
+            wanted_labels: BTreeMap::new(),
+            pushed_labels: HashMap::new(),
+            label_retry: HashMap::new(),
             provider_live: HashMap::new(),
             initial_burst: HashMap::new(),
             recently_down: HashSet::new(),
@@ -208,7 +242,7 @@ impl State {
         if !self.desktop.provider.is_empty() && self.desktop.provider != "local" {
             out.insert(self.desktop.provider.clone());
         }
-        for key in self.known_attached.iter().chain(self.closing.keys()) {
+        for key in self.known_attached.keys().chain(self.closing.keys()) {
             if key.provider != "local" {
                 out.insert(key.provider.clone());
             }
@@ -223,8 +257,9 @@ impl State {
         let mut newly_attached = Vec::new();
         for (key, att) in &desktop.attached {
             self.closing.remove(key);
+            self.detached.remove(key);
             self.recent_adopted.remove(key);
-            if !self.known_attached.contains(key) {
+            if !self.known_attached.contains_key(key) {
                 newly_attached.push(key.clone());
             }
             let tab_peers = tab_peers_for(&desktop.attached, key, &att.space_id, att.tab);
@@ -265,29 +300,60 @@ impl State {
                     tab_peers,
                 },
             );
-            self.known_attached.insert(key.clone());
+            self.known_attached.insert(key.clone(), att.close_on_hangup);
         }
 
-        // Handles that were attached on desktop and disappeared enter `closing`.
+        // Handles that were attached on desktop and disappeared either enter
+        // `closing` (when they opted into `close_on_hangup`) or `detached`
+        // (suppressing re-adoption without reaping).
         let disappeared: Vec<Handle> = self
             .known_attached
-            .iter()
+            .keys()
             .filter(|k| !desktop.attached.contains_key(*k))
             .cloned()
             .collect();
         for key in disappeared {
-            self.known_attached.remove(&key);
+            let close_on_hangup = self.known_attached.remove(&key).unwrap_or(false);
             self.known_place.remove(&key);
             self.moved_since.remove(&key);
             if self.recently_down.remove(&key) {
                 continue;
             }
-            self.closing.entry(key).or_insert(ClosingEntry {
-                since: now,
-                last_attempt: None,
-                attempts: 0,
-            });
+            if close_on_hangup {
+                self.closing.entry(key).or_insert(ClosingEntry {
+                    since: now,
+                    last_attempt: None,
+                    attempts: 0,
+                });
+            } else {
+                self.detached.insert(key);
+            }
         }
+
+        // Desired one-way space labels for every `(space_id, provider)` pair
+        // currently attached on desktop.
+        let mut next_labels: BTreeMap<(String, String), String> = BTreeMap::new();
+        for (handle, att) in &desktop.attached {
+            if handle.provider == "local" {
+                continue;
+            }
+            if let Some(info) = desktop.spaces.get(&att.space_id)
+                && !info.label.is_empty()
+            {
+                next_labels.insert(
+                    (att.space_id.clone(), handle.provider.clone()),
+                    info.label.clone(),
+                );
+            }
+        }
+        self.pushed_labels
+            .retain(|k, _| next_labels.contains_key(k));
+        self.label_retry.retain(|k, _| {
+            next_labels
+                .get(k)
+                .is_some_and(|label| self.wanted_labels.get(k) == Some(label))
+        });
+        self.wanted_labels = next_labels;
 
         // While paused (restoring or shutting down), don't let close timers run down.
         if desktop.paused {
@@ -299,6 +365,15 @@ impl State {
 
         self.desktop = desktop;
         newly_attached
+    }
+
+    /// Marks `(space_id, provider)` as successfully renamed to `label`.
+    pub fn mark_renamed(&mut self, space_id: &str, provider: &str, label: &str) {
+        let key = (space_id.to_string(), provider.to_string());
+        if self.wanted_labels.contains_key(&key) {
+            self.pushed_labels.insert(key.clone(), label.to_string());
+        }
+        self.label_retry.remove(&key);
     }
 
     /// Marks the start of a new `watch` connection for `provider`.
@@ -368,8 +443,9 @@ impl State {
                 };
                 self.provider_live.remove(&key);
                 self.closing.remove(&key);
+                self.detached.remove(&key);
                 self.recent_adopted.remove(&key);
-                if self.known_attached.contains(&key) {
+                if self.known_attached.contains_key(&key) {
                     self.recently_down.insert(key);
                 }
             }
@@ -379,6 +455,8 @@ impl State {
                         .retain(|k, _| k.provider != provider || seen.contains(k));
                     self.closing
                         .retain(|k, _| k.provider != provider || seen.contains(k));
+                    self.detached
+                        .retain(|k| k.provider != provider || seen.contains(k));
                     self.recent_adopted
                         .retain(|k, _| k.provider != provider || seen.contains(k));
                 }
@@ -419,6 +497,41 @@ impl State {
             .retain(|_, (_, _, started)| now.saturating_duration_since(*started) < pending_ttl);
 
         let mut actions = Vec::new();
+
+        // 0. Push changed space labels to backing providers (with retry backoff).
+        let due_labels: Vec<(String, String, String)> = self
+            .wanted_labels
+            .iter()
+            .filter(|(k, label)| {
+                if self.pushed_labels.get(*k) == Some(*label) {
+                    return false;
+                }
+                match self.label_retry.get(*k) {
+                    None => true,
+                    Some(entry) => {
+                        now.saturating_duration_since(entry.last_attempt)
+                            >= retry_delay(entry.attempts)
+                    }
+                }
+            })
+            .map(|((space_id, provider), label)| {
+                (space_id.clone(), provider.clone(), label.clone())
+            })
+            .collect();
+        for (space_id, provider, label) in due_labels {
+            let key = (space_id.clone(), provider.clone());
+            let entry = self.label_retry.entry(key).or_insert(RetryEntry {
+                last_attempt: now,
+                attempts: 0,
+            });
+            entry.last_attempt = now;
+            entry.attempts = entry.attempts.saturating_add(1);
+            actions.push(Action::RenameSpace {
+                provider,
+                space_id,
+                label,
+            });
+        }
 
         // 1. Reap closing items whose grace window and retry backoff elapsed.
         let mut due_closes: Vec<Handle> = self
@@ -490,6 +603,7 @@ impl State {
                     !self.initial_burst.contains_key(&key.provider)
                         && !self.desktop.attached.contains_key(*key)
                         && !self.closing.contains_key(*key)
+                        && !self.detached.contains(*key)
                         && !self.recent_adopted.contains_key(*key)
                         && !is_pending(key)
                 })
@@ -526,6 +640,16 @@ impl State {
             });
         };
 
+        for (key, label) in &self.wanted_labels {
+            if self.pushed_labels.get(key) == Some(label) {
+                continue;
+            }
+            let at = match self.label_retry.get(key) {
+                None => now,
+                Some(entry) => entry.last_attempt + retry_delay(entry.attempts),
+            };
+            consider(at);
+        }
         for entry in self.closing.values() {
             let at = match entry.last_attempt {
                 None => entry.since + self.timings.close_grace,
@@ -543,6 +667,7 @@ impl State {
                 !self.initial_burst.contains_key(&k.provider)
                     && !self.desktop.attached.contains_key(k)
                     && !self.closing.contains_key(k)
+                    && !self.detached.contains(k)
             })
         {
             consider(now + OPENING_RECHECK);
@@ -697,6 +822,7 @@ fn spawn_worker() -> Sender<Msg> {
         let mut watchers: HashMap<String, WatchProcess> = HashMap::new();
         let mut unsupported: HashSet<String> = HashSet::new();
         let mut warned: HashSet<String> = HashSet::new();
+        let mut label_warned: HashSet<(String, String)> = HashSet::new();
         let mut backoff: HashMap<String, WatchBackoff> = HashMap::new();
 
         // Wait for the first desktop observation before spawning provider watchers.
@@ -729,6 +855,7 @@ fn spawn_worker() -> Sender<Msg> {
             }
             backoff.retain(|p, _| wanted.contains(p));
             warned.retain(|p| wanted.contains(p));
+            label_warned.retain(|k| state.wanted_labels.contains_key(k));
 
             // Ensure every wanted, watchable provider has a running `watch` child.
             for provider in &wanted {
@@ -767,12 +894,31 @@ fn spawn_worker() -> Sender<Msg> {
 
             if !actions.is_empty() {
                 let has_close = actions.iter().any(|a| matches!(a, Action::Close(_)));
-                let shutting_down = has_close && session::shutting_down();
+                let shutting_down = has_close && space_session::shutting_down();
                 if shutting_down {
                     state.defer_closes(Instant::now());
                 }
                 for action in actions {
                     match action {
+                        Action::RenameSpace {
+                            provider,
+                            space_id,
+                            label,
+                        } => match by_name(&provider)
+                            .and_then(|p| p.space_rename(&space_id, Some(&label)))
+                        {
+                            Ok(()) => {
+                                state.mark_renamed(&space_id, &provider, &label);
+                                label_warned.remove(&(space_id, provider));
+                            }
+                            Err(e) => {
+                                if label_warned.insert((space_id.clone(), provider.clone())) {
+                                    eprintln!(
+                                        "space: warning: can't rename {space_id} on {provider}: {e:#}"
+                                    );
+                                }
+                            }
+                        },
                         Action::Close(_) if shutting_down => continue,
                         Action::Close(handle) => {
                             match by_name(&handle.provider).and_then(|p| p.close(&handle.token)) {
@@ -994,10 +1140,10 @@ mod tests {
         }
     }
 
-    fn desktop(
+    fn desktop_with(
         provider: &str,
         spaces: &[(&str, &str)],
-        items: &[(&str, u8, Handle)],
+        items: &[(&str, u8, Handle, bool)],
         paused: bool,
     ) -> Desktop {
         Desktop {
@@ -1016,18 +1162,56 @@ mod tests {
                 .collect(),
             attached: items
                 .iter()
-                .map(|(space_id, tab, h)| {
+                .map(|(space_id, tab, h, close_on_hangup)| {
                     (
                         h.clone(),
                         AttachedDesktop {
                             space_id: (*space_id).to_string(),
                             tab: *tab,
+                            close_on_hangup: *close_on_hangup,
                         },
                     )
                 })
                 .collect(),
             paused,
         }
+    }
+
+    fn desktop(
+        provider: &str,
+        spaces: &[(&str, &str)],
+        items: &[(&str, u8, Handle)],
+        paused: bool,
+    ) -> Desktop {
+        let with_close: Vec<_> = items
+            .iter()
+            .map(|(s, t, h)| (*s, *t, h.clone(), true))
+            .collect();
+        desktop_with(provider, spaces, &with_close, paused)
+    }
+
+    /// Runs `step`, acknowledging any `RenameSpace` actions and returning the
+    /// remaining lifecycle actions so non-label tests stay focused.
+    fn step_lifecycle(
+        state: &mut State,
+        now: Instant,
+        has_opening: bool,
+        is_pending: impl FnMut(&Handle) -> bool,
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        for action in state.step(now, has_opening, is_pending) {
+            if let Action::RenameSpace {
+                provider,
+                space_id,
+                label,
+            } = action
+            {
+                state.mark_renamed(&space_id, &provider, &label);
+            } else {
+                out.push(action);
+            }
+        }
+        out
     }
 
     #[test]
@@ -1046,7 +1230,7 @@ mod tests {
             "alpha",
             WatchEvent::Up(live_item("tok:1", Some("s1"), None, &[])),
         );
-        assert!(state.step(at(0), false, |_| false).is_empty());
+        assert!(step_lifecycle(&mut state, at(0), false, |_| false).is_empty());
 
         // Window closes on desktop (e.g. SIGKILL so fast path didn't run).
         state.observe_desktop(desktop("alpha", &[], &[], false), at(1));
@@ -1054,14 +1238,14 @@ mod tests {
         // During grace window must NOT re-adopt or reap early.
         for sec in [2, 5, 10] {
             assert!(
-                state.step(at(sec), false, |_| false).is_empty(),
+                step_lifecycle(&mut state, at(sec), false, |_| false).is_empty(),
                 "must stay quiet at {sec}s"
             );
         }
 
         // At 11s (10s after close), reconciler emits Close.
         assert_eq!(
-            state.step(at(11), false, |_| false),
+            step_lifecycle(&mut state, at(11), false, |_| false),
             vec![Action::Close(h1.clone())]
         );
 
@@ -1072,7 +1256,144 @@ mod tests {
                 token: "tok:1".into(),
             },
         );
-        assert!(state.step(at(30), false, |_| false).is_empty());
+        assert!(step_lifecycle(&mut state, at(30), false, |_| false).is_empty());
+    }
+
+    #[test]
+    fn detached_window_without_close_on_hangup_is_not_reaped_or_readopted() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut state = State::new(Timings::default());
+        let h1 = handle("alpha", "tok:1");
+
+        state.observe_desktop(
+            desktop_with(
+                "alpha",
+                &[("s1", "demo")],
+                &[("s1", 1, h1.clone(), false)],
+                false,
+            ),
+            at(0),
+        );
+        state.observe_event(
+            "alpha",
+            WatchEvent::Up(live_item("tok:1", Some("s1"), None, &[])),
+        );
+        assert!(step_lifecycle(&mut state, at(0), false, |_| false).is_empty());
+
+        // User detaches (e.g. `Ctrl+\` on manual `space attach` or detach-mode
+        // provider): window disappears while provider item remains alive.
+        state.observe_desktop(desktop("alpha", &[], &[], false), at(1));
+
+        // Must never reap and must not bounce into re-adoption.
+        assert_eq!(state.next_deadline(at(1), false), None);
+        for sec in [2, 11, 60] {
+            assert!(
+                step_lifecycle(&mut state, at(sec), false, |_| false).is_empty(),
+                "detached handle must stay quiet at {sec}s"
+            );
+        }
+
+        // Once the provider item actually ends (`Down`), a later reuse (`Up`)
+        // adopts normally.
+        state.observe_event(
+            "alpha",
+            WatchEvent::Down {
+                token: "tok:1".into(),
+            },
+        );
+        state.observe_event("alpha", WatchEvent::Up(live_item("tok:1", None, None, &[])));
+        assert!(matches!(
+            step_lifecycle(&mut state, at(61), false, |_| false).as_slice(),
+            [Action::Adopt { provider, item }] if provider == "alpha" && item.token == "tok:1"
+        ));
+    }
+
+    #[test]
+    fn syncs_space_labels_per_provider_retries_and_pauses_on_restore() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut state = State::new(Timings::default());
+        let a = handle("alpha", "tok:1");
+        let b = handle("beta", "tok:2");
+
+        // One space backed by two providers; paused during restore emits nothing.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "web")],
+                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                true,
+            ),
+            at(0),
+        );
+        assert!(state.step(at(0), false, |_| false).is_empty());
+
+        // Unpausing pushes to both providers.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "web")],
+                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                false,
+            ),
+            at(1),
+        );
+        assert_eq!(
+            state.step(at(1), false, |_| false),
+            vec![
+                Action::RenameSpace {
+                    provider: "alpha".into(),
+                    space_id: "s1".into(),
+                    label: "web".into(),
+                },
+                Action::RenameSpace {
+                    provider: "beta".into(),
+                    space_id: "s1".into(),
+                    label: "web".into(),
+                },
+            ]
+        );
+
+        // `alpha` succeeds, `beta` fails -> only `beta` retries after backoff.
+        state.mark_renamed("s1", "alpha", "web");
+        assert!(state.step(at(2), false, |_| false).is_empty());
+        assert_eq!(
+            state.step(at(3), false, |_| false),
+            vec![Action::RenameSpace {
+                provider: "beta".into(),
+                space_id: "s1".into(),
+                label: "web".into(),
+            }]
+        );
+        state.mark_renamed("s1", "beta", "web");
+        assert!(state.step(at(10), false, |_| false).is_empty());
+
+        // Changing label pushes immediately to both providers again.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "api")],
+                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                false,
+            ),
+            at(11),
+        );
+        assert_eq!(
+            state.step(at(11), false, |_| false),
+            vec![
+                Action::RenameSpace {
+                    provider: "alpha".into(),
+                    space_id: "s1".into(),
+                    label: "api".into(),
+                },
+                Action::RenameSpace {
+                    provider: "beta".into(),
+                    space_id: "s1".into(),
+                    label: "api".into(),
+                },
+            ]
+        );
     }
 
     #[test]
@@ -1125,12 +1446,15 @@ mod tests {
             t0 + Duration::from_millis(10),
         );
         assert!(
-            state
-                .step(t0 + Duration::from_millis(100), false, |_| false)
-                .is_empty()
+            step_lifecycle(&mut state, t0 + Duration::from_millis(100), false, |_| {
+                false
+            })
+            .is_empty()
         );
         assert_eq!(
-            state.step(t0 + Duration::from_millis(300), false, |_| false),
+            step_lifecycle(&mut state, t0 + Duration::from_millis(300), false, |_| {
+                false
+            }),
             vec![Action::Place {
                 handle: h1,
                 placement: Placement {
@@ -1184,9 +1508,10 @@ mod tests {
             t0 + Duration::from_millis(10),
         );
         assert!(
-            state
-                .step(t0 + Duration::from_millis(400), false, |_| false)
-                .is_empty(),
+            step_lifecycle(&mut state, t0 + Duration::from_millis(400), false, |_| {
+                false
+            })
+            .is_empty(),
             "renumbering must not emit Place"
         );
 
@@ -1205,9 +1530,10 @@ mod tests {
             t0 + Duration::from_millis(410),
         );
         assert!(
-            state
-                .step(t0 + Duration::from_millis(800), false, |_| false)
-                .is_empty(),
+            step_lifecycle(&mut state, t0 + Duration::from_millis(800), false, |_| {
+                false
+            })
+            .is_empty(),
             "tab reorder must not emit Place"
         );
 
@@ -1222,9 +1548,10 @@ mod tests {
             t0 + Duration::from_millis(810),
         );
         assert!(
-            state
-                .step(t0 + Duration::from_millis(1200), false, |_| false)
-                .is_empty(),
+            step_lifecycle(&mut state, t0 + Duration::from_millis(1200), false, |_| {
+                false
+            })
+            .is_empty(),
             "closing a split peer must not emit Place for the surviving pane"
         );
     }
@@ -1258,7 +1585,9 @@ mod tests {
             t0 + Duration::from_millis(10),
         );
         assert_eq!(
-            state.step(t0 + Duration::from_millis(300), false, |_| false),
+            step_lifecycle(&mut state, t0 + Duration::from_millis(300), false, |_| {
+                false
+            }),
             vec![Action::Place {
                 handle: b.clone(),
                 placement: Placement {
@@ -1282,7 +1611,9 @@ mod tests {
             t0 + Duration::from_millis(310),
         );
         assert_eq!(
-            state.step(t0 + Duration::from_millis(600), false, |_| false),
+            step_lifecycle(&mut state, t0 + Duration::from_millis(600), false, |_| {
+                false
+            }),
             vec![Action::Place {
                 handle: b,
                 placement: Placement {

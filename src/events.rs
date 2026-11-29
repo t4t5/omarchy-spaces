@@ -635,6 +635,7 @@ mod tests {
             program: Some("claude".into()),
             label: "claude".into(),
             status,
+            session: None,
         }
     }
 

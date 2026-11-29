@@ -521,8 +521,25 @@ pub fn close(target: Option<String>) -> Result<()> {
             .to_string();
         switch(&hypr, &to)?;
     }
+    let mut tokens_by_provider: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    if let Some(list) = live.terminals.get(&id) {
+        for t in list {
+            if let Some(att) = t.shell.attached.as_ref()
+                && att.provider != "local"
+            {
+                tokens_by_provider
+                    .entry(att.provider.clone())
+                    .or_default()
+                    .push(att.token.clone());
+            }
+        }
+    }
     for prov in providers_for_space(Some(&live), &id) {
-        if let Err(e) = prov.space_close(&id) {
+        let mut tokens = tokens_by_provider.remove(prov.name()).unwrap_or_default();
+        tokens.sort();
+        tokens.dedup();
+        if let Err(e) = prov.space_close(&id, &tokens) {
             eprintln!("space: warning: {e:#}");
         }
     }

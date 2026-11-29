@@ -65,6 +65,11 @@ pub struct AttachedState {
     /// reports start a new turn.
     #[serde(default)]
     pub status_rev: u64,
+    /// Whether closing the outer desktop window owns this item's lifecycle
+    /// (set when `attach` runs with `--close-on-hangup` and wants Spaces' close
+    /// backstop to reap orphaned items if the window crashes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_on_hangup: bool,
 }
 
 /// Where a session item sits in Spaces: its space, optional tab slot/name, and
@@ -138,6 +143,9 @@ pub struct TabRenameRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpaceCloseRequest {
     pub space_id: String,
+    /// Opaque tokens of this provider's live items currently in `space_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tokens: Vec<String>,
 }
 
 /// Inputs for `close`: closing one live item on the provider.

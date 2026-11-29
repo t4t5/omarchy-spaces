@@ -5390,7 +5390,34 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     env.set_attached(&w4, &json!({"provider": "mock", "token": "tok:4"}));
     env.ok(&["window", "send", "Workspace"]);
 
-    // 6. `space tab close` closes the attached terminals on that tab, and `space close` tears down the remaining space.
+    // 6. `space window ls --json` and `space ls --json` expose the attached session handle.
+    let win_list: Value = serde_json::from_str(&env.ok(&["window", "ls", "--json"])).unwrap();
+    let w1_item = win_list["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["address"] == w1)
+        .expect("w1 in window ls");
+    assert_eq!(
+        w1_item["session"],
+        json!({"provider": "mock", "token": "tok:1"})
+    );
+    let s1_row = env
+        .ls_json()
+        .into_iter()
+        .find(|s| s["id"] == "s1")
+        .expect("s1 in space ls");
+    assert!(
+        s1_row["terminals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["address"] == w1
+                && t["session"] == json!({"provider": "mock", "token": "tok:1"})),
+        "expected session handle in space ls --json: {s1_row:#?}"
+    );
+
+    // 7. `space tab close` closes the attached terminals on that tab, and `space close` tears down the remaining space with its tokens.
     env.ok(&["tab", "new"]);
     let _ = env.ran(5);
     let w5 = env.newest_window();
@@ -5441,9 +5468,12 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
         "expected close RPC on tab close: {log:#?}"
     );
     assert!(
-        log.iter()
-            .any(|r| r["method"] == "space_close" && r["params"]["space_id"] == "s1"),
-        "expected space_close RPC: {log:#?}"
+        log.iter().any(|r| {
+            r["method"] == "space_close"
+                && r["params"]["space_id"] == "s1"
+                && r["params"]["tokens"] == json!(["tok:5"])
+        }),
+        "expected space_close RPC with remaining tokens: {log:#?}"
     );
 
     // 7. `space attach --list` and `space attach <token>` delegate cleanly.
@@ -5555,8 +5585,15 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
 
     env.add_window("1");
     let w1 = env.add_terminal("s1:1", &alpha);
-    env.set_attached(&w1, &json!({"provider": "mock", "token": "tok:existing"}));
-    let _w2 = env.add_terminal("s2:1", &beta);
+    env.set_attached(
+        &w1,
+        &json!({"provider": "mock", "token": "tok:existing", "close_on_hangup": true}),
+    );
+    let w_detached = env.add_terminal("s2:1", &beta);
+    env.set_attached(
+        &w_detached,
+        &json!({"provider": "mock", "token": "tok:detached", "close_on_hangup": false}),
+    );
     env.set_active("s1:1");
 
     // Pre-mark `tok:pending` in `pending/` so watch must NOT adopt it.
@@ -5683,13 +5720,21 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
         "adopting the second pane of a remote split must include its peer"
     );
 
-    // 4. Closing an attached desktop window triggers the close backstop after `close_grace`.
+    // 4. Closing an attached desktop window with `close_on_hangup: true`
+    //    triggers the close backstop after `close_grace`, while closing one
+    //    with `close_on_hangup: false` does NOT reap it.
+    env.close_window(&w_detached);
     env.close_window(&w1);
     env.event("closewindow>>1");
-    wait_for_rpc(&prov_dir, |log| {
+    let log = wait_for_rpc(&prov_dir, |log| {
         log.iter()
             .any(|r| r["method"] == "close" && r["params"]["token"] == "tok:existing")
     });
+    assert!(
+        !log.iter()
+            .any(|r| r["method"] == "close" && r["params"]["token"] == "tok:detached"),
+        "window without close_on_hangup must not be reaped: {log:#?}"
+    );
 
     let _ = watch.kill();
     let _ = watch.wait();

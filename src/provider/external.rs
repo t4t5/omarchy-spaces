@@ -102,14 +102,17 @@ impl ExternalProvider {
     }
 
     pub fn space_rename(&self, space_id: &str, label: Option<&str>) -> Result<()> {
-        let _: Value = self.rpc(
+        match self.rpc::<_, Value>(
             "space_rename",
             &SpaceRenameRequest {
                 space_id: space_id.to_string(),
                 label: label.map(String::from),
             },
-        )?;
-        Ok(())
+        ) {
+            Ok(_) => Ok(()),
+            Err(e) if is_unknown_method(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn tab_rename(
@@ -134,14 +137,18 @@ impl ExternalProvider {
         }
     }
 
-    pub fn space_close(&self, space_id: &str) -> Result<()> {
-        let _: Value = self.rpc(
+    pub fn space_close(&self, space_id: &str, tokens: &[String]) -> Result<()> {
+        match self.rpc::<_, Value>(
             "space_close",
             &SpaceCloseRequest {
                 space_id: space_id.to_string(),
+                tokens: tokens.to_vec(),
             },
-        )?;
-        Ok(())
+        ) {
+            Ok(_) => Ok(()),
+            Err(e) if is_unknown_method(&e) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn close(&self, token: &str) -> Result<()> {

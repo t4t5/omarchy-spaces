@@ -24,7 +24,9 @@ pub trait Provider {
     fn alive(&self, token: &str) -> Result<bool>;
 
     /// Updates a space's display name on the provider, if applicable.
-    fn space_rename(&self, req: &SpaceRenameRequest) -> Result<()>;
+    fn space_rename(&self, _req: &SpaceRenameRequest) -> Result<()> {
+        Ok(())
+    }
 
     /// Updates a tab's display name on the provider, if applicable.
     fn tab_rename(&self, _req: &TabRenameRequest) -> Result<()> {
@@ -32,7 +34,9 @@ pub trait Provider {
     }
 
     /// Tears down the provider's session/items when `space close` runs.
-    fn space_close(&self, req: &SpaceCloseRequest) -> Result<()>;
+    fn space_close(&self, _req: &SpaceCloseRequest) -> Result<()> {
+        Ok(())
+    }
 
     /// Tears down a single item on the provider (and its container if empty).
     /// Must be idempotent when already gone.
@@ -240,14 +244,6 @@ mod tests {
             Ok(token == "live")
         }
 
-        fn space_rename(&self, _req: &SpaceRenameRequest) -> Result<()> {
-            Ok(())
-        }
-
-        fn space_close(&self, _req: &SpaceCloseRequest) -> Result<()> {
-            Ok(())
-        }
-
         fn list(&self) -> Result<Vec<ListedItem>> {
             Ok(vec![ListedItem {
                 token: "tok:1".into(),
@@ -303,6 +299,26 @@ mod tests {
         assert_eq!(
             handle_rpc_str(&FakeProvider, &alive_req.to_string()).unwrap(),
             json!(true)
+        );
+
+        let close_req = json!({
+            "version": PROTOCOL_VERSION,
+            "method": "space_close",
+            "params": { "space_id": "s1", "tokens": ["tok:a", "tok:b"] }
+        });
+        assert_eq!(
+            handle_rpc_str(&FakeProvider, &close_req.to_string()).unwrap(),
+            json!({})
+        );
+
+        let rename_req = json!({
+            "version": PROTOCOL_VERSION,
+            "method": "space_rename",
+            "params": { "space_id": "s1", "label": "Demo" }
+        });
+        assert_eq!(
+            handle_rpc_str(&FakeProvider, &rename_req.to_string()).unwrap(),
+            json!({})
         );
 
         let list_req = json!({"version": PROTOCOL_VERSION, "method": "list", "params": {}});

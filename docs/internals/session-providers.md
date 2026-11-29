@@ -35,14 +35,14 @@ Methods:
 |---|---|---|---|
 | `open` | Yes | `{ space_id, space_label, tab?, tab_label?, tab_peers?, dir, command, env }` | `{ token }` |
 | `alive` | Yes | `{ token }` | `bool` |
-| `space_rename` | Yes | `{ space_id, label? }` | `{}` |
-| `space_close` | Yes | `{ space_id }` | `{}` |
 | `list` | Yes | `{}` | `[{ token, label? }]` |
+| `space_rename` | Optional | `{ space_id, label? }` | `{}` |
+| `space_close` | Optional | `{ space_id, tokens? }` | `{}` |
 | `tab_rename` | Optional | `{ space_id, tab, label?, tokens }` | `{}` |
 | `close` | Optional | `{ token }` | `{}` |
 | `place` | Optional | `{ token, space_id, space_label, tab?, tab_label?, tab_peers? }` | `{}` |
 
-Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`; Spaces treats that as a no-op.
+Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`; Spaces treats that as a no-op. `space_close` and `tab_rename` include the sorted live `tokens` from that provider currently in the space or tab so flat providers without a native container model can act on them without maintaining a sidecar map.
 
 `open` and `place` share a `Placement` shape (`space_id`, `space_label`, optional `tab` slot hint, optional `tab_label`, and `tab_peers`). Tabs are identified by membership (`tab_peers`: sorted tokens of the other items from the same provider sharing that tab; omitted or empty means a tab of its own), not by `tab` number. `place` is declarative and idempotent: if the item is already in `space_id` and alone on its tab when `tab_peers` is empty, or already sharing its tab with those peers, do nothing; ignore any peer not yet at the destination so multi-item moves converge in any order.
 
@@ -64,11 +64,12 @@ Executed directly via `exec` by `space attach` so the provider owns the terminal
   "folder": "/home/user/project",
   "program": "claude",
   "status": "working",
-  "status_rev": 4
+  "status_rev": 4,
+  "close_on_hangup": true
 }
 ```
 
-`started` is field 22 (start time in clock ticks) of `/proc/<pid>/stat`, preventing recycled PIDs from reading stale state. `status` accepts normalized Spaces status words (`working`, `waiting`, `done`, `idle`); bumping `status_rev` lets repeated `done` reports start a new unseen turn.
+`started` is field 22 (start time in clock ticks) of `/proc/<pid>/stat`, preventing recycled PIDs from reading stale state. `status` accepts normalized Spaces status words (`working`, `waiting`, `done`, `idle`); bumping `status_rev` lets repeated `done` reports start a new unseen turn. Set `close_on_hangup` to `true` when `attach` was invoked with `--close-on-hangup` and wants Spaces' watch reconciler to reap orphaned items if the outer window is killed abnormally; when `false` or omitted, closing or detaching the window suppresses re-adoption without calling `close`.
 
 ### `space-session-<name> watch` (optional)
 

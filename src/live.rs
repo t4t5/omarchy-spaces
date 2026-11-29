@@ -583,6 +583,8 @@ pub struct TerminalRow {
     pub label: String,
     /// What the agent in it is doing, if one reports it and isn't idle.
     pub status: Option<Status>,
+    /// The opaque session-provider handle backing this terminal, if attached.
+    pub session: Option<crate::provider::Handle>,
 }
 
 impl TerminalRow {
@@ -594,6 +596,7 @@ impl TerminalRow {
             program: t.shell.program.clone(),
             label: t.shell.label(),
             status: live.statuses.get(&t.address).copied(),
+            session: t.shell.attached.clone(),
         }
     }
 }
@@ -876,6 +879,7 @@ mod tests {
                 pid: 1,
                 inner_pid: None,
                 attached: None,
+                close_on_hangup: false,
                 folder: Folder::here(cwd),
                 program: None,
                 agent: None,

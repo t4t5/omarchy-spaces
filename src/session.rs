@@ -17,7 +17,6 @@ use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
@@ -445,7 +444,7 @@ impl Saver {
             path,
             pending: None,
             gone: HashMap::new(),
-            ending: shutting_down,
+            ending: space_session::shutting_down,
         })
     }
 
@@ -508,24 +507,6 @@ impl Saver {
         self.gone.clear();
         Ok(())
     }
-}
-
-/// Whether logind is shutting the computer down. No when it can't say.
-pub(crate) fn shutting_down() -> bool {
-    Command::new("busctl")
-        .args([
-            "--system",
-            "--timeout=1",
-            "get-property",
-            "org.freedesktop.login1",
-            "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager",
-            "PreparingForShutdown",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .is_ok_and(|out| out.stdout.starts_with(b"b true"))
 }
 
 #[cfg(test)]
