@@ -1,10 +1,12 @@
 //! Subprocess JSON RPC client, `watch` event stream child, and `exec` attach
 //! runner for external `space-session-<name>` provider executables.
 
-use std::io::Write;
+use std::env;
+use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -19,6 +21,11 @@ use space_session::{
 
 use super::Opened;
 use crate::launch;
+
+/// Maximum time Spaces waits for a single `space-session-<name> rpc` subprocess
+/// before killing it so a hung provider can never wedge CLI commands or
+/// background workers. Overridable via `SPACES_RPC_TIMEOUT_MS`.
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ExternalProvider {
@@ -224,17 +231,16 @@ impl ExternalProvider {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(payload.as_bytes());
         }
-        let output = child
-            .wait_with_output()
-            .with_context(|| format!("waiting for {} rpc ({method})", self.exe.display()))?;
+        let (status, stdout_bytes, stderr_bytes) =
+            wait_rpc_output(&mut child, &self.name, method, rpc_timeout())?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
         let line = stdout.trim();
         if line.is_empty() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = String::from_utf8_lossy(&stderr_bytes);
             let detail = stderr.trim();
             if detail.is_empty() {
-                bail!("{} rpc ({method}) exited with {}", self.name, output.status);
+                bail!("{} rpc ({method}) exited with {status}", self.name);
             }
             bail!("{detail}");
         }
@@ -258,6 +264,121 @@ impl ExternalProvider {
     }
 }
 
+fn rpc_timeout() -> Duration {
+    env::var("SPACES_RPC_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_RPC_TIMEOUT)
+}
+
+fn wait_rpc_output(
+    child: &mut Child,
+    provider: &str,
+    method: &str,
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    let deadline = Instant::now() + timeout;
+    let mut stdout = child
+        .stdout
+        .take()
+        .context("rpc child stdout was not piped")?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("rpc child stderr was not piped")?;
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = stdout_tx.send(buf);
+    });
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        let _ = stderr_tx.send(buf);
+    });
+
+    let stdout_bytes = match stdout_rx.recv_timeout(timeout) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "{provider} rpc ({method}) timed out after {}ms",
+                timeout.as_millis()
+            );
+        }
+    };
+
+    let status = wait_exit_until(child, deadline)
+        .with_context(|| format!("waiting for {provider} rpc ({method})"))?;
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!(
+            "{provider} rpc ({method}) timed out after {}ms",
+            timeout.as_millis()
+        );
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stderr_bytes = stderr_rx.recv_timeout(remaining).unwrap_or_default();
+    Ok((status, stdout_bytes, stderr_bytes))
+}
+
+fn wait_exit_until(child: &mut Child, deadline: Instant) -> std::io::Result<Option<ExitStatus>> {
+    let mut sleep = Duration::from_millis(1);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        std::thread::sleep(sleep.min(remaining));
+        sleep = (sleep * 2).min(Duration::from_millis(25));
+    }
+}
+
 fn is_unknown_method(err: &anyhow::Error) -> bool {
     err.to_string().contains("unknown RPC method")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rpc_times_out_and_kills_hanging_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("space-session-hang");
+        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = Command::new(&script)
+            .arg("rpc")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let started = Instant::now();
+        let err =
+            wait_rpc_output(&mut child, "hang", "open", Duration::from_millis(100)).unwrap_err();
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
 }

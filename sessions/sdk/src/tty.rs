@@ -38,8 +38,8 @@ pub enum ExitReason {
     Detach,
     /// Outer terminal window closed (`SIGHUP`/`SIGTERM`/TTY EOF).
     Hangup,
-    /// Inner shell/program exited (`child_exited`, `block_closed`, or stream close).
-    BlockEnded,
+    /// Inner shell/program exited or the terminal stream closed.
+    ProcessEnded,
 }
 
 /// Restores the outer terminal's termios attributes on drop.

@@ -170,6 +170,10 @@ pub struct State {
     /// While a provider stream is replaying its initial burst (before `Ready`),
     /// tracks which tokens were announced so missing ones are pruned on `Ready`.
     initial_burst: HashMap<String, HashSet<Terminal>>,
+    /// Terminals for which `TerminalDown` arrived while their desktop window
+    /// was still open (e.g. `space close` or `--close-on-hangup` finished
+    /// before Hyprland's window-close settled), so they skip `closing`.
+    recently_down: HashSet<Terminal>,
     /// Terminals we recently launched an adoption window for, storing the
     /// `(space_id, tab)` they were placed in so sibling events group cleanly.
     recent_adopted: HashMap<Terminal, (String, u8, Instant)>,
@@ -187,6 +191,7 @@ impl State {
             closing: HashMap::new(),
             provider_live: HashMap::new(),
             initial_burst: HashMap::new(),
+            recently_down: HashSet::new(),
             recent_adopted: HashMap::new(),
         }
     }
@@ -239,6 +244,9 @@ impl State {
             self.known_attached.remove(&key);
             self.known_place.remove(&key);
             self.moved_since.remove(&key);
+            if self.recently_down.remove(&key) {
+                continue;
+            }
             self.closing.entry(key).or_insert(ClosingEntry {
                 since: now,
                 last_attempt: None,
@@ -264,6 +272,21 @@ impl State {
             .insert(provider.to_string(), HashSet::new());
     }
 
+    /// Marks the end of a `watch` connection for `provider`.
+    pub fn end_watch(&mut self, provider: &str) {
+        self.initial_burst.remove(provider);
+        self.recently_down.retain(|k| k.provider != provider);
+    }
+
+    /// Clears `terminal` once `close_terminal` succeeds so non-watch providers
+    /// (or providers whose `TerminalDown` arrived before `observe_desktop`) do
+    /// not keep reaping forever, and removes any stale `provider_live` entry so
+    /// it cannot be re-adopted before `TerminalDown` arrives.
+    pub fn mark_closed(&mut self, terminal: &Terminal) {
+        self.closing.remove(terminal);
+        self.provider_live.remove(terminal);
+    }
+
     /// Applies one [`WatchEvent`] received from `provider`'s `watch` stream.
     pub fn observe_event(&mut self, provider: &str, event: WatchEvent) {
         match event {
@@ -272,6 +295,7 @@ impl State {
                     provider: provider.to_string(),
                     token: term.token.clone(),
                 };
+                self.recently_down.remove(&key);
                 if let Some(burst) = self.initial_burst.get_mut(provider) {
                     burst.insert(key.clone());
                 }
@@ -311,6 +335,9 @@ impl State {
                 self.provider_live.remove(&key);
                 self.closing.remove(&key);
                 self.recent_adopted.remove(&key);
+                if self.known_attached.contains(&key) {
+                    self.recently_down.insert(key);
+                }
             }
             WatchEvent::Ready => {
                 if let Some(seen) = self.initial_burst.remove(provider) {
@@ -541,6 +568,32 @@ impl Reconciler {
     }
 }
 
+/// Exponential reconnect backoff for one provider's `watch` subprocess.
+/// `delay` is preserved across spawn attempts and only cleared once the stream
+/// emits an event (e.g. `Ready`), so an immediately-failing daemon backs off
+/// cleanly from `RETRY_MIN` to `RETRY_MAX` instead of spinning every 2 seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatchBackoff {
+    delay: Duration,
+    until: Option<Instant>,
+}
+
+impl WatchBackoff {
+    fn schedule(prev: Option<&Self>, now: Instant) -> Self {
+        let delay = prev
+            .map(|b| b.delay.saturating_mul(2).min(RETRY_MAX))
+            .unwrap_or(RETRY_MIN);
+        Self {
+            delay,
+            until: Some(now + delay),
+        }
+    }
+
+    fn waiting(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+}
+
 fn spawn_worker() -> Sender<Msg> {
     let (send, receive) = mpsc::channel::<Msg>();
     let worker_tx = send.clone();
@@ -551,7 +604,7 @@ fn spawn_worker() -> Sender<Msg> {
         let mut watchers: HashMap<String, WatchProcess> = HashMap::new();
         let mut unsupported: HashSet<String> = HashSet::new();
         let mut warned: HashSet<String> = HashSet::new();
-        let mut reconnect_at: HashMap<String, (Instant, Duration)> = HashMap::new();
+        let mut backoff: HashMap<String, WatchBackoff> = HashMap::new();
 
         // Wait for the first desktop observation before spawning provider watchers.
         let Ok(first) = receive.recv() else {
@@ -564,7 +617,7 @@ fn spawn_worker() -> Sender<Msg> {
             &mut watchers,
             &mut unsupported,
             &mut warned,
-            &mut reconnect_at,
+            &mut backoff,
         );
 
         loop {
@@ -572,8 +625,16 @@ fn spawn_worker() -> Sender<Msg> {
             let wanted = state.active_providers();
 
             // Stop watchers for providers that are no longer configured or attached.
-            watchers.retain(|p, _| wanted.contains(p));
-            reconnect_at.retain(|p, _| wanted.contains(p));
+            let dropped: Vec<String> = watchers
+                .keys()
+                .filter(|p| !wanted.contains(*p))
+                .cloned()
+                .collect();
+            for p in dropped {
+                watchers.remove(&p);
+                state.end_watch(&p);
+            }
+            backoff.retain(|p, _| wanted.contains(p));
             warned.retain(|p| wanted.contains(p));
 
             // Ensure every wanted, watchable provider has a running `watch` child.
@@ -581,24 +642,23 @@ fn spawn_worker() -> Sender<Msg> {
                 if watchers.contains_key(provider) || unsupported.contains(provider) {
                     continue;
                 }
-                if let Some((until, _)) = reconnect_at.get(provider)
-                    && now < *until
-                {
+                if backoff.get(provider).is_some_and(|b| b.waiting(now)) {
                     continue;
                 }
                 match spawn_provider_watch(provider, worker_tx.clone()) {
                     Ok(proc) => {
                         state.begin_watch(provider);
                         watchers.insert(provider.clone(), proc);
-                        reconnect_at.remove(provider);
-                        warned.remove(provider);
+                        // Clear the wakeup timer while the child runs, but keep
+                        // `delay` and `warned` until the stream actually emits
+                        // an event (so an immediate connect failure backs off).
+                        if let Some(b) = backoff.get_mut(provider) {
+                            b.until = None;
+                        }
                     }
                     Err(e) => {
-                        let next_delay = reconnect_at
-                            .get(provider)
-                            .map(|(_, d)| d.saturating_mul(2).min(RETRY_MAX))
-                            .unwrap_or(RETRY_MIN);
-                        reconnect_at.insert(provider.clone(), (now + next_delay, next_delay));
+                        let next = WatchBackoff::schedule(backoff.get(provider), now);
+                        backoff.insert(provider.clone(), next);
                         if warned.insert(provider.clone()) {
                             eprintln!("space: warning: can't watch {provider} sessions: {e:#}");
                         }
@@ -624,13 +684,14 @@ fn spawn_worker() -> Sender<Msg> {
                     match action {
                         Action::CloseTerminal(_) if shutting_down => continue,
                         Action::CloseTerminal(term) => {
-                            if let Err(e) =
-                                by_name(&term.provider).and_then(|p| p.close_terminal(&term.token))
+                            match by_name(&term.provider)
+                                .and_then(|p| p.close_terminal(&term.token))
                             {
-                                eprintln!(
+                                Ok(()) => state.mark_closed(&term),
+                                Err(e) => eprintln!(
                                     "space: warning: can't close {} on {}: {e:#}",
                                     term.token, term.provider
-                                );
+                                ),
                             }
                         }
                         Action::PlaceTerminal {
@@ -676,11 +737,13 @@ fn spawn_worker() -> Sender<Msg> {
             // Sleep until either an event arrives or the next timer deadline hits.
             let now = Instant::now();
             let mut next_wake = state.next_deadline(now, has_opening);
-            for (until, _) in reconnect_at.values() {
-                next_wake = Some(match next_wake {
-                    Some(prev) => prev.min(*until),
-                    None => *until,
-                });
+            for b in backoff.values() {
+                if let Some(until) = b.until {
+                    next_wake = Some(match next_wake {
+                        Some(prev) => prev.min(until),
+                        None => until,
+                    });
+                }
             }
 
             let msg = match next_wake {
@@ -706,7 +769,7 @@ fn spawn_worker() -> Sender<Msg> {
                     &mut watchers,
                     &mut unsupported,
                     &mut warned,
-                    &mut reconnect_at,
+                    &mut backoff,
                 );
                 for extra in receive.try_iter() {
                     handle_msg(
@@ -716,7 +779,7 @@ fn spawn_worker() -> Sender<Msg> {
                         &mut watchers,
                         &mut unsupported,
                         &mut warned,
-                        &mut reconnect_at,
+                        &mut backoff,
                     );
                 }
             }
@@ -732,7 +795,7 @@ fn handle_msg(
     watchers: &mut HashMap<String, WatchProcess>,
     unsupported: &mut HashSet<String>,
     warned: &mut HashSet<String>,
-    reconnect_at: &mut HashMap<String, (Instant, Duration)>,
+    backoff: &mut HashMap<String, WatchBackoff>,
 ) {
     match msg {
         Msg::Desktop(desktop) => {
@@ -741,6 +804,8 @@ fn handle_msg(
             }
         }
         Msg::Watch { provider, event } => {
+            backoff.remove(&provider);
+            warned.remove(&provider);
             state.observe_event(&provider, event);
         }
         Msg::WatchExited {
@@ -749,8 +814,10 @@ fn handle_msg(
             unsupported: is_unsupported,
         } => {
             watchers.remove(&provider);
+            state.end_watch(&provider);
             if is_unsupported {
                 unsupported.insert(provider.clone());
+                backoff.remove(&provider);
                 if warned.insert(provider.clone()) {
                     eprintln!(
                         "space: note: {provider} does not support live watch; inbound adoption disabled"
@@ -758,12 +825,8 @@ fn handle_msg(
                 }
                 return;
             }
-            let now = Instant::now();
-            let next_delay = reconnect_at
-                .get(&provider)
-                .map(|(_, d)| d.saturating_mul(2).min(RETRY_MAX))
-                .unwrap_or(RETRY_MIN);
-            reconnect_at.insert(provider.clone(), (now + next_delay, next_delay));
+            let next = WatchBackoff::schedule(backoff.get(&provider), Instant::now());
+            backoff.insert(provider.clone(), next);
             if warned.insert(provider.clone()) {
                 if stderr.is_empty() {
                     eprintln!("space: warning: {provider} watch stream stopped; retrying");
@@ -1001,5 +1064,94 @@ mod tests {
                 join_token: None,
             }]
         );
+    }
+
+    #[test]
+    fn mark_closed_stops_reaping_and_prevents_readoption() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut state = State::new(Timings::default());
+        let t1 = term("alpha", "tok:1");
+
+        // Provider without `watch` (or before `TerminalDown` arrives).
+        state.observe_desktop(
+            desktop("local", &[("s1", "demo")], &[("s1", 1, t1.clone())], false),
+            at(0),
+        );
+        state.observe_event(
+            "alpha",
+            WatchEvent::TerminalUp(live_term("tok:1", Some("s1"), None, None)),
+        );
+        state.observe_desktop(desktop("local", &[], &[], false), at(1));
+
+        // After close grace, reconciler reaps once.
+        assert_eq!(
+            state.step(at(11), false, |_| false),
+            vec![Action::CloseTerminal(t1.clone())]
+        );
+
+        // Once close_terminal succeeds, it must neither reap again nor re-adopt
+        // before TerminalDown arrives, and the provider is no longer active.
+        state.mark_closed(&t1);
+        assert!(state.active_providers().is_empty());
+        assert!(state.step(at(12), false, |_| false).is_empty());
+        assert!(state.step(at(60), false, |_| false).is_empty());
+        assert_eq!(state.next_deadline(at(60), false), None);
+    }
+
+    #[test]
+    fn terminal_down_before_desktop_close_does_not_schedule_reap() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut state = State::new(Timings::default());
+        let t1 = term("alpha", "tok:1");
+
+        state.begin_watch("alpha");
+        state.observe_event(
+            "alpha",
+            WatchEvent::TerminalUp(live_term("tok:1", Some("s1"), None, None)),
+        );
+        state.observe_event("alpha", WatchEvent::Ready);
+        state.observe_desktop(
+            desktop("alpha", &[("s1", "demo")], &[("s1", 1, t1.clone())], false),
+            at(0),
+        );
+
+        // Fast path (`space close` / `space tab close` / `--close-on-hangup`)
+        // emits TerminalDown before Hyprland's window-close event settles.
+        state.observe_event(
+            "alpha",
+            WatchEvent::TerminalDown {
+                token: "tok:1".into(),
+            },
+        );
+        state.observe_desktop(desktop("alpha", &[], &[], false), at(1));
+
+        assert_eq!(state.next_deadline(at(1), false), None);
+        assert!(state.step(at(30), false, |_| false).is_empty());
+    }
+
+    #[test]
+    fn watch_backoff_doubles_across_immediate_exits_and_caps() {
+        let t0 = Instant::now();
+        let mut b = WatchBackoff::schedule(None, t0);
+        assert_eq!(b.delay, RETRY_MIN);
+        assert!(b.waiting(t0 + Duration::from_secs(1)));
+        assert!(!b.waiting(t0 + RETRY_MIN));
+
+        // Clearing `until` on spawn keeps `delay` intact if the child exits
+        // before emitting any event.
+        b.until = None;
+        assert!(!b.waiting(t0));
+
+        let b2 = WatchBackoff::schedule(Some(&b), t0 + RETRY_MIN);
+        assert_eq!(b2.delay, RETRY_MIN * 2);
+
+        let mut cur = b2;
+        for _ in 0..8 {
+            cur.until = None;
+            cur = WatchBackoff::schedule(Some(&cur), t0);
+        }
+        assert_eq!(cur.delay, RETRY_MAX);
     }
 }
