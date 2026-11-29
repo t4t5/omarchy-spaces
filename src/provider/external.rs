@@ -170,11 +170,30 @@ impl ExternalProvider {
 
     /// Spawns `space-session-<name> watch` with piped stdout/stderr.
     pub fn spawn_watch(&self) -> Result<WatchProcess> {
-        let mut child = Command::new(&self.exe)
-            .arg("watch")
+        let mut cmd = Command::new(&self.exe);
+        cmd.arg("watch")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Deliver SIGTERM if the supervising `space watch` worker thread or
+        // process dies abruptly (e.g. `omarchy restart shell` or SIGKILL) so
+        // quiet watch children never linger as orphans.
+        #[cfg(target_os = "linux")]
+        {
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(0);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("can't start {} watch", self.exe.display()))?;
         let stdout = child

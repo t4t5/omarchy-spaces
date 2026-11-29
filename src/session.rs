@@ -338,11 +338,19 @@ pub fn set_previous_from(state_dir: &Path, file: &Path) -> Result<()> {
 /// restore` holds it.
 pub fn lock_restore(state_dir: &Path) -> Result<Option<File>> {
     let file = state::lock_file(state_dir, ".restore.lock")?;
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(e)) => Err(e).context("can't lock the restore"),
+    // Brief retry so a transient `is_restore_locked` probe from `space watch`
+    // can never cause `space restore` to falsely bail out.
+    for attempt in 0..5 {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if attempt < 4 => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(e).context("can't lock the restore"),
+        }
     }
+    Ok(None)
 }
 
 /// Whether a `space restore` currently holds `.restore.lock`.
@@ -351,7 +359,7 @@ pub fn is_restore_locked(state_dir: &Path) -> bool {
     let Ok(file) = File::open(&path) else {
         return false;
     };
-    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
 }
 
 /// Moves a session saved under another Hyprland aside, for `restore`, after
@@ -710,10 +718,13 @@ mod tests {
     #[test]
     fn restores_one_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
+        assert!(!is_restore_locked(dir.path()));
         let held = lock_restore(dir.path()).unwrap();
         assert!(held.is_some());
+        assert!(is_restore_locked(dir.path()));
         assert!(lock_restore(dir.path()).unwrap().is_none());
         drop(held);
+        assert!(!is_restore_locked(dir.path()));
         assert!(lock_restore(dir.path()).unwrap().is_some());
     }
 

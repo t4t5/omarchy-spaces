@@ -283,18 +283,6 @@ pub fn watch(sounds: bool) -> Result<()> {
                 .map(session::Saver::before)
                 .unwrap_or_default(),
         );
-        let space_infos: HashMap<String, provider::sync::SpaceInfo> = rows
-            .iter()
-            .map(|row| {
-                (
-                    row.id.clone(),
-                    provider::sync::SpaceInfo {
-                        label: row.label.clone(),
-                        tabs: row.tabs.clone(),
-                    },
-                )
-            })
-            .collect();
         // Unlocked before printing, which waits for the reader.
         drop(store);
         if let Some(saver) = &mut saver
@@ -304,37 +292,57 @@ pub fn watch(sounds: bool) -> Result<()> {
         }
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows));
-            let restore_auto = config.as_ref().is_none_or(|c| c.restore.auto);
-            let pending_restore = restore_auto
-                && started_at.elapsed() < Duration::from_secs(30)
-                && session::previous(&state_dir).ok().flatten().is_some();
-            let paused = session::is_restore_locked(&state_dir) || pending_restore;
-            let attached = live
+            let provider = config
+                .as_ref()
+                .map(|c| c.sessions.provider.as_str())
+                .unwrap_or("local");
+            let has_attached = live
                 .terminals
-                .iter()
-                .flat_map(|(space_id, list)| {
-                    list.iter().filter_map(move |t| {
-                        let att = t.shell.attached.as_ref()?;
-                        Some((
-                            att.clone(),
-                            provider::sync::AttachedDesktop {
-                                space_id: space_id.clone(),
-                                tab: t.tab,
-                                close_on_hangup: t.shell.close_on_hangup,
+                .values()
+                .flatten()
+                .any(|t| t.shell.attached.is_some());
+            if reconciler.is_active() || provider != "local" || has_attached {
+                let space_infos: HashMap<String, provider::sync::SpaceInfo> = rows
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.id.clone(),
+                            provider::sync::SpaceInfo {
+                                label: row.label.clone(),
+                                tabs: row.tabs.clone(),
                             },
-                        ))
+                        )
                     })
-                })
-                .collect();
-            reconciler.update(provider::sync::Desktop {
-                provider: config
-                    .as_ref()
-                    .map(|c| c.sessions.provider.clone())
-                    .unwrap_or_else(|| "local".into()),
-                spaces: space_infos,
-                attached,
-                paused,
-            });
+                    .collect();
+                let restore_auto = config.as_ref().is_none_or(|c| c.restore.auto);
+                let pending_restore = restore_auto
+                    && started_at.elapsed() < Duration::from_secs(30)
+                    && session::previous(&state_dir).ok().flatten().is_some();
+                let paused = session::is_restore_locked(&state_dir) || pending_restore;
+                let attached = live
+                    .terminals
+                    .iter()
+                    .flat_map(|(space_id, list)| {
+                        list.iter().filter_map(move |t| {
+                            let att = t.shell.attached.as_ref()?;
+                            Some((
+                                att.clone(),
+                                provider::sync::AttachedDesktop {
+                                    space_id: space_id.clone(),
+                                    tab: t.tab,
+                                    close_on_hangup: t.shell.close_on_hangup,
+                                },
+                            ))
+                        })
+                    })
+                    .collect();
+                reconciler.update(provider::sync::Desktop {
+                    provider: provider.to_string(),
+                    spaces: space_infos,
+                    attached,
+                    paused,
+                });
+            }
         }
         let json = serde_json::to_string(&view::state(&snapshot, &live, &rows))?;
         if json != printed {

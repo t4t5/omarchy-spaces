@@ -184,8 +184,11 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     }
     let stat = Stat::read(shell)?;
     let attached_dir = paths::attached_dir();
-    if is_attached_client(shell, &attached_dir) {
-        return attached_shell(shell, stat.started, &attached_dir);
+    if let Some(attached) = attached_shell(shell, stat.started, &attached_dir) {
+        return Some(attached);
+    }
+    if is_attached_cmdline(shell) {
+        return Some(pending_attached_shell(shell));
     }
     let known = space_session::parse_etc_shells(
         &std::fs::read_to_string("/etc/shells").unwrap_or_default(),
@@ -213,31 +216,17 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     })
 }
 
-/// Builds a `Shell` for any live `space attach` client from its ephemeral
+/// Builds a `Shell` for a live `space attach` client from its ephemeral
 /// runtime state file (`$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json`).
+/// Returns `None` if no matching state file exists (including stale files from
+/// a recycled PID whose `started` doesn't match).
 fn attached_shell(pid: u32, started: u64, attached_dir: &Path) -> Option<Shell> {
-    let fallback_cwd = || {
-        std::fs::canonicalize(format!("/proc/{pid}/cwd"))
-            .map(Folder::here)
-            .unwrap_or_else(|_| Folder::here(paths::home()))
-    };
-    let Some(state) = provider::read_attached_state(attached_dir, pid, &started.to_string()) else {
-        return Some(Shell {
-            pid,
-            inner_pid: None,
-            attached: None,
-            close_on_hangup: false,
-            folder: fallback_cwd(),
-            program: None,
-            agent: None,
-            conversation: None,
-        });
-    };
+    let state = provider::read_attached_state(attached_dir, pid, &started.to_string())?;
     let folder = state
         .folder
         .as_deref()
         .map(Folder::here)
-        .unwrap_or_else(fallback_cwd);
+        .unwrap_or_else(|| proc_cwd_or_home(pid));
     let noted = state.foreground_pid.and_then(agent::noted);
     let agent = match state.status.as_deref() {
         Some(word) => Some(Agent::reported(
@@ -259,6 +248,27 @@ fn attached_shell(pid: u32, started: u64, attached_dir: &Path) -> Option<Shell> 
         agent,
         conversation: noted.and_then(|(_, noted)| noted.conversation),
     })
+}
+
+/// Placeholder `Shell` for a `space attach` / `space-session-*` process that
+/// hasn't written its `attached/<pid>.json` state file yet.
+fn pending_attached_shell(pid: u32) -> Shell {
+    Shell {
+        pid,
+        inner_pid: None,
+        attached: None,
+        close_on_hangup: false,
+        folder: proc_cwd_or_home(pid),
+        program: None,
+        agent: None,
+        conversation: None,
+    }
+}
+
+fn proc_cwd_or_home(pid: u32) -> Folder {
+    std::fs::canonicalize(format!("/proc/{pid}/cwd"))
+        .map(Folder::here)
+        .unwrap_or_else(|_| Folder::here(paths::home()))
 }
 
 /// For tests, `SPACES_FAKE_CWDS` names a folder that stands in for `/proc`: a
@@ -308,9 +318,9 @@ fn shells(pid: u32) -> Vec<u32> {
                     shells.push((stat.started, grandchild));
                 }
             }
-        } else if is_attached_client(child, &attached_dir)
-            && let Some(stat) = Stat::read(child)
+        } else if let Some(stat) = Stat::read(child)
             && stat.tty != 0
+            && is_attached_client(child, stat.started, &attached_dir)
         {
             shells.push((stat.started, child));
         }
@@ -348,12 +358,16 @@ fn is_space_shell(pid: u32) -> bool {
     arg0.rsplit('/').next() == Some("space") && arg1 == b"shell"
 }
 
-/// Whether `pid` is an attached session-provider client (`space-session-*`,
-/// `space attach` before `exec`, or any process with a live `attached/<pid>.json`).
-fn is_attached_client(pid: u32, attached_dir: &Path) -> bool {
-    if attached_dir.join(format!("{pid}.json")).is_file() {
-        return true;
-    }
+/// Whether `pid` (started at `started`) is an attached session-provider client:
+/// either a live `attached/<pid>.json` whose `started` matches, or a
+/// `space-session-*` / `space attach` process still starting up.
+fn is_attached_client(pid: u32, started: u64, attached_dir: &Path) -> bool {
+    provider::read_attached_state(attached_dir, pid, &started.to_string()).is_some()
+        || is_attached_cmdline(pid)
+}
+
+/// Whether `pid`'s cmdline is `space-session-*` or `space attach`.
+fn is_attached_cmdline(pid: u32) -> bool {
     let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
         return false;
     };
@@ -650,10 +664,9 @@ mod tests {
             Some(Agent::reported("custom:t7", "working", 3))
         );
 
-        // Recycled PID (mismatched `started`) ignores stale state.
-        let recycled = attached_shell(42, 99999, dir.path()).unwrap();
-        assert_eq!(recycled.attached, None);
-        assert!(!recycled.close_on_hangup);
-        assert_eq!(recycled.inner_pid, None);
+        // Recycled PID (mismatched `started`) returns `None` so `shell()` falls
+        // through to normal local-shell inspection instead of masking it.
+        assert_eq!(attached_shell(42, 99999, dir.path()), None);
+        assert!(!is_attached_client(42, 99999, dir.path()));
     }
 }

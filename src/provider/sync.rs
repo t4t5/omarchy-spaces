@@ -647,6 +647,15 @@ impl State {
         })
     }
 
+    fn tab_has_pending_move(&self, provider: &str, wanted: &WantedTab) -> bool {
+        wanted.tokens.iter().any(|tok| {
+            self.moved_since.contains_key(&Handle {
+                provider: provider.to_string(),
+                token: tok.clone(),
+            })
+        })
+    }
+
     /// Computes reconciliation actions due at `now`.
     pub fn step(
         &mut self,
@@ -710,12 +719,7 @@ impl State {
             .iter()
             .filter(|((_sid, provider, _tab), wanted)| {
                 self.tab_needs_rename(provider, wanted)
-                    && !wanted.tokens.iter().any(|tok| {
-                        self.moved_since.contains_key(&Handle {
-                            provider: provider.clone(),
-                            token: tok.clone(),
-                        })
-                    })
+                    && !self.tab_has_pending_move(provider, wanted)
             })
             .filter(|(k, _)| self.tab_retry.get(*k).is_none_or(|r| r.due(now)))
             .map(|((space_id, provider, _), wanted)| {
@@ -863,7 +867,7 @@ impl State {
             consider(at);
         }
         for (key, wanted) in &self.wanted_tabs {
-            if !self.tab_needs_rename(&key.1, wanted) {
+            if !self.tab_needs_rename(&key.1, wanted) || self.tab_has_pending_move(&key.1, wanted) {
                 continue;
             }
             let at = match self.tab_retry.get(key) {
@@ -993,6 +997,7 @@ enum Msg {
         stderr: String,
         unsupported: bool,
     },
+    Shutdown,
 }
 
 /// Handle owned by `space watch` for the background reconciliation worker.
@@ -1004,6 +1009,11 @@ pub struct Reconciler {
 }
 
 impl Reconciler {
+    /// Whether the background reconciliation worker has been spawned.
+    pub fn is_active(&self) -> bool {
+        self.send.is_some()
+    }
+
     /// Pushes the latest desktop observation to the background worker.
     /// Does nothing until a non-local session provider is active or attached.
     pub fn update(&mut self, desktop: Desktop) {
@@ -1019,6 +1029,14 @@ impl Reconciler {
         let send = self.send.get_or_insert_with(spawn_worker);
         let _ = send.send(Msg::Desktop(desktop.clone()));
         self.last = Some(desktop);
+    }
+}
+
+impl Drop for Reconciler {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.take() {
+            let _ = send.send(Msg::Shutdown);
+        }
     }
 }
 
@@ -1071,7 +1089,7 @@ fn spawn_worker() -> Sender<Msg> {
         let Ok(first) = receive.recv() else {
             return;
         };
-        handle_msg(
+        if handle_msg(
             first,
             &mut state,
             &pending_dir,
@@ -1079,7 +1097,9 @@ fn spawn_worker() -> Sender<Msg> {
             &mut unsupported,
             &mut warned,
             &mut backoff,
-        );
+        ) {
+            return;
+        }
 
         loop {
             let now = Instant::now();
@@ -1282,7 +1302,7 @@ fn spawn_worker() -> Sender<Msg> {
             };
 
             if let Some(first) = msg {
-                handle_msg(
+                if handle_msg(
                     first,
                     &mut state,
                     &pending_dir,
@@ -1290,9 +1310,11 @@ fn spawn_worker() -> Sender<Msg> {
                     &mut unsupported,
                     &mut warned,
                     &mut backoff,
-                );
+                ) {
+                    return;
+                }
                 for extra in receive.try_iter() {
-                    handle_msg(
+                    if handle_msg(
                         extra,
                         &mut state,
                         &pending_dir,
@@ -1300,7 +1322,9 @@ fn spawn_worker() -> Sender<Msg> {
                         &mut unsupported,
                         &mut warned,
                         &mut backoff,
-                    );
+                    ) {
+                        return;
+                    }
                 }
             }
         }
@@ -1308,6 +1332,7 @@ fn spawn_worker() -> Sender<Msg> {
     send
 }
 
+/// Processes one message; returns `true` when the worker should shut down.
 fn handle_msg(
     msg: Msg,
     state: &mut State,
@@ -1316,8 +1341,9 @@ fn handle_msg(
     unsupported: &mut HashSet<String>,
     warned: &mut HashSet<String>,
     backoff: &mut HashMap<String, WatchBackoff>,
-) {
+) -> bool {
     match msg {
+        Msg::Shutdown => return true,
         Msg::Desktop(desktop) => {
             for newly_attached in state.observe_desktop(desktop, Instant::now()) {
                 pending::clear(pending_dir, &newly_attached);
@@ -1343,7 +1369,7 @@ fn handle_msg(
                         "space: note: {provider} does not support live watch; inbound adoption disabled"
                     );
                 }
-                return;
+                return false;
             }
             let next = WatchBackoff::schedule(backoff.get(&provider), Instant::now());
             backoff.insert(provider.clone(), next);
@@ -1356,6 +1382,7 @@ fn handle_msg(
             }
         }
     }
+    false
 }
 
 fn load_detached(path: &Path) -> BTreeSet<Handle> {
@@ -2167,5 +2194,75 @@ mod tests {
             cur = WatchBackoff::schedule(Some(&cur), t0);
         }
         assert_eq!(cur.delay, RETRY_MAX);
+    }
+
+    #[test]
+    fn moving_to_named_tab_waits_for_move_settle_instead_of_spinning() {
+        let t0 = Instant::now();
+        let at_ms = |ms| t0 + Duration::from_millis(ms);
+        let timings = Timings {
+            move_settle: Duration::from_millis(250),
+            ..Timings::default()
+        };
+        let mut state = State::new(timings);
+        let h1 = handle("alpha", "tok:1");
+        let h2 = handle("alpha", "tok:2");
+
+        // Initial desktop: s1 has h1 on unnamed tab 1; s2 has h2 on named tab 1 ("Logs").
+        state.observe_desktop(
+            desktop_full(
+                "alpha",
+                &[("s1", "one", &[]), ("s2", "two", &[(1, "Logs")])],
+                &[("s1", 1, h1.clone(), true), ("s2", 1, h2.clone(), true)],
+                false,
+            ),
+            at_ms(0),
+        );
+        for action in state.step(at_ms(0), false, |_| false) {
+            match action {
+                Action::RenameSpace {
+                    provider,
+                    space_id,
+                    label,
+                    ..
+                } => state.mark_renamed(&space_id, &provider, &label),
+                Action::RenameTab {
+                    provider,
+                    space_id,
+                    tab,
+                    label,
+                    tokens,
+                } => state.mark_tab_renamed(&space_id, &provider, tab, label.as_deref(), &tokens),
+                _ => {}
+            }
+        }
+        assert_eq!(state.next_deadline(at_ms(0), false), None);
+
+        // Move h1 into s2's named tab 1: `step` waits for `move_settle` before
+        // calling `place`, and `next_deadline` must not return `now` (which
+        // would busy-loop the reconciler worker).
+        state.observe_desktop(
+            desktop_full(
+                "alpha",
+                &[("s2", "two", &[(1, "Logs")])],
+                &[("s2", 1, h1.clone(), true), ("s2", 1, h2.clone(), true)],
+                false,
+            ),
+            at_ms(10),
+        );
+        assert!(state.step(at_ms(10), false, |_| false).is_empty());
+        assert_eq!(
+            state.next_deadline(at_ms(10), false),
+            Some(at_ms(10) + timings.move_settle)
+        );
+
+        // If `place` fails at settle time, `next_deadline` waits for retry backoff.
+        let actions = state.step(at_ms(260), false, |_| false);
+        assert!(matches!(actions.as_slice(), [Action::Place { .. }]));
+        state.mark_place_failed(&h1, at_ms(260));
+        assert_eq!(
+            state.next_deadline(at_ms(260), false),
+            Some(at_ms(260) + RETRY_MIN)
+        );
     }
 }
