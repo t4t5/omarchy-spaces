@@ -206,6 +206,62 @@ Item {
     root.run(args)
   }
 
+  // Each screen's sidebar list, by the screen's name, so a drop can ask the
+  // one it landed on which space is under the pointer (SidebarList.qml).
+  property var dropTargets: ({})
+  function addDropTarget(name, list) {
+    var targets = Object.assign({}, root.dropTargets)
+    targets[name] = list
+    root.dropTargets = targets
+  }
+  function removeDropTarget(name, list) {
+    if (root.dropTargets[name] !== list) return
+    var targets = Object.assign({}, root.dropTargets)
+    delete targets[name]
+    root.dropTargets = targets
+  }
+
+  // The space under "<monitor> <x> <y>" in the sidebar, or "".
+  function spaceAt(spot) {
+    var parts = String(spot || "").trim().split(/\s+/)
+    var list = parts.length === 3 ? root.dropTargets[parts[0]] : null
+    return list ? list.spaceAt(Number(parts[1]), Number(parts[2])) : ""
+  }
+
+  // A window being dragged over the sidebar: the screen, the pointer on it,
+  // the window's class for its icon (DragIcon.qml), and the space under the
+  // pointer, which its row lights up for. Empty when there is none.
+  property string dragScreen: ""
+  property real dragX: 0
+  property real dragY: 0
+  property string dragClass: ""
+  readonly property string dropHover: root.dragScreen
+    ? root.spaceAt(root.dragScreen + " " + root.dragX + " " + root.dragY) : ""
+  // "<monitor> <x> <y> <class>", or "" once it leaves (hypr/omarchy-spaces.lua).
+  function dragHover(spot) {
+    var parts = String(spot || "").trim().split(/\s+/)
+    if (parts.length < 3) {
+      root.dragScreen = ""
+      return
+    }
+    root.dragX = Number(parts[1])
+    root.dragY = Number(parts[2])
+    root.dragClass = parts.slice(3).join(" ")
+    root.dragScreen = parts[0]
+  }
+
+  // A window let go of over the sidebar goes to the space under the pointer,
+  // and you stay where you are, as a file dropped on a folder leaves you in
+  // the one you were in. Let go of anywhere else, it was an ordinary drag.
+  function dropWindow(spot) {
+    var parts = String(spot || "").trim().split(/\s+/)
+    if (parts.length !== 4) return
+    var address = parts[0].indexOf("0x") === 0 ? parts[0] : "0x" + parts[0]
+    var id = root.spaceAt(parts[1] + " " + parts[2] + " " + parts[3])
+    if (!id || id === root.here.space) return
+    root.run(["space", "window", "send", id, "--window", address, "--silent"])
+  }
+
   // Closes the tab whose menu is open, and its windows.
   function closeTab() {
     var target = root.menuTabFor

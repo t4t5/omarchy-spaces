@@ -59,5 +59,6 @@ Bind these actions rather than `space` commands: they stay the same if the comma
 | `spaces.move_window_to_tab(n)` | Move the window to tab N, or past the last tab, to a new one after it; with `false` after it, staying where you are |
 | `spaces.send_window()` | Move the focused window to another space (the one that had focus when the picker opened, even if focus moves to another meanwhile): type to filter, press `1`–`0` for instant pick, Enter to send (Shift+Enter silently), Escape to stop. Pass `(nil, false)` to send silently by default |
 | `spaces.send_window("next")` / `spaces.send_window("prev")` | Send the window to the next / previous space, or to one by name, and go with it; with `false` after it, staying where you are |
+| `spaces.bind_window_drop()` | Binds the release of Omarchy's window drag, `super`+left button, so that letting go of a window over a space in the sidebar (the rail too) sends it there, and you stay where you are. Elsewhere it's an ordinary drag. Pass other keys if you drag with others, as `spaces.bind_window_drop("SUPER + mouse:273")` |
 
 In `home`, `go_to_tab` and `move_window_to_tab` behave exactly as Omarchy's workspace keys, so a new tab there opens empty.
