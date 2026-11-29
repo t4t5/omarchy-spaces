@@ -67,21 +67,34 @@ pub struct AttachedState {
     pub status_rev: u64,
 }
 
-/// Inputs for `open`: creating a new session item inside a space.
+/// Where a session item sits in Spaces: its space, optional tab slot/name, and
+/// the other items from the same provider sharing its tab.
+///
+/// Tabs are identified by membership (`tab_peers`), not by their numeric slot
+/// (`tab` is only a display/ordering hint). An empty `tab_peers` list means
+/// "on a tab of its own".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenRequest {
+pub struct Placement {
     pub space_id: String,
     pub space_label: String,
-    /// Spaces tab number on the monitor, if known.
+    /// Spaces tab number on the monitor, if known (ordering/display hint only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<u8>,
     /// Custom tab name, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_label: Option<String>,
-    /// Opaque token of an existing item already on this tab when opening a
-    /// split alongside it (`None` when starting a new tab).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join_token: Option<String>,
+    /// Opaque tokens of the other live items from this provider sharing the
+    /// same tab (sorted, excluding this item itself). Empty means a tab of its
+    /// own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_peers: Vec<String>,
+}
+
+/// Inputs for `open`: creating a new session item inside a space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRequest {
+    #[serde(flatten)]
+    pub placement: Placement,
     pub dir: PathBuf,
     #[serde(default)]
     pub command: Vec<String>,
@@ -133,22 +146,18 @@ pub struct CloseRequest {
     pub token: String,
 }
 
-/// Inputs for `place`: assigning or moving a live item to a space and tab.
-/// Called both when a window moves between spaces/tabs and after Spaces adopts
-/// a remotely created item into a space.
+/// Inputs for `place`: declaring where a live item belongs in Spaces.
+///
+/// Idempotent: if the item is already in `placement.space_id` with the same
+/// tab membership (`tab_peers` empty and alone on its tab, or already sharing
+/// its tab with those peers), the provider should do nothing. Peers not yet at
+/// the destination space/tab should be ignored so multi-item moves converge
+/// regardless of call order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaceRequest {
     pub token: String,
-    pub space_id: String,
-    pub space_label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tab: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tab_label: Option<String>,
-    /// Opaque token of an existing item on the destination tab to group
-    /// alongside (`None` starts a new tab when the provider models tabs).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join_token: Option<String>,
+    #[serde(flatten)]
+    pub placement: Placement,
 }
 
 /// A live session item returned by `list` (`space attach --list`).
@@ -171,14 +180,17 @@ pub struct LiveItem {
     /// created space before Spaces assigns a `space_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_space_as: Option<String>,
-    /// Another live item's token on the same tab (tiles panes added to an
-    /// existing remote tab onto the same desktop tab).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub same_tab_as: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_label: Option<String>,
+    /// Optional tab slot hint on the provider, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_label: Option<String>,
+    /// Opaque tokens of other live items sharing this item's tab on the
+    /// provider (tiles panes of the same remote tab onto one desktop tab).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tab_peers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<PathBuf>,
 }

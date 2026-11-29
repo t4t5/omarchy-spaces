@@ -27,7 +27,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use super::external::WatchProcess;
-use super::{Handle, LiveItem, WatchEvent, by_name, pending};
+use super::{Handle, LiveItem, Placement, WatchEvent, by_name, pending};
 use crate::{commands, paths, session};
 
 /// How long a closed desktop terminal stays in `closing` before the reconciler
@@ -123,16 +123,19 @@ pub enum Action {
     Close(Handle),
     Place {
         handle: Handle,
-        space_id: String,
-        space_label: String,
-        tab: u8,
-        tab_label: Option<String>,
-        join_token: Option<String>,
+        placement: Placement,
     },
     Adopt {
         provider: String,
         item: LiveItem,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KnownPlace {
+    space_id: String,
+    tab: u8,
+    tab_peers: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,8 +160,9 @@ pub struct State {
     next_seq: u64,
     /// Handles currently known to have a live Hyprland window attached.
     known_attached: HashSet<Handle>,
-    /// Last desktop `(space_id, tab)` each handle was observed in.
-    known_place: HashMap<Handle, (String, u8)>,
+    /// Last desktop placement `(space_id, tab, sorted tab_peers)` each handle
+    /// was observed in.
+    known_place: HashMap<Handle, KnownPlace>,
     /// Attached handles whose desktop `(space_id, tab)` changed and await
     /// `move_settle` before calling `place`.
     moved_since: HashMap<Handle, Instant>,
@@ -223,13 +227,44 @@ impl State {
             if !self.known_attached.contains(key) {
                 newly_attached.push(key.clone());
             }
-            let place = (att.space_id.clone(), att.tab);
-            if let Some(prev) = self.known_place.get(key)
-                && *prev != place
-            {
-                self.moved_since.entry(key.clone()).or_insert(now);
+            let tab_peers = tab_peers_for(&desktop.attached, key, &att.space_id, att.tab);
+            if let Some(prev) = self.known_place.get(key) {
+                let space_changed = prev.space_id != att.space_id;
+                let tab_group_changed = if !space_changed && prev.tab != att.tab {
+                    // Compare against peers from `prev.tab` that still live in
+                    // the same space; a pure tab renumber or reorder keeps the
+                    // surviving peer set identical and must not fire `place`.
+                    let prev_surviving: Vec<&str> = prev
+                        .tab_peers
+                        .iter()
+                        .filter(|tok| {
+                            desktop
+                                .attached
+                                .get(&Handle {
+                                    provider: key.provider.clone(),
+                                    token: (*tok).clone(),
+                                })
+                                .is_some_and(|other| other.space_id == att.space_id)
+                        })
+                        .map(String::as_str)
+                        .collect();
+                    let next_peers: Vec<&str> = tab_peers.iter().map(String::as_str).collect();
+                    prev_surviving != next_peers
+                } else {
+                    false
+                };
+                if space_changed || tab_group_changed {
+                    self.moved_since.entry(key.clone()).or_insert(now);
+                }
             }
-            self.known_place.insert(key.clone(), place);
+            self.known_place.insert(
+                key.clone(),
+                KnownPlace {
+                    space_id: att.space_id.clone(),
+                    tab: att.tab,
+                    tab_peers,
+                },
+            );
             self.known_attached.insert(key.clone());
         }
 
@@ -299,16 +334,21 @@ impl State {
                 if let Some(burst) = self.initial_burst.get_mut(provider) {
                     burst.insert(key.clone());
                 }
-                // If the provider now reports this item in the same space as
-                // desktop, clear any pending move for it.
+                // If the provider now reports this item in the same placement
+                // as desktop, clear any pending move for it.
                 if let Some(att) = self.desktop.attached.get(&key)
                     && item.space_id.as_deref() == Some(att.space_id.as_str())
+                    && let Some(prev) = self.provider_live.get(&key)
                 {
-                    // Keep `moved_since` only for same-space tab moves; for
-                    // cross-space moves where provider already synced, clear it.
-                    if let Some(prev) = self.provider_live.get(&key)
-                        && prev.item.space_id.as_deref() != Some(att.space_id.as_str())
-                    {
+                    let cross_space_synced =
+                        prev.item.space_id.as_deref() != Some(att.space_id.as_str());
+                    let desktop_peers =
+                        tab_peers_for(&self.desktop.attached, &key, &att.space_id, att.tab);
+                    let next_peers = normalized_peers(&item.tab_peers, &item.token);
+                    let prev_peers = normalized_peers(&prev.item.tab_peers, &item.token);
+                    let same_space_peers_synced =
+                        next_peers == desktop_peers && prev_peers != desktop_peers;
+                    if cross_space_synced || same_space_peers_synced {
                         self.moved_since.remove(&key);
                     }
                 }
@@ -425,37 +465,40 @@ impl State {
                 .filter(|l| !l.is_empty())
                 .unwrap_or_else(|| att.space_id.clone());
             let tab_label = space_info.and_then(|s| s.tabs.get(&att.tab).cloned());
-            let join_token = self.desktop.attached.iter().find_map(|(other, other_att)| {
-                (other != &key
-                    && other.provider == key.provider
-                    && other_att.space_id == att.space_id
-                    && other_att.tab == att.tab)
-                    .then(|| other.token.clone())
-            });
+            let tab_peers = tab_peers_for(&self.desktop.attached, &key, &att.space_id, att.tab);
             actions.push(Action::Place {
                 handle: key,
-                space_id: att.space_id.clone(),
-                space_label,
-                tab: att.tab,
-                tab_label,
-                join_token,
+                placement: Placement {
+                    space_id: att.space_id.clone(),
+                    space_label,
+                    tab: Some(att.tab),
+                    tab_label,
+                    tab_peers,
+                },
             });
         }
 
-        // 3. Immediately adopt unattached live items announced by `watch`
-        //    (preserving arrival order so `same_space_as`/`same_tab_as`
-        //    siblings adopt after their anchor item).
+        // 3. Immediately adopt unattached live items announced by `watch` once
+        //    any initial connect burst has finished (`Ready`), preserving
+        //    arrival order so `same_space_as`/`tab_peers` siblings group
+        //    cleanly.
         if !has_opening {
             let mut candidates: Vec<(u64, Handle, LiveItem)> = self
                 .provider_live
                 .iter()
                 .filter(|(key, _)| {
-                    !self.desktop.attached.contains_key(*key)
+                    !self.initial_burst.contains_key(&key.provider)
+                        && !self.desktop.attached.contains_key(*key)
                         && !self.closing.contains_key(*key)
                         && !self.recent_adopted.contains_key(*key)
                         && !is_pending(key)
                 })
-                .map(|(key, entry)| (entry.seq, key.clone(), entry.item.clone()))
+                .map(|(key, entry)| {
+                    let mut item = entry.item.clone();
+                    item.tab_peers =
+                        symmetric_live_peers(&self.provider_live, &key.provider, &item);
+                    (entry.seq, key.clone(), item)
+                })
                 .collect();
             candidates.sort_by_key(|(seq, _, _)| *seq);
             for (_, key, item) in candidates {
@@ -496,10 +539,11 @@ impl State {
             consider(*since + self.timings.move_settle);
         }
         if has_opening
-            && self
-                .provider_live
-                .keys()
-                .any(|k| !self.desktop.attached.contains_key(k) && !self.closing.contains_key(k))
+            && self.provider_live.keys().any(|k| {
+                !self.initial_burst.contains_key(&k.provider)
+                    && !self.desktop.attached.contains_key(k)
+                    && !self.closing.contains_key(k)
+            })
         {
             consider(now + OPENING_RECHECK);
         }
@@ -514,6 +558,61 @@ impl State {
             entry.attempts = 0;
         }
     }
+}
+
+fn tab_peers_for(
+    attached: &HashMap<Handle, AttachedDesktop>,
+    key: &Handle,
+    space_id: &str,
+    tab: u8,
+) -> Vec<String> {
+    let mut peers: Vec<String> = attached
+        .iter()
+        .filter(|(other, other_att)| {
+            *other != key
+                && other.provider == key.provider
+                && other_att.space_id == space_id
+                && other_att.tab == tab
+        })
+        .map(|(other, _)| other.token.clone())
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
+}
+
+fn normalized_peers(peers: &[String], self_token: &str) -> Vec<String> {
+    let mut out: Vec<String> = peers
+        .iter()
+        .filter(|tok| tok.as_str() != self_token)
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Unions `item.tab_peers` with any other live item from the same provider that
+/// lists `item.token` in its own `tab_peers`, so adopting the first pane of a
+/// remote split tab always carries its siblings even if the provider emitted
+/// peer links asymmetrically.
+fn symmetric_live_peers(
+    live: &HashMap<Handle, LiveEntry>,
+    provider: &str,
+    item: &LiveItem,
+) -> Vec<String> {
+    let mut peers = normalized_peers(&item.tab_peers, &item.token);
+    for (other_key, other) in live {
+        if other_key.provider == provider
+            && other_key.token != item.token
+            && other.item.tab_peers.iter().any(|t| t == &item.token)
+        {
+            peers.push(other_key.token.clone());
+        }
+    }
+    peers.sort();
+    peers.dedup();
+    peers
 }
 
 fn retry_delay(attempts: u32) -> Duration {
@@ -684,22 +783,8 @@ fn spawn_worker() -> Sender<Msg> {
                                 ),
                             }
                         }
-                        Action::Place {
-                            handle,
-                            space_id,
-                            space_label,
-                            tab,
-                            tab_label,
-                            join_token,
-                        } => {
-                            commands::place_handles(
-                                &[handle],
-                                &space_id,
-                                &space_label,
-                                Some(tab),
-                                join_token.as_deref(),
-                                tab_label.as_deref(),
-                            );
+                        Action::Place { handle, placement } => {
+                            commands::place_handles(&[handle], &placement);
                         }
                         Action::Adopt { provider, item } => {
                             let recent = state.recent_places();
@@ -895,15 +980,16 @@ mod tests {
         token: &str,
         space_id: Option<&str>,
         same_space_as: Option<&str>,
-        same_tab_as: Option<&str>,
+        tab_peers: &[&str],
     ) -> LiveItem {
         LiveItem {
             token: token.into(),
             space_id: space_id.map(String::from),
             same_space_as: same_space_as.map(String::from),
-            same_tab_as: same_tab_as.map(String::from),
             space_label: Some("demo".into()),
+            tab: None,
             tab_label: None,
+            tab_peers: tab_peers.iter().map(|s| (*s).to_string()).collect(),
             dir: Some(PathBuf::from("/tmp")),
         }
     }
@@ -958,7 +1044,7 @@ mod tests {
         );
         state.observe_event(
             "alpha",
-            WatchEvent::Up(live_item("tok:1", Some("s1"), None, None)),
+            WatchEvent::Up(live_item("tok:1", Some("s1"), None, &[])),
         );
         assert!(state.step(at(0), false, |_| false).is_empty());
 
@@ -995,8 +1081,8 @@ mod tests {
         let mut state = State::new(Timings::default());
         state.observe_desktop(desktop("beta", &[], &[], false), t0);
 
-        let remote = live_item("t7", None, None, None);
-        let launching = live_item("t8", Some("s1"), None, None);
+        let remote = live_item("t7", None, None, &[]);
+        let launching = live_item("t8", Some("s1"), None, &[]);
         state.observe_event("beta", WatchEvent::Up(remote.clone()));
         state.observe_event("beta", WatchEvent::Up(launching));
 
@@ -1047,12 +1133,197 @@ mod tests {
             state.step(t0 + Duration::from_millis(300), false, |_| false),
             vec![Action::Place {
                 handle: h1,
-                space_id: "s2".into(),
-                space_label: "two".into(),
-                tab: 2,
-                tab_label: None,
-                join_token: None,
+                placement: Placement {
+                    space_id: "s2".into(),
+                    space_label: "two".into(),
+                    tab: Some(2),
+                    tab_label: None,
+                    tab_peers: Vec::new(),
+                },
             }]
+        );
+    }
+
+    #[test]
+    fn renumber_reorder_and_split_close_do_not_fire_place() {
+        let t0 = Instant::now();
+        let mut state = State::new(Timings::default());
+        let h1 = handle("alpha", "tok:1");
+        let h2 = handle("alpha", "tok:2");
+        let h3 = handle("alpha", "tok:3");
+        let h4 = handle("alpha", "tok:4");
+
+        // Tab 1: {h1}, Tab 2: {h2}, Tab 3: {h3, h4}.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "demo")],
+                &[
+                    ("s1", 1, h1.clone()),
+                    ("s1", 2, h2.clone()),
+                    ("s1", 3, h3.clone()),
+                    ("s1", 3, h4.clone()),
+                ],
+                false,
+            ),
+            t0,
+        );
+
+        // Tab 1 closes and `space renumber` shifts tab 2 -> 1 and tab 3 -> 2.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "demo")],
+                &[
+                    ("s1", 1, h2.clone()),
+                    ("s1", 2, h3.clone()),
+                    ("s1", 2, h4.clone()),
+                ],
+                false,
+            ),
+            t0 + Duration::from_millis(10),
+        );
+        assert!(
+            state
+                .step(t0 + Duration::from_millis(400), false, |_| false)
+                .is_empty(),
+            "renumbering must not emit Place"
+        );
+
+        // `space tab reorder` swaps tab 1 and tab 2.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "demo")],
+                &[
+                    ("s1", 2, h2.clone()),
+                    ("s1", 1, h3.clone()),
+                    ("s1", 1, h4.clone()),
+                ],
+                false,
+            ),
+            t0 + Duration::from_millis(410),
+        );
+        assert!(
+            state
+                .step(t0 + Duration::from_millis(800), false, |_| false)
+                .is_empty(),
+            "tab reorder must not emit Place"
+        );
+
+        // Closing one pane (`h4`) of a split leaves `h3` on the same tab: no Place.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "demo")],
+                &[("s1", 2, h2.clone()), ("s1", 1, h3.clone())],
+                false,
+            ),
+            t0 + Duration::from_millis(810),
+        );
+        assert!(
+            state
+                .step(t0 + Duration::from_millis(1200), false, |_| false)
+                .is_empty(),
+            "closing a split peer must not emit Place for the surviving pane"
+        );
+    }
+
+    #[test]
+    fn splitting_and_joining_tabs_only_places_moved_handle() {
+        let t0 = Instant::now();
+        let mut state = State::new(Timings::default());
+        let a = handle("alpha", "tok:a");
+        let b = handle("alpha", "tok:b");
+
+        // Start with {a, b} split on tab 1.
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "demo")],
+                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                false,
+            ),
+            t0,
+        );
+
+        // Move `b` onto its own tab 2: ONLY `b` should fire Place (with empty tab_peers).
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "demo")],
+                &[("s1", 1, a.clone()), ("s1", 2, b.clone())],
+                false,
+            ),
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(
+            state.step(t0 + Duration::from_millis(300), false, |_| false),
+            vec![Action::Place {
+                handle: b.clone(),
+                placement: Placement {
+                    space_id: "s1".into(),
+                    space_label: "demo".into(),
+                    tab: Some(2),
+                    tab_label: None,
+                    tab_peers: Vec::new(),
+                },
+            }]
+        );
+
+        // Move `b` back onto tab 1 alongside `a`: ONLY `b` fires Place (with tab_peers = ["tok:a"]).
+        state.observe_desktop(
+            desktop(
+                "alpha",
+                &[("s1", "demo")],
+                &[("s1", 1, a.clone()), ("s1", 1, b.clone())],
+                false,
+            ),
+            t0 + Duration::from_millis(310),
+        );
+        assert_eq!(
+            state.step(t0 + Duration::from_millis(600), false, |_| false),
+            vec![Action::Place {
+                handle: b,
+                placement: Placement {
+                    space_id: "s1".into(),
+                    space_label: "demo".into(),
+                    tab: Some(1),
+                    tab_label: None,
+                    tab_peers: vec!["tok:a".into()],
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn initial_burst_waits_for_ready_and_shares_symmetric_tab_peers() {
+        let t0 = Instant::now();
+        let mut state = State::new(Timings::default());
+        state.observe_desktop(desktop("beta", &[], &[], false), t0);
+
+        state.begin_watch("beta");
+        // Provider sends asymmetric peer link during initial burst.
+        state.observe_event("beta", WatchEvent::Up(live_item("t1", None, None, &[])));
+        state.observe_event("beta", WatchEvent::Up(live_item("t2", None, None, &["t1"])));
+
+        // Must wait for Ready so the full split group is known before adopting `t1`.
+        assert!(state.step(t0, false, |_| false).is_empty());
+
+        state.observe_event("beta", WatchEvent::Ready);
+        let actions = state.step(t0, false, |_| false);
+        assert_eq!(
+            actions,
+            vec![
+                Action::Adopt {
+                    provider: "beta".into(),
+                    item: live_item("t1", None, None, &["t2"]),
+                },
+                Action::Adopt {
+                    provider: "beta".into(),
+                    item: live_item("t2", None, None, &["t1"]),
+                },
+            ]
         );
     }
 
@@ -1070,7 +1341,7 @@ mod tests {
         );
         state.observe_event(
             "alpha",
-            WatchEvent::Up(live_item("tok:1", Some("s1"), None, None)),
+            WatchEvent::Up(live_item("tok:1", Some("s1"), None, &[])),
         );
         state.observe_desktop(desktop("local", &[], &[], false), at(1));
 
@@ -1099,7 +1370,7 @@ mod tests {
         state.begin_watch("alpha");
         state.observe_event(
             "alpha",
-            WatchEvent::Up(live_item("tok:1", Some("s1"), None, None)),
+            WatchEvent::Up(live_item("tok:1", Some("s1"), None, &[])),
         );
         state.observe_event("alpha", WatchEvent::Ready);
         state.observe_desktop(

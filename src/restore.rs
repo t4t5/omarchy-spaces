@@ -19,7 +19,7 @@ use crate::live::{Live, Row, Snapshot, SpaceWindow};
 use crate::monitors::Blocks;
 use crate::name::{self, HOME};
 use crate::paths;
-use crate::provider::{self, OpenRequest, pending};
+use crate::provider::{self, OpenRequest, Placement, pending};
 use crate::reserve;
 use crate::session::{self, Session};
 use crate::shell;
@@ -382,9 +382,10 @@ struct Restoring {
     /// The windows of `saved`, those open by now.
     addresses: Vec<Option<String>>,
     order: u64,
-    /// First opaque terminal token opened/reattached per tab key, so multiple
-    /// terminals restored on the same tab can pass `join_token`.
-    tab_tokens: HashMap<(u8, String), String>,
+    /// Opaque terminal tokens opened/reattached per `(tab, provider)` so
+    /// multiple terminals restored on the same tab pass all preceding peers in
+    /// `tab_peers`.
+    tab_tokens: HashMap<(u8, String), Vec<String>>,
 }
 
 impl Restoring {
@@ -572,7 +573,7 @@ fn reopen_terminal(
     config: &Config,
     id: &str,
     space_label: &str,
-    tab_tokens: &mut HashMap<(u8, String), String>,
+    tab_tokens: &mut HashMap<(u8, String), Vec<String>>,
     tab: u8,
     tab_label: Option<&str>,
     terminal: &session::Terminal,
@@ -664,7 +665,7 @@ fn restored_command(
     config: &Config,
     id: &str,
     space_label: &str,
-    tab_tokens: &mut HashMap<(u8, String), String>,
+    tab_tokens: &mut HashMap<(u8, String), Vec<String>>,
     tab: u8,
     tab_label: Option<&str>,
     terminal: &session::Terminal,
@@ -686,9 +687,13 @@ fn restored_command(
         && prov.alive(&saved_ref.token)
     {
         pending::mark(&paths::pending_dir(), saved_ref);
-        tab_tokens
+        let entry = tab_tokens
             .entry((tab, saved_ref.provider.clone()))
-            .or_insert_with(|| saved_ref.token.clone());
+            .or_default();
+        if !entry.contains(&saved_ref.token) {
+            entry.push(saved_ref.token.clone());
+            entry.sort();
+        }
         let launcher = launch::attach_terminal(&saved_ref.provider, &saved_ref.token);
         return terminal::command_in(&launcher, &dir, &env);
     }
@@ -707,26 +712,33 @@ fn restored_command(
             // provider runs an argv, so a shell has to read it.
             .map(|cmd| vec!["sh".into(), "-c".into(), cmd])
             .unwrap_or_default();
-        let join_token = tab_tokens
+        let tab_peers = tab_tokens
             .get(&(tab, config.sessions.provider.clone()))
-            .cloned();
+            .cloned()
+            .unwrap_or_default();
         if let Ok(opened) = provider::open_with_fallback(
             &config.sessions.provider,
             &OpenRequest {
-                space_id: id.to_string(),
-                space_label: space_label.to_string(),
-                tab: Some(tab),
-                tab_label: tab_label.map(String::from),
-                join_token,
+                placement: Placement {
+                    space_id: id.to_string(),
+                    space_label: space_label.to_string(),
+                    tab: Some(tab),
+                    tab_label: tab_label.map(String::from),
+                    tab_peers,
+                },
                 dir: dir.clone(),
                 command: resume_argv,
                 env: vec![(crate::context::SPACE_ID_ENV.to_string(), id.to_string())],
             },
         ) {
             if let Some(handle) = &opened.handle {
-                tab_tokens
+                let entry = tab_tokens
                     .entry((tab, handle.provider.clone()))
-                    .or_insert_with(|| handle.token.clone());
+                    .or_default();
+                if !entry.contains(&handle.token) {
+                    entry.push(handle.token.clone());
+                    entry.sort();
+                }
             }
             for (k, v) in &opened.extra_env {
                 env.push((k, v.as_str()));

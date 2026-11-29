@@ -112,7 +112,7 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
                 Some(HOME),
                 Some(key),
                 custom_name.as_deref(),
-                None,
+                Vec::new(),
                 &dir,
                 &opts.command,
                 &env,
@@ -203,7 +203,7 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
         space_label,
         Some(key),
         custom_name.as_deref(),
-        None,
+        Vec::new(),
         &dir,
         &opts.command,
         &env,
@@ -774,14 +774,20 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
     went?;
 
     let row = rows.iter().find(|r| r.id == id);
-    let tab_label = row.and_then(|r| r.tabs.get(&key)).map(String::as_str);
+    let tab_label = row.and_then(|r| r.tabs.get(&key)).cloned();
     place_handles(
         &moved_handles,
-        &to,
-        if label.is_empty() { &to } else { label },
-        Some(to_key),
-        None,
-        tab_label,
+        &crate::provider::Placement {
+            space_id: to.clone(),
+            space_label: if label.is_empty() {
+                to.clone()
+            } else {
+                label.to_string()
+            },
+            tab: Some(to_key),
+            tab_label,
+            tab_peers: Vec::new(),
+        },
     );
 
     if let Some(name) = row.and_then(|r| r.tabs.get(&key)) {

@@ -8,8 +8,8 @@ pub mod tty;
 
 pub use protocol::{
     ATTACHED_STATE_VERSION, AliveRequest, AttachedState, CloseRequest, Handle, ListedItem,
-    LiveItem, OpenRequest, OpenResponse, PROTOCOL_VERSION, PlaceRequest, RpcRequest, RpcResponse,
-    SpaceCloseRequest, SpaceRenameRequest, TabRenameRequest, WatchEvent,
+    LiveItem, OpenRequest, OpenResponse, PROTOCOL_VERSION, PlaceRequest, Placement, RpcRequest,
+    RpcResponse, SpaceCloseRequest, SpaceRenameRequest, TabRenameRequest, WatchEvent,
 };
 pub use provider::{Provider, run_cli};
 pub use runtime::{

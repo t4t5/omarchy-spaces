@@ -33,16 +33,18 @@ Methods:
 
 | Method | Required | Params | Result |
 |---|---|---|---|
-| `open` | Yes | `{ space_id, space_label, tab?, tab_label?, join_token?, dir, command, env }` | `{ token }` |
+| `open` | Yes | `{ space_id, space_label, tab?, tab_label?, tab_peers?, dir, command, env }` | `{ token }` |
 | `alive` | Yes | `{ token }` | `bool` |
 | `space_rename` | Yes | `{ space_id, label? }` | `{}` |
 | `space_close` | Yes | `{ space_id }` | `{}` |
 | `list` | Yes | `{}` | `[{ token, label? }]` |
 | `tab_rename` | Optional | `{ space_id, tab, label?, tokens }` | `{}` |
 | `close` | Optional | `{ token }` | `{}` |
-| `place` | Optional | `{ token, space_id, space_label, tab?, tab_label?, join_token? }` | `{}` |
+| `place` | Optional | `{ token, space_id, space_label, tab?, tab_label?, tab_peers? }` | `{}` |
 
 Optional methods may return `{"ok": false, "error": "unknown RPC method '...'"}`; Spaces treats that as a no-op.
+
+`open` and `place` share a `Placement` shape (`space_id`, `space_label`, optional `tab` slot hint, optional `tab_label`, and `tab_peers`). Tabs are identified by membership (`tab_peers`: sorted tokens of the other items from the same provider sharing that tab; omitted or empty means a tab of its own), not by `tab` number. `place` is declarative and idempotent: if the item is already in `space_id` and alone on its tab when `tab_peers` is empty, or already sharing its tab with those peers, do nothing; ignore any peer not yet at the destination so multi-item moves converge in any order.
 
 ### `space-session-<name> attach [--close-on-hangup] [TOKEN]`
 
@@ -73,7 +75,7 @@ Executed directly via `exec` by `space attach` so the provider owns the terminal
 A long-lived process supervised by the primary `space watch` whenever the provider is configured or has attached windows. Prints one JSON event per line to stdout:
 
 ```json
-{"event": "up", "token": "tok:1", "space_id": "s1", "same_space_as": null, "same_tab_as": null, "space_label": "demo", "tab_label": null, "dir": "/home/user/demo"}
+{"event": "up", "token": "tok:1", "space_id": "s1", "same_space_as": null, "space_label": "demo", "tab": 1, "tab_label": null, "tab_peers": ["tok:2"], "dir": "/home/user/demo"}
 {"event": "down", "token": "tok:1"}
 {"event": "ready"}
 ```

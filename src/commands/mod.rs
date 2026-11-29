@@ -21,7 +21,7 @@ pub use tab::{
 };
 pub use window::{go_to_window, list_windows, send_window, window_to_tab};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -33,7 +33,9 @@ use crate::hypr::{self, Hypr};
 use crate::live;
 use crate::name::{self, HOME};
 use crate::paths;
-use crate::provider::{self, Handle, OpenRequest, Opened, PlaceRequest, SessionProvider};
+use crate::provider::{
+    self, Handle, OpenRequest, Opened, PlaceRequest, Placement, SessionProvider,
+};
 use crate::reserve;
 use crate::spaces::Store;
 use crate::state::{self, Last};
@@ -70,13 +72,13 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
         crate::shell::encode_run(&run)?;
     }
     let provider_name = Config::load_or_default().sessions.provider;
-    let (dir, space_id, tab, join_token) = match Hypr::from_env() {
+    let (dir, space_id, tab, tab_peers) = match Hypr::from_env() {
         Ok(hypr) => match space {
             Some(target) => {
                 let (rows, seen) = live::load_rows(Some(&hypr))?;
                 let id = live::resolve(&rows, &target)?;
                 let dir = live::space_folder(&hypr, &id)?;
-                let (tab, join_token) = seen
+                let (tab, tab_peers) = seen
                     .as_ref()
                     .and_then(|(snapshot, live)| {
                         let active_tab = if snapshot.active() == Some(id.as_str()) {
@@ -86,15 +88,15 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
                         }?;
                         Some((
                             Some(active_tab),
-                            join_token_for(live, &id, active_tab, &provider_name),
+                            tab_peers_for(live, &id, active_tab, &provider_name, None),
                         ))
                     })
-                    .unwrap_or((None, None));
-                (dir, Some(id), tab, join_token)
+                    .unwrap_or_default();
+                (dir, Some(id), tab, tab_peers)
             }
             None => {
                 let (dir, id) = live::caller_folder(&hypr)?;
-                let (tab, join_token) = if provider_name != "local"
+                let (tab, tab_peers) = if provider_name != "local"
                     && let Ok((snapshot, live)) = live::inspect(&hypr)
                 {
                     let target_id = id.as_deref().unwrap_or(HOME);
@@ -106,19 +108,18 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
                                 .then(|| snapshot.active_tab())
                                 .flatten()
                         });
-                    (
-                        caller_tab,
-                        caller_tab
-                            .and_then(|k| join_token_for(&live, target_id, k, &provider_name)),
-                    )
+                    let peers = caller_tab
+                        .map(|k| tab_peers_for(&live, target_id, k, &provider_name, None))
+                        .unwrap_or_default();
+                    (caller_tab, peers)
                 } else {
-                    (None, None)
+                    (None, Vec::new())
                 };
-                (dir, id, tab, join_token)
+                (dir, id, tab, tab_peers)
             }
         },
         Err(e) if space.is_some() => return Err(e),
-        Err(_) => (paths::home(), None, None, None),
+        Err(_) => (paths::home(), None, None, Vec::new()),
     };
     let mut env: Vec<(&str, &str)> = Vec::new();
     if let Some(id) = space_id.as_deref() {
@@ -129,7 +130,7 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
         None,
         tab,
         None,
-        join_token.as_deref(),
+        tab_peers,
         &dir,
         &run,
         &env,
@@ -140,21 +141,30 @@ pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
     terminal::launch_env(&opened.launcher, &dir, &env)
 }
 
-/// Finds the opaque token of an already-attached terminal on `(space_id, tab_key)`
-/// for `provider`, so a new split or moved window can join that same tab.
-pub(super) fn join_token_for(
+/// Returns the sorted opaque tokens of already-attached terminals on
+/// `(space_id, tab_key)` for `provider`, excluding `exclude_token` if given.
+pub(super) fn tab_peers_for(
     live: &live::Live,
     space_id: &str,
     tab_key: u8,
     provider: &str,
-) -> Option<String> {
-    live.terminals.get(space_id)?.iter().find_map(|t| {
-        if t.tab != tab_key {
-            return None;
-        }
-        let att = t.shell.attached.as_ref()?;
-        (att.provider == provider).then(|| att.token.clone())
-    })
+    exclude_token: Option<&str>,
+) -> Vec<String> {
+    let Some(list) = live.terminals.get(space_id) else {
+        return Vec::new();
+    };
+    let mut peers: Vec<String> = list
+        .iter()
+        .filter(|t| t.tab == tab_key)
+        .filter_map(|t| {
+            let att = t.shell.attached.as_ref()?;
+            (att.provider == provider && Some(att.token.as_str()) != exclude_token)
+                .then(|| att.token.clone())
+        })
+        .collect();
+    peers.sort();
+    peers.dedup();
+    peers
 }
 
 /// Opens a terminal for `space_id` via the configured session provider (falling
@@ -166,7 +176,7 @@ pub(super) fn open_session_terminal(
     space_label: Option<&str>,
     tab: Option<u8>,
     tab_label: Option<&str>,
-    join_token: Option<&str>,
+    tab_peers: Vec<String>,
     dir: &Path,
     command: &[String],
     env: &[(&str, &str)],
@@ -189,11 +199,13 @@ pub(super) fn open_session_terminal(
     provider::open_with_fallback(
         &provider_name,
         &OpenRequest {
-            space_id: space_id.to_string(),
-            space_label: label,
-            tab,
-            tab_label: tab_label.map(String::from),
-            join_token: join_token.map(String::from),
+            placement: Placement {
+                space_id: space_id.to_string(),
+                space_label: label,
+                tab,
+                tab_label: tab_label.map(String::from),
+                tab_peers,
+            },
             dir: dir.to_path_buf(),
             command: command.to_vec(),
             env: env
@@ -240,52 +252,44 @@ pub(super) fn providers_for_space(
         .collect()
 }
 
-/// Assigns or moves one or more attached provider handles into `space_id`
-/// (and optional `tab` / `join_token`) on their session providers. When moving
-/// multiple handles together (e.g. `space tab send`) with `join_token == None`,
-/// the first handle's token per provider becomes `join_token` for the rest so
-/// they stay grouped in the same destination tab.
-pub(crate) fn place_handles(
-    handles: &[Handle],
-    space_id: &str,
-    space_label: &str,
-    tab: Option<u8>,
-    join_token: Option<&str>,
-    tab_label: Option<&str>,
-) {
+/// Declares the destination [`Placement`] of one or more attached provider
+/// handles on their session providers. When moving multiple handles together
+/// (e.g. `space tab send`), each handle's `tab_peers` includes the other moved
+/// handles from the same provider alongside `placement.tab_peers` so they
+/// converge on one destination tab regardless of call order.
+pub(crate) fn place_handles(handles: &[Handle], placement: &Placement) {
     if handles.is_empty() {
         return;
     }
-    let mut group_tokens: HashMap<String, String> = HashMap::new();
-    if let Some(tok) = join_token
-        && let Some(first) = handles.first()
-    {
-        group_tokens.insert(first.provider.clone(), tok.to_string());
-    }
-
     for handle in handles {
-        let join = group_tokens
-            .get(&handle.provider)
+        let mut tab_peers: Vec<String> = placement
+            .tab_peers
+            .iter()
             .filter(|t| t.as_str() != handle.token)
-            .cloned();
+            .cloned()
+            .collect();
+        for other in handles {
+            if other.provider == handle.provider && other.token != handle.token {
+                tab_peers.push(other.token.clone());
+            }
+        }
+        tab_peers.sort();
+        tab_peers.dedup();
         let req = PlaceRequest {
             token: handle.token.clone(),
-            space_id: space_id.to_string(),
-            space_label: space_label.to_string(),
-            tab,
-            tab_label: tab_label.map(String::from),
-            join_token: join,
+            placement: Placement {
+                space_id: placement.space_id.clone(),
+                space_label: placement.space_label.clone(),
+                tab: placement.tab,
+                tab_label: placement.tab_label.clone(),
+                tab_peers,
+            },
         };
-        match provider::by_name(&handle.provider).and_then(|p| p.place(&req)) {
-            Ok(()) => {
-                group_tokens
-                    .entry(handle.provider.clone())
-                    .or_insert_with(|| handle.token.clone());
-            }
-            Err(e) => eprintln!(
+        if let Err(e) = provider::by_name(&handle.provider).and_then(|p| p.place(&req)) {
+            eprintln!(
                 "space: warning: can't place {} on {}: {e:#}",
                 handle.token, handle.provider
-            ),
+            );
         }
     }
 }

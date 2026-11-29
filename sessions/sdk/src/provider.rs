@@ -232,7 +232,7 @@ mod tests {
 
         fn open(&self, req: &OpenRequest) -> Result<OpenResponse> {
             Ok(OpenResponse {
-                token: format!("tok:{}", req.space_id),
+                token: format!("tok:{}", req.placement.space_id),
             })
         }
 
@@ -268,6 +268,7 @@ mod tests {
             "params": {
                 "space_id": "s1",
                 "space_label": "Demo",
+                "tab_peers": ["tok:0"],
                 "dir": "/tmp",
                 "command": [],
                 "env": []
@@ -277,6 +278,22 @@ mod tests {
             serde_json::from_value(handle_rpc_str(&FakeProvider, &open_req.to_string()).unwrap())
                 .unwrap();
         assert_eq!(resp.token, "tok:s1");
+
+        let place_req = json!({
+            "version": PROTOCOL_VERSION,
+            "method": "place",
+            "params": {
+                "token": "tok:s1",
+                "space_id": "s2",
+                "space_label": "Other",
+                "tab": 2,
+                "tab_peers": ["tok:a", "tok:b"]
+            }
+        });
+        assert_eq!(
+            handle_rpc_str(&FakeProvider, &place_req.to_string()).unwrap(),
+            json!({})
+        );
 
         let alive_req = json!({
             "version": PROTOCOL_VERSION,

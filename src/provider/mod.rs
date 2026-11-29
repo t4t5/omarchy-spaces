@@ -21,8 +21,8 @@ use anyhow::{Result, bail};
 
 pub use space_session::{
     ATTACHED_STATE_VERSION, AliveRequest, AttachedState, CloseRequest, Handle, ListedItem,
-    LiveItem, OpenRequest, OpenResponse, PlaceRequest, SpaceCloseRequest, SpaceRenameRequest,
-    TabRenameRequest, WatchEvent, read_attached_state,
+    LiveItem, OpenRequest, OpenResponse, PlaceRequest, Placement, SpaceCloseRequest,
+    SpaceRenameRequest, TabRenameRequest, WatchEvent, read_attached_state,
 };
 
 use crate::config::Config;

@@ -20,7 +20,7 @@ use crate::live;
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
-use crate::provider::{self, Handle, LiveItem, Opened, PlaceRequest, pending};
+use crate::provider::{self, Handle, LiveItem, Opened, PlaceRequest, Placement, pending};
 use crate::reserve;
 use crate::spaces::{self, Store};
 use crate::state;
@@ -77,9 +77,9 @@ pub(crate) fn adopt_item(
     }
 
     let same_tab_place = item
-        .same_tab_as
-        .as_deref()
-        .and_then(|tok| token_places.get(tok).cloned());
+        .tab_peers
+        .iter()
+        .find_map(|tok| token_places.get(tok).cloned());
     let same_space = item
         .same_space_as
         .as_deref()
@@ -177,16 +177,34 @@ pub(crate) fn adopt_item(
         label
     };
 
-    // Tell the provider which Spaces `(space_id, tab)` now owns this token so
-    // it can record its private mapping (e.g. remote-created session -> space_id).
+    // Tell the provider where Spaces placed this item so it can record its
+    // private mapping (e.g. remote-created session -> space_id). Include both
+    // desktop peers already on `(space_id, tab_key)` and remote `item.tab_peers`
+    // so adopting the first pane of a remote split tab keeps its split intact.
     if let Ok(prov) = provider::by_name(provider_name) {
+        let mut tab_peers: Vec<String> = token_places
+            .iter()
+            .filter(|(tok, (sid, tk))| {
+                tok.as_str() != item.token && sid == &space_id && *tk == tab_key
+            })
+            .map(|(tok, _)| tok.clone())
+            .collect();
+        for peer in &item.tab_peers {
+            if peer != &item.token {
+                tab_peers.push(peer.clone());
+            }
+        }
+        tab_peers.sort();
+        tab_peers.dedup();
         let _ = prov.place(&PlaceRequest {
             token: item.token.clone(),
-            space_id: space_id.clone(),
-            space_label,
-            tab: Some(tab_key),
-            tab_label: item.tab_label.clone(),
-            join_token: item.same_tab_as.clone(),
+            placement: Placement {
+                space_id: space_id.clone(),
+                space_label,
+                tab: Some(tab_key),
+                tab_label: item.tab_label.clone(),
+                tab_peers,
+            },
         });
     }
 

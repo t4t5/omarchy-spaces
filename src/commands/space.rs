@@ -21,7 +21,7 @@ use crate::live::{self, Row};
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
-use crate::provider::{self, OpenRequest};
+use crate::provider::{self, OpenRequest, Placement};
 use crate::spaces::{self, Store};
 use crate::state::{self, Last};
 
@@ -73,11 +73,13 @@ pub fn new(opts: NewOptions) -> Result<()> {
     let opened = provider::open_with_fallback(
         &provider_name,
         &OpenRequest {
-            space_id: id.clone(),
-            space_label,
-            tab: Some(first),
-            tab_label: None,
-            join_token: None,
+            placement: Placement {
+                space_id: id.clone(),
+                space_label,
+                tab: Some(first),
+                tab_label: None,
+                tab_peers: Vec::new(),
+            },
             dir: dir.clone(),
             command: opts.command.clone(),
             env: env

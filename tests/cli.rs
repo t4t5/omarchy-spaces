@@ -5344,7 +5344,7 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     env.cd(&w1, &app);
     env.set_attached(&w1, &json!({"provider": "mock", "token": "tok:1"}));
 
-    // 2. `space terminal` in the same tab passes `join_token` of the attached terminal.
+    // 2. `space terminal` in the same tab passes `tab_peers` of the attached terminal.
     env.ok(&["terminal"]);
     let ran = env.ran(2);
     assert!(
@@ -5356,12 +5356,16 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
     assert_eq!(log[0]["version"], 1);
     assert_eq!(log[0]["method"], "open");
     assert_eq!(log[0]["params"]["space_id"], "s1");
-    assert_eq!(log[0]["params"]["join_token"], Value::Null);
+    assert!(
+        log[0]["params"].get("tab_peers").is_none() || log[0]["params"]["tab_peers"] == json!([]),
+        "new tab should have no tab_peers: {}",
+        log[0]
+    );
     assert_eq!(log[1]["method"], "open");
     assert_eq!(log[1]["params"]["space_id"], "s1");
-    assert_eq!(log[1]["params"]["join_token"], "tok:1");
+    assert_eq!(log[1]["params"]["tab_peers"], json!(["tok:1"]));
 
-    // 3. `space tab new` starts a fresh tab with no `join_token`.
+    // 3. `space tab new` starts a fresh tab with empty `tab_peers`.
     env.ok(&["tab", "new"]);
     let ran = env.ran(3);
     assert!(
@@ -5419,7 +5423,7 @@ fn session_provider_lifecycle_open_rename_move_close_and_fallback() {
                 && r["params"]["token"] == "tok:3"
                 && r["params"]["space_id"] == "s1"
                 && r["params"]["tab"] == 1
-                && r["params"]["join_token"] == "tok:1"
+                && r["params"]["tab_peers"] == json!(["tok:1"])
         }),
         "expected window-to-tab place RPC: {log:#?}"
     );
@@ -5533,8 +5537,9 @@ fn session_provider_restore_reattaches_live_and_recreates_gone() {
         "only gone terminal should call open: {log:#?}"
     );
     assert_eq!(
-        opens[0]["params"]["join_token"], "tok:live",
-        "second terminal on same tab should join the reattached live token"
+        opens[0]["params"]["tab_peers"],
+        json!(["tok:live"]),
+        "second terminal on same tab should list the reattached live token in tab_peers"
     );
 }
 
@@ -5601,7 +5606,7 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
         })
     });
 
-    // 3. Remote terminals from `watch` are silently adopted (grouping `same_tab_as`),
+    // 3. Remote terminals from `watch` are silently adopted (grouping `tab_peers`),
     //    while `tok:pending` is skipped.
     let events = format!(
         "{}\n{}\n{}\n{}\n",
@@ -5609,12 +5614,13 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
             "event": "up",
             "token": "tok:remote1",
             "space_label": "Mobile",
+            "tab_peers": ["tok:remote2"],
             "dir": remote_dir.to_str().unwrap()
         }),
         json!({
             "event": "up",
             "token": "tok:remote2",
-            "same_tab_as": "tok:remote1",
+            "tab_peers": ["tok:remote1"],
             "dir": remote_dir.to_str().unwrap()
         }),
         json!({
@@ -5660,11 +5666,21 @@ fn session_provider_watch_syncs_labels_adopts_remote_and_reaps_orphans() {
         .unwrap();
     assert_eq!(
         p1["params"]["space_id"], p2["params"]["space_id"],
-        "same_tab_as sibling must adopt into the same space"
+        "tab_peers sibling must adopt into the same space"
     );
     assert_eq!(
         p1["params"]["tab"], p2["params"]["tab"],
-        "same_tab_as sibling must adopt onto the same tab"
+        "tab_peers sibling must adopt onto the same tab"
+    );
+    assert_eq!(
+        p1["params"]["tab_peers"],
+        json!(["tok:remote2"]),
+        "adopting the first pane of a remote split must preserve its remote peer"
+    );
+    assert_eq!(
+        p2["params"]["tab_peers"],
+        json!(["tok:remote1"]),
+        "adopting the second pane of a remote split must include its peer"
     );
 
     // 4. Closing an attached desktop window triggers the close backstop after `close_grace`.

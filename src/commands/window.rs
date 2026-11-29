@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use super::space::{landing_tab, neighbour};
 use super::{
-    SpaceTarget, forget, hold_tabs, join_token_for, place_handles, remember, selector, take_turn,
+    SpaceTarget, forget, hold_tabs, place_handles, remember, selector, tab_peers_for, take_turn,
 };
 use crate::hypr::{self, Hypr};
 use crate::list;
@@ -16,6 +16,7 @@ use crate::live;
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
+use crate::provider::Placement;
 use crate::state::Last;
 
 /// The window a command moves, and the workspace it is on.
@@ -125,13 +126,23 @@ pub fn window_to_tab(slot: u8, silent: bool, window: Option<&str>) -> Result<()>
             .find(|t| t.address == addr)
             .and_then(|t| t.shell.attached.clone())
     });
-    let dest_join = moved_terminal.as_ref().and_then(|term| {
-        seen.as_ref()
-            .and_then(|(_, live)| join_token_for(live, here.space(), key, &term.provider))
-    });
+    let dest_peers = moved_terminal
+        .as_ref()
+        .and_then(|term| {
+            seen.as_ref().map(|(_, live)| {
+                tab_peers_for(
+                    live,
+                    here.space(),
+                    key,
+                    &term.provider,
+                    Some(term.token.as_str()),
+                )
+            })
+        })
+        .unwrap_or_default();
     let space_row = rows.iter().find(|r| r.id == here.space());
     let space_label = space_row.map_or(here.space(), |r| r.label.as_str());
-    let dest_tab_label = space_row.and_then(|r| r.tabs.get(&key)).map(String::as_str);
+    let dest_tab_label = space_row.and_then(|r| r.tabs.get(&key)).cloned();
 
     match &here {
         Location::Space { name, .. } => {
@@ -142,11 +153,13 @@ pub fn window_to_tab(slot: u8, silent: bool, window: Option<&str>) -> Result<()>
     if let Some(handle) = moved_terminal {
         place_handles(
             &[handle],
-            here.space(),
-            space_label,
-            Some(key),
-            dest_join.as_deref(),
-            dest_tab_label,
+            &Placement {
+                space_id: here.space().to_string(),
+                space_label: space_label.to_string(),
+                tab: Some(key),
+                tab_label: dest_tab_label,
+                tab_peers: dest_peers,
+            },
         );
     }
     if !silent {
@@ -207,21 +220,32 @@ pub fn send_window(target: SpaceTarget, silent: bool, window: Option<&str>) -> R
         mover.to(&hypr, &selector(&hypr.workspaces()?, &id, key), silent)?;
     }
     if let Some(handle) = moved_terminal {
-        let dest_join = seen
+        let dest_peers = seen
             .as_ref()
-            .and_then(|(_, live)| join_token_for(live, &id, key, &handle.provider));
+            .map(|(_, live)| {
+                tab_peers_for(
+                    live,
+                    &id,
+                    key,
+                    &handle.provider,
+                    Some(handle.token.as_str()),
+                )
+            })
+            .unwrap_or_default();
         let dest_tab_label = rows
             .iter()
             .find(|r| r.id == id)
             .and_then(|r| r.tabs.get(&key))
-            .map(String::as_str);
+            .cloned();
         place_handles(
             &[handle],
-            &id,
-            to_label,
-            Some(key),
-            dest_join.as_deref(),
-            dest_tab_label,
+            &Placement {
+                space_id: id.clone(),
+                space_label: to_label.to_string(),
+                tab: Some(key),
+                tab_label: dest_tab_label,
+                tab_peers: dest_peers,
+            },
         );
     }
 
