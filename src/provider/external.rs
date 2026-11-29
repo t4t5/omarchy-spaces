@@ -2,7 +2,7 @@
 //! runner for external `space-session-<name>` provider executables.
 
 use std::env;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
@@ -278,7 +278,7 @@ fn wait_rpc_output(
     timeout: Duration,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let deadline = Instant::now() + timeout;
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .context("rpc child stdout was not piped")?;
@@ -287,10 +287,13 @@ fn wait_rpc_output(
         .take()
         .context("rpc child stderr was not piped")?;
 
+    // Read only the single JSON reply line so a daemon spawned on demand by
+    // `rpc` that inherits stdout doesn't hold the pipe open until timeout.
     let (stdout_tx, stdout_rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let _ = reader.read_until(b'\n', &mut buf);
         let _ = stdout_tx.send(buf);
     });
     let (stderr_tx, stderr_rx) = mpsc::channel();
@@ -322,8 +325,12 @@ fn wait_rpc_output(
             timeout.as_millis()
         );
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let stderr_bytes = stderr_rx.recv_timeout(remaining).unwrap_or_default();
+    let stderr_bytes = if stdout_bytes.iter().all(u8::is_ascii_whitespace) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        stderr_rx.recv_timeout(remaining).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok((status, stdout_bytes, stderr_bytes))
 }
 
@@ -377,6 +384,53 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn rpc_returns_on_reply_line_even_when_daemon_inherits_stdio() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        let script = dir.path().join("space-session-daemon");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nprintf '{{\"ok\":true,\"result\":{{\"token\":\"t1\"}}}}\\n'\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = Command::new(&script)
+            .arg("rpc")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let started = Instant::now();
+        let (status, stdout, _) =
+            wait_rpc_output(&mut child, "daemon", "open", Duration::from_secs(5)).unwrap();
+
+        if let Ok(pid_str) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_str.trim().parse::<i32>()
+        {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+
+        assert!(status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&stdout).trim(),
+            r#"{"ok":true,"result":{"token":"t1"}}"#
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited for inherited stdio to close: {:?}",
             started.elapsed()
         );
     }
