@@ -8,6 +8,9 @@ auto = true       # open your spaces again after you log out or restart; `space 
 agents = true     # with the agents' conversations that were in their terminals
 browsers = true   # with your browser's windows; false also stops saving the pages you have open
 
+[tabs]
+style = "browser"  # "omarchy": tabs keep their numbers, 1-5 always shown, as Omarchy's workspaces do
+
 [sounds]
 enabled = false   # play a sound when an agent starts waiting for you, or finishes while you aren't looking
 # done = "~/ding.oga"      # your own sounds, in place of the ones it comes with;
@@ -17,6 +20,10 @@ enabled = false   # play a sound when an agent starts waiting for you, or finish
 Changes count at once. A setting Spaces doesn't know gets a warning, and the others still count.
 
 See [Restoring your spaces](restore.md) and [Agent status](agent-status.md) for what these do.
+
+## Tabs
+
+`[tabs] style` is `browser` (the default) or `omarchy`. A browser's tabs are numbered 1, 2, 3, … again as one ends, and a number past the last goes to a new tab after it. Omarchy's keep their numbers, always show 1–5 on the bar (an empty one faded) and go to exactly the number you ask for. [Spaces and tabs](spaces-and-tabs.md#tabs) has the details. A value that is neither gets a warning, and is read as `browser`. Edit the file and it counts within a moment while `space watch` runs (the plugin runs it), and otherwise from the next `space` command: it notes the style where Hyprland's keys read it. Going back to `browser` closes the gaps the other style left.
 
 ## Terminal
 
