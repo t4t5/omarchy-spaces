@@ -37,6 +37,8 @@ pub struct SpaceInfo {
     pub windows: Vec<WindowInfo>,
     #[serde(default)]
     pub terminals: Vec<TerminalInfo>,
+    #[serde(default, deserialize_with = "null_or_default")]
+    pub tabs: Vec<TabInfo>,
 }
 
 impl SpaceInfo {
@@ -47,6 +49,26 @@ impl SpaceInfo {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     }
+
+    /// Returns the label of tab `tab_id` if someone named it.
+    pub fn tab_name(&self, tab_id: &str) -> Option<&str> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .filter(|t| t.named)
+            .map(|t| t.label.as_str())
+            .filter(|l| !l.is_empty())
+    }
+}
+
+/// One tab in `space.tabs` (`space ls --json` and `space events`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TabInfo {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub named: bool,
 }
 
 /// One window in `space.windows` (`space ls --json` and `space events`).
@@ -128,6 +150,15 @@ pub enum SpaceEvent {
         space: SpaceInfo,
         changed: Vec<String>,
     },
+    /// `tab.created` and `tab.changed` (a rename, say): the tab as it is now.
+    TabChanged {
+        space: String,
+        tab: TabInfo,
+    },
+    TabRemoved {
+        space: String,
+        id: String,
+    },
     RestoreStarted,
     RestoreFinished,
     Other,
@@ -176,6 +207,29 @@ impl SpaceEvent {
                     .unwrap_or_default();
                 Ok(Self::SpaceChanged { space, changed })
             }
+            "tab.created" | "tab.changed" => {
+                let space = value
+                    .get("space")
+                    .and_then(Value::as_str)
+                    .with_context(|| format!("{kind} missing space"))?
+                    .to_string();
+                let tab: TabInfo =
+                    serde_json::from_value(value.get("tab").cloned().unwrap_or(Value::Null))?;
+                Ok(Self::TabChanged { space, tab })
+            }
+            "tab.removed" => {
+                let space = value
+                    .get("space")
+                    .and_then(Value::as_str)
+                    .context("tab.removed missing space")?
+                    .to_string();
+                let id = value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .context("tab.removed missing id")?
+                    .to_string();
+                Ok(Self::TabRemoved { space, id })
+            }
             "restore.started" => Ok(Self::RestoreStarted),
             "restore.finished" => Ok(Self::RestoreFinished),
             _ => Ok(Self::Other),
@@ -223,6 +277,30 @@ mod tests {
         .unwrap();
         assert!(list.spaces[0].windows.is_empty());
 
+        assert_eq!(
+            SpaceEvent::parse_line(
+                r#"{"version":1,"seq":4,"type":"tab.changed","space":"s1","tab":{"id":"s1:3","slot":3,"label":"hej","named":true},"changed":["label"]}"#
+            )
+            .unwrap(),
+            SpaceEvent::TabChanged {
+                space: "s1".into(),
+                tab: TabInfo {
+                    id: "s1:3".into(),
+                    label: "hej".into(),
+                    named: true,
+                },
+            }
+        );
+        assert_eq!(
+            SpaceEvent::parse_line(
+                r#"{"version":1,"seq":5,"type":"tab.removed","space":"s1","id":"s1:3","tab":{"id":"s1:3","label":"hej","named":true}}"#
+            )
+            .unwrap(),
+            SpaceEvent::TabRemoved {
+                space: "s1".into(),
+                id: "s1:3".into(),
+            }
+        );
         assert_eq!(
             SpaceEvent::parse_line(r#"{"version":1,"seq":1,"type":"restore.started"}"#).unwrap(),
             SpaceEvent::RestoreStarted

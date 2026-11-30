@@ -246,6 +246,7 @@ mod tests {
                     session: None,
                 },
             ],
+            tabs: vec![],
         };
         let split_place = CurrentPlace {
             space: "s1".into(),

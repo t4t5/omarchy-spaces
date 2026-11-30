@@ -59,6 +59,13 @@ pub enum RexEvent {
         session_id: String,
         label: Option<String>,
     },
+    /// A Rex window (a tab in the Rex apps) was relabeled. `label` is `None`
+    /// when Rex fell back to its default `Window <id>` label.
+    WindowLabelChanged {
+        session_id: String,
+        window_id: String,
+        label: Option<String>,
+    },
     Ready,
 }
 
@@ -508,6 +515,26 @@ pub fn set_session_label(socket: &Path, session_id: &str, label: Option<&str>) -
     Ok(())
 }
 
+/// Sets a Rex window's label, which the Rex apps show as its tab name.
+pub fn set_window_label(
+    socket: &Path,
+    session_id: &str,
+    window_id: &str,
+    label: &str,
+) -> Result<()> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
+    let _ = ctrl.call(
+        "session.set_window_label",
+        json!({
+            "session_id": session_id,
+            "window_id": window_id,
+            "label": label,
+        }),
+    )?;
+    Ok(())
+}
+
 /// Closes one Rex block and destroys its session if no other blocks remain.
 /// Idempotent when the session or block is already gone.
 pub fn close_block(socket: &Path, session_hint: Option<&str>, block_id: &str) -> Result<()> {
@@ -910,6 +937,23 @@ fn handle_watch_event(
                     }
                     emit(RexEvent::SessionLabelChanged {
                         session_id: sid.to_string(),
+                        label,
+                    })?;
+                }
+                "window_label_changed" => {
+                    let Some(window_id) = ev_payload.get("window_id").and_then(Value::as_str)
+                    else {
+                        return Ok(());
+                    };
+                    let label = ev_payload
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !is_default_window_label(l))
+                        .map(String::from);
+                    emit(RexEvent::WindowLabelChanged {
+                        session_id: sid.to_string(),
+                        window_id: window_id.to_string(),
                         label,
                     })?;
                 }

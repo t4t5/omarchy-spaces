@@ -10,7 +10,9 @@
 //!   `restoring: false`, grouping blocks of the same Rex session into one
 //!   space and blocks of the same Rex window onto one tab via `--beside`.
 //! - **Spaces -> Rex (label sync):** mirrors space label changes to the
-//!   linked Rex session (`session.set_label`).
+//!   linked Rex session (`session.set_label`), and named tabs' labels to the
+//!   Rex windows on them (`session.set_window_label`), which the Rex apps show
+//!   as tabs. Unnamed tabs leave their Rex windows' labels alone.
 //! - **Spaces -> Rex (move sync):** transfers a Rex window when its Spaces
 //!   window moves to another space (`session.transfer_window`).
 //! - **Spaces -> Rex (instant undoable close):** when a previously attached Rex
@@ -111,6 +113,11 @@ enum Action {
         session_id: String,
         label: String,
     },
+    SyncWindowLabel {
+        session_id: String,
+        window_id: String,
+        label: String,
+    },
     TransferBlock {
         block_id: String,
         dest_space_id: String,
@@ -168,6 +175,8 @@ struct Reconciler {
     transfer_cooldown: HashMap<String, (String, Instant)>,
     /// Last label pushed to each Rex session so we don't repeat unchanged syncs.
     synced_labels: HashMap<String, String>,
+    /// Last label pushed to each Rex window (`window_id -> label`).
+    synced_window_labels: HashMap<String, String>,
     /// Rex sessions whose `rex.session` meta we already asked Spaces to set.
     meta_pushed: HashMap<String, String>,
 }
@@ -201,6 +210,7 @@ impl Reconciler {
             mismatch_since: HashMap::new(),
             transfer_cooldown: HashMap::new(),
             synced_labels: HashMap::new(),
+            synced_window_labels: HashMap::new(),
             meta_pushed: HashMap::new(),
         }
     }
@@ -252,6 +262,19 @@ impl Reconciler {
             SpaceEvent::RestoreFinished => {
                 self.restoring = false;
             }
+            SpaceEvent::TabChanged { space, tab } => {
+                if let Some(space) = self.spaces.get_mut(&space) {
+                    match space.tabs.iter_mut().find(|t| t.id == tab.id) {
+                        Some(existing) => *existing = tab,
+                        None => space.tabs.push(tab),
+                    }
+                }
+            }
+            SpaceEvent::TabRemoved { space, id } => {
+                if let Some(space) = self.spaces.get_mut(&space) {
+                    space.tabs.retain(|t| t.id != id);
+                }
+            }
             SpaceEvent::Other => {}
         }
     }
@@ -290,6 +313,24 @@ impl Reconciler {
                     self.synced_labels.insert(session_id, label);
                 } else {
                     self.synced_labels.remove(&session_id);
+                }
+            }
+            RexEvent::WindowLabelChanged {
+                session_id,
+                window_id,
+                label,
+            } => {
+                for block in self.rex_blocks.values_mut() {
+                    if block.session_id == session_id
+                        && block.window_id.as_deref() == Some(window_id.as_str())
+                    {
+                        block.window_label = label.clone();
+                    }
+                }
+                if let Some(label) = label {
+                    self.synced_window_labels.insert(window_id, label);
+                } else {
+                    self.synced_window_labels.remove(&window_id);
                 }
             }
             RexEvent::Ready => {
@@ -460,6 +501,68 @@ impl Reconciler {
                 actions.push(Action::SyncLabel {
                     session_id: session_id.to_string(),
                     label: space.label.clone(),
+                });
+            }
+        }
+
+        // 2b. Outbound tab label sync (named Spaces tab -> Rex window). A Rex
+        //     window whose blocks sit on differently named tabs is skipped
+        //     rather than relabeled back and forth.
+        let mut wanted: BTreeMap<(String, String), Option<&str>> = BTreeMap::new();
+        let mut window_labels: HashMap<&str, Option<&str>> = HashMap::new();
+        for space in self.spaces.values() {
+            let rex_windows = space
+                .windows
+                .iter()
+                .map(|w| (w.tab.as_deref(), w.session.as_ref()))
+                .chain(
+                    space
+                        .terminals
+                        .iter()
+                        .map(|t| (t.tab.as_deref(), t.session.as_ref())),
+                );
+            for (tab, sess) in rex_windows {
+                let Some(sess) = sess.filter(|s| s.provider == "rex") else {
+                    continue;
+                };
+                let Some(label) = tab.and_then(|t| space.tab_name(t)) else {
+                    continue;
+                };
+                let Some(block) = self.rex_blocks.get(&sess.token) else {
+                    continue;
+                };
+                let Some(window_id) = block.window_id.as_deref() else {
+                    continue;
+                };
+                window_labels.insert(window_id, block.window_label.as_deref());
+                wanted
+                    .entry((block.session_id.clone(), window_id.to_string()))
+                    .and_modify(|cur| {
+                        if *cur != Some(label) {
+                            *cur = None;
+                        }
+                    })
+                    .or_insert(Some(label));
+            }
+        }
+        for ((session_id, window_id), label) in wanted {
+            let Some(label) = label else {
+                continue;
+            };
+            let current = window_labels.get(window_id.as_str()).copied().flatten();
+            if current != Some(label)
+                && self
+                    .synced_window_labels
+                    .get(&window_id)
+                    .map(String::as_str)
+                    != Some(label)
+            {
+                self.synced_window_labels
+                    .insert(window_id.clone(), label.to_string());
+                actions.push(Action::SyncWindowLabel {
+                    session_id,
+                    window_id,
+                    label: label.to_string(),
                 });
             }
         }
@@ -1099,6 +1202,19 @@ fn execute_action(
             }
             false
         }
+        Action::SyncWindowLabel {
+            session_id,
+            window_id,
+            label,
+        } => {
+            if let Err(err) =
+                client::set_window_label(&opts.socket, &session_id, &window_id, &label)
+            {
+                eprintln!("space-rex: failed to rename {window_id}: {err:#}");
+                reconciler.synced_window_labels.remove(&window_id);
+            }
+            false
+        }
         Action::TransferBlock {
             block_id,
             dest_space_id,
@@ -1181,6 +1297,7 @@ mod tests {
                     }),
                 })
                 .collect(),
+            tabs: vec![],
         }
     }
 
@@ -1754,6 +1871,128 @@ mod tests {
                     label: "home".into(),
                 },
             ]
+        );
+    }
+
+    fn space_with_tabs(tab_label: &str, terminals: &[(&str, &str, &str)]) -> SpaceInfo {
+        let mut space = space_with("s1", "app", Some("session:r1"), &[]);
+        space.tabs = vec![
+            space_session::TabInfo {
+                id: "s1:1".into(),
+                label: tab_label.into(),
+                named: true,
+            },
+            space_session::TabInfo {
+                id: "s1:2".into(),
+                label: "zsh".into(),
+                named: false,
+            },
+        ];
+        space.terminals = terminals
+            .iter()
+            .map(|(addr, tab, tok)| TerminalInfo {
+                address: (*addr).into(),
+                tab: Some((*tab).into()),
+                session: Some(Handle {
+                    provider: "rex".into(),
+                    token: (*tok).into(),
+                }),
+            })
+            .collect();
+        space
+    }
+
+    #[test]
+    fn syncs_named_tab_labels_to_rex_windows() {
+        let live = HashSet::new();
+        let t0 = Instant::now();
+        let mut rec = Reconciler::new(true, false, true, Duration::from_secs(5));
+        let layout = [
+            ("0x1", "s1:1", "block:b1"),
+            ("0x2", "s1:1", "block:b2"),
+            ("0x3", "s1:2", "block:b3"),
+        ];
+
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![space_with_tabs("rex", &layout)],
+            },
+            t0,
+        );
+        // b1 and b2 are panes of one Rex window; b3 is on the unnamed tab.
+        for (block, window) in [
+            ("block:b1", "win:1"),
+            ("block:b2", "win:1"),
+            ("block:b3", "win:2"),
+        ] {
+            rec.on_rex_event(
+                RexEvent::Up(rex_block(block, "session:r1", Some(window), Some("app"))),
+                t0,
+            );
+        }
+        rec.on_rex_event(RexEvent::Ready, t0);
+
+        // Only the named tab's Rex window is labeled, once.
+        assert_eq!(
+            rec.plan(t0, &live, true),
+            vec![Action::SyncWindowLabel {
+                session_id: "session:r1".into(),
+                window_id: "win:1".into(),
+                label: "rex".into(),
+            }]
+        );
+        assert!(rec.plan(t0, &live, true).is_empty());
+        rec.on_rex_event(
+            RexEvent::WindowLabelChanged {
+                session_id: "session:r1".into(),
+                window_id: "win:1".into(),
+                label: Some("rex".into()),
+            },
+            t0,
+        );
+        assert!(rec.plan(t0, &live, true).is_empty());
+
+        // Renaming the tab (a `tab.changed` event) relabels its Rex window.
+        rec.on_space_event(
+            SpaceEvent::TabChanged {
+                space: "s1".into(),
+                tab: space_session::TabInfo {
+                    id: "s1:1".into(),
+                    label: "editor".into(),
+                    named: true,
+                },
+            },
+            t0,
+        );
+        assert_eq!(
+            rec.plan(t0, &live, true),
+            vec![Action::SyncWindowLabel {
+                session_id: "session:r1".into(),
+                window_id: "win:1".into(),
+                label: "editor".into(),
+            }]
+        );
+
+        // A Rex window split across differently named tabs is left alone.
+        let mut split = space_with_tabs("left", &layout);
+        split.tabs[1].named = true;
+        split.tabs[1].label = "right".into();
+        split.terminals[1].tab = Some("s1:2".into());
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: split,
+                changed: vec!["tabs".into()],
+            },
+            t0,
+        );
+        assert_eq!(
+            rec.plan(t0, &live, true),
+            vec![Action::SyncWindowLabel {
+                session_id: "session:r1".into(),
+                window_id: "win:2".into(),
+                label: "right".into(),
+            }]
         );
     }
 }

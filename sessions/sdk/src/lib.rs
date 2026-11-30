@@ -16,6 +16,6 @@ pub use runtime::{
 };
 pub use spaces::{
     CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, SpaceEvent, SpaceInfo, SpaceList,
-    TerminalInfo, WindowInfo,
+    TabInfo, TerminalInfo, WindowInfo,
 };
 pub use tty::{ExitReason, HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};

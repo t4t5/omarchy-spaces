@@ -93,7 +93,7 @@ Rust companions can depend on the `space-session` crate in `sessions/sdk/`, whic
 - `Handle` and `WindowReport` types with `WINDOW_REPORT_VERSION`
 - `windows_dir()`, `write_window_report()`, `read_window_report()`, `list_live_reports()`, `ReportGuard`, and `process_started()`
 - `osc7577` encoding, verification, and strict parsing (`format_report`, `format_clear`, `parse_and_verify`, `generate_token`, `TOKEN_ENV`)
-- Typed Spaces CLI/events structs (`SpaceList`, `SpaceInfo`, `WindowInfo`, `TerminalInfo`, `CurrentPlace`, `CreatedSpace`, `CreatedTab`, `CreatedTerminal`, `SpaceEvent`)
+- Typed Spaces CLI/events structs (`SpaceList`, `SpaceInfo`, `TabInfo`, `WindowInfo`, `TerminalInfo`, `CurrentPlace`, `CreatedSpace`, `CreatedTab`, `CreatedTerminal`, `SpaceEvent`)
 - Interactive shell argv builders (`user_shell`, `build_interactive_argv`, `build_resume_interactive_argv`)
 - `hyprland_alive()`, `shutting_down()`, and `should_close_on_hangup()`, to tell a `Super+W` window close from a Hyprland restart or a shutdown
 - `RawGuard`, `WinchPipe`, `HupPipe`, `ExitReason`, `get_winsize()`, and `write_all_fd()` for raw-TTY attach loops
