@@ -13,13 +13,21 @@
 //!   linked Rex session (`session.set_label`).
 //! - **Spaces -> Rex (move sync):** transfers a Rex window when its Spaces
 //!   window moves to another space (`session.transfer_window`).
-//! - **Spaces -> Rex (delayed close):** when a previously attached Rex block
-//!   disappears from Spaces, waits `close_grace`, verifies Hyprland is still
-//!   running and the machine isn't shutting down, then closes the block on Rex
-//!   (and destroys the session if empty).
+//! - **Spaces -> Rex (instant undoable close):** when a previously attached Rex
+//!   block disappears from Spaces, waits a brief debounce (`CLOSE_DEBOUNCE`),
+//!   verifies Hyprland is still running and the machine isn't shutting down,
+//!   and immediately closes it on Rex with `undoable: true` (or destroys the
+//!   session with `undoable: true` if it was the last block). Other Rex clients
+//!   update at once, while Rex holds the process hidden in its undo buffer for
+//!   `close_grace`; if Hyprland exits, a restore begins, or the daemon receives
+//!   `SIGTERM`/`SIGINT` within that window, the daemon calls `client.undo_close`
+//!   so live sessions survive logouts and compositor restarts.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,11 +36,12 @@ use anyhow::Result;
 use space_session::{hyprland_alive, shutting_down};
 
 use crate::attach::restore_argv;
-use crate::client::{self, LiveBlock, RexEvent};
+use crate::client::{self, LiveBlock, RexEvent, UndoCloser};
 use crate::pending::{self, PENDING_TTL};
 use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
+const CLOSE_DEBOUNCE: Duration = Duration::from_millis(150);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
@@ -68,6 +77,7 @@ enum DaemonMsg {
     Space(SpaceEvent),
     Rex(RexEvent),
     RexDisconnected,
+    Shutdown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +124,7 @@ enum Action {
 struct Reconciler {
     adopt_enabled: bool,
     close_enabled: bool,
-    close_grace: Duration,
+    close_debounce: Duration,
     move_settle: Duration,
 
     spaces_ready: bool,
@@ -137,7 +147,7 @@ struct Reconciler {
     /// after adopting the first block of a multi-pane Rex window.
     adopted_windows: HashMap<(String, String), String>,
 
-    /// Blocks that disappeared from Spaces and are waiting out `close_grace`.
+    /// Blocks that disappeared from Spaces and are waiting out `close_debounce`.
     closing: HashMap<String, Instant>,
     /// Blocks we just asked Rex to close, suppressed from re-adoption until
     /// Rex confirms `RexEvent::Down` (or the TTL expires).
@@ -152,11 +162,11 @@ struct Reconciler {
 }
 
 impl Reconciler {
-    fn new(adopt_enabled: bool, close_enabled: bool, close_grace: Duration) -> Self {
+    fn new(adopt_enabled: bool, close_enabled: bool, close_debounce: Duration) -> Self {
         Self {
             adopt_enabled,
             close_enabled,
-            close_grace,
+            close_debounce,
             move_settle: MOVE_SETTLE,
             spaces_ready: false,
             rex_ready: false,
@@ -306,7 +316,7 @@ impl Reconciler {
                     if self.close_enabled && self.rex_blocks.contains_key(block_id) {
                         self.closing
                             .entry(block_id.clone())
-                            .or_insert_with(|| now + self.close_grace);
+                            .or_insert_with(|| now + self.close_debounce);
                     }
                     self.pending_moves.remove(block_id);
                 }
@@ -436,7 +446,7 @@ impl Reconciler {
             });
         }
 
-        // 4. Delayed close for disappeared windows (Spaces -> Rex).
+        // 4. Debounced close for disappeared windows (Spaces -> Rex).
         let due_closes: Vec<String> = self
             .closing
             .iter()
@@ -592,11 +602,98 @@ impl Reconciler {
             .copied()
             .min()
     }
+
+    fn clear_closing_state(&mut self) {
+        self.closing.clear();
+        self.closed_in_flight.clear();
+    }
+}
+
+static TERM_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_terminate(_: libc::c_int) {
+    let fd = TERM_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = 1u8;
+        unsafe {
+            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+        }
+    }
+}
+
+/// Self-pipe catching `SIGTERM` and `SIGINT` so `space-rex daemon` can undo
+/// recent closes before exiting on logout or service stop.
+struct TermPipe {
+    read: OwnedFd,
+    _write: OwnedFd,
+}
+
+impl TermPipe {
+    fn install() -> io::Result<Self> {
+        let mut fds = [-1; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        TERM_WRITE_FD.store(write.as_raw_fd(), Ordering::Release);
+
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = on_terminate as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        }
+        Ok(Self {
+            read,
+            _write: write,
+        })
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+}
+
+impl Drop for TermPipe {
+    fn drop(&mut self) {
+        TERM_WRITE_FD.store(-1, Ordering::Release);
+    }
 }
 
 /// Runs the long-lived `space-rex daemon`.
 pub fn run(opts: DaemonOptions) -> Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
+
+    // Catch SIGTERM/SIGINT so logout or `systemctl --user stop` rolls back any
+    // undoable closes from the recent grace window before exiting.
+    let term_pipe = TermPipe::install().ok();
+    if let Some(ref pipe) = term_pipe {
+        let term_fd = pipe.read_fd();
+        let term_tx = tx.clone();
+        thread::spawn(move || {
+            let mut pfd = libc::pollfd {
+                fd: term_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let ready = unsafe { libc::poll(&mut pfd, 1, -1) };
+                if ready < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return;
+                }
+                if pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                    let _ = term_tx.send(DaemonMsg::Shutdown);
+                    return;
+                }
+            }
+        });
+    }
 
     // Thread 1: subscribe to `space events` (auto-restarts if the child exits).
     let space_tx = tx.clone();
@@ -656,43 +753,71 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     });
 
     let pending_dir = pending::pending_dir();
-    let mut reconciler = Reconciler::new(opts.adopt, opts.close_on_missing, opts.close_grace);
+    let mut reconciler = Reconciler::new(opts.adopt, opts.close_on_missing, CLOSE_DEBOUNCE);
+    let mut undo_closer = UndoCloser::new(opts.socket.clone());
 
     loop {
         let now = Instant::now();
-        let timeout = reconciler
-            .next_deadline()
+        let next_deadline = [
+            reconciler.next_deadline(),
+            undo_closer.next_commit_deadline(opts.close_grace),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let timeout = next_deadline
             .map(|d| d.saturating_duration_since(now).min(TICK_MAX))
             .unwrap_or(TICK_MAX);
 
+        let mut shutdown = false;
         match rx.recv_timeout(timeout) {
             Ok(msg) => {
-                apply_msg(&mut reconciler, msg, Instant::now());
+                if apply_msg(&mut reconciler, msg, Instant::now()) {
+                    shutdown = true;
+                }
                 while let Ok(more) = rx.try_recv() {
-                    apply_msg(&mut reconciler, more, Instant::now());
+                    if apply_msg(&mut reconciler, more, Instant::now()) {
+                        shutdown = true;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => shutdown = true,
+        }
+
+        if shutdown {
+            undo_closer.rollback_recent(Instant::now(), opts.close_grace);
+            drop(term_pipe);
+            return Ok(());
         }
 
         // Loop while planning produces adoptions so multi-block bursts adopt
         // sequentially with updated space/window state.
         loop {
             let now = Instant::now();
-            let need_health = reconciler.closing.values().any(|&d| d <= now);
+            undo_closer.poll_connection();
+            let need_health =
+                reconciler.closing.values().any(|&d| d <= now) || undo_closer.has_uncommitted();
             let healthy = if need_health {
                 hyprland_alive() && !shutting_down()
             } else {
                 true
             };
+            if undo_closer.has_uncommitted() {
+                if !healthy || reconciler.restoring {
+                    undo_closer.rollback_recent(now, opts.close_grace);
+                    reconciler.clear_closing_state();
+                } else {
+                    undo_closer.commit_expired(now, opts.close_grace);
+                }
+            }
             let actions = reconciler.plan(now, &pending_dir, healthy);
             if actions.is_empty() {
                 break;
             }
             let mut adopted_any = false;
             for action in actions {
-                if execute_action(&opts, &mut reconciler, action) {
+                if execute_action(&opts, &mut reconciler, &mut undo_closer, action, now) {
                     adopted_any = true;
                 }
             }
@@ -703,17 +828,26 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     }
 }
 
-fn apply_msg(reconciler: &mut Reconciler, msg: DaemonMsg, now: Instant) {
+/// Applies one daemon message. Returns `true` if shutdown was requested.
+fn apply_msg(reconciler: &mut Reconciler, msg: DaemonMsg, now: Instant) -> bool {
     match msg {
         DaemonMsg::Space(ev) => reconciler.on_space_event(ev, now),
         DaemonMsg::Rex(ev) => reconciler.on_rex_event(ev),
         DaemonMsg::RexDisconnected => reconciler.on_rex_disconnected(),
+        DaemonMsg::Shutdown => return true,
     }
+    false
 }
 
 /// Executes one planned action. Returns `true` if an adoption succeeded (so the
 /// caller immediately plans any remaining sibling blocks).
-fn execute_action(opts: &DaemonOptions, reconciler: &mut Reconciler, action: Action) -> bool {
+fn execute_action(
+    opts: &DaemonOptions,
+    reconciler: &mut Reconciler,
+    undo_closer: &mut UndoCloser,
+    action: Action,
+    now: Instant,
+) -> bool {
     match action {
         Action::AdoptNewSpace { block } => {
             let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
@@ -834,8 +968,12 @@ fn execute_action(opts: &DaemonOptions, reconciler: &mut Reconciler, action: Act
             block_id,
             session_hint,
         } => {
-            if let Err(err) = client::close_block(&opts.socket, session_hint.as_deref(), &block_id)
-            {
+            if let Err(err) = undo_closer.close_block(
+                session_hint.as_deref(),
+                &block_id,
+                now,
+                !opts.close_grace.is_zero(),
+            ) {
                 eprintln!("space-rex: failed to close {block_id}: {err:#}");
             }
             false

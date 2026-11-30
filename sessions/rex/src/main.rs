@@ -133,7 +133,7 @@ enum Cmd {
     },
     /// Run the background companion daemon (adopt remote sessions, sync labels/moves/closes).
     Daemon {
-        /// Wait this many milliseconds after a window disappears before closing its Rex block.
+        /// Hold undoable closes eligible for rollback for this many milliseconds on logout or crash.
         #[arg(long, value_name = "MS")]
         close_grace_ms: Option<u64>,
         /// Don't auto-adopt unattached Rex blocks into Spaces.

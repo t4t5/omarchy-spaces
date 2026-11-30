@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -14,9 +14,9 @@ use crate::ws::UnixWebSocket;
 
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
-/// Rex control API revision (`session.transfer_window` requires revision 22;
-/// `api_min_revision` stays 0 for older Rex servers).
-pub const REX_API_REVISION: u32 = 22;
+/// Rex control API revision (`undoable` / `client.undo_close` requires
+/// revision 23; `api_min_revision` stays 0 for older Rex servers).
+pub const REX_API_REVISION: u32 = 23;
 
 /// Summary of one Rex session from `session.list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -470,6 +470,189 @@ pub fn close_block(socket: &Path, session_hint: Option<&str>, block_id: &str) ->
     );
     destroy_if_empty(&mut ctrl, &session_id, block_id);
     Ok(())
+}
+
+/// Persistent Rex control connection that closes blocks/sessions immediately
+/// with `undoable: true` so other Rex clients (such as Rex for iOS) update at
+/// once, while holding the connection open for the rollback grace window so
+/// `client.undo_close` can restore recent closes on logout, shutdown, or
+/// Hyprland crash/restart.
+///
+/// When idle (no uncommitted closes), no extra connection is kept open.
+pub struct UndoCloser {
+    socket: PathBuf,
+    ctrl: Option<RexControl>,
+    /// LIFO stack of undoable closes held by `ctrl`.
+    stack: Vec<Instant>,
+}
+
+impl UndoCloser {
+    pub fn new(socket: PathBuf) -> Self {
+        Self {
+            socket,
+            ctrl: None,
+            stack: Vec::new(),
+        }
+    }
+
+    pub fn has_uncommitted(&self) -> bool {
+        !self.stack.is_empty()
+    }
+
+    /// When all currently held closes will have passed `grace` and can be
+    /// committed by closing the control connection.
+    pub fn next_commit_deadline(&self, grace: Duration) -> Option<Instant> {
+        self.stack.last().map(|closed_at| *closed_at + grace)
+    }
+
+    /// Drains any unread frames (including keepalive Pings) on the persistent
+    /// connection. Drops the connection if Rex closed it.
+    pub fn poll_connection(&mut self) {
+        let alive = match self.ctrl.as_mut() {
+            Some(ctrl) => matches!(ctrl.ws.drain_nonblocking(), Ok(true)),
+            None => return,
+        };
+        if !alive {
+            if let Some(ctrl) = self.ctrl.take() {
+                ctrl.ws.close();
+            }
+            self.stack.clear();
+        }
+    }
+
+    /// Closes `block_id` immediately. Uses `undoable: true` when `undoable` is
+    /// set: for a session with other live blocks this calls `block.close`, and
+    /// for the last block in a session it calls `session.destroy` directly (so
+    /// Rex keeps the whole session undoable while hiding it from every client).
+    pub fn close_block(
+        &mut self,
+        session_hint: Option<&str>,
+        block_id: &str,
+        now: Instant,
+        undoable: bool,
+    ) -> Result<()> {
+        self.poll_connection();
+        if self.ctrl.is_none() {
+            self.ctrl = Some(RexControl::connect(&self.socket, Some(CONTROL_TIMEOUT))?);
+        }
+        let ctrl = self.ctrl.as_mut().expect("connected");
+        let found = match session_hint {
+            Some(hint) => match ctrl.call("session.attach", json!({ "session_id": hint })) {
+                Ok(view) if view_contains_block(&view, block_id) => Some((hint.to_string(), view)),
+                _ => find_block_session(ctrl, block_id, None),
+            },
+            None => find_block_session(ctrl, block_id, None),
+        };
+        let Some((session_id, view)) = found else {
+            let _ = ctrl.take_events();
+            if self.stack.is_empty()
+                && let Some(ctrl) = self.ctrl.take()
+            {
+                ctrl.ws.close();
+            }
+            return Ok(());
+        };
+
+        let has_other = view_has_other_block(&view, block_id);
+        let (method, undo_payload, plain_payload) = if has_other {
+            (
+                "block.close",
+                json!({ "session_id": session_id, "block_id": block_id, "undoable": true }),
+                json!({ "session_id": session_id, "block_id": block_id }),
+            )
+        } else {
+            (
+                "session.destroy",
+                json!({ "session_id": session_id, "undoable": true }),
+                json!({ "session_id": session_id }),
+            )
+        };
+
+        let held = if undoable {
+            match ctrl.call(method, undo_payload) {
+                Ok(_) => true,
+                Err(err) if is_protocol_error(&err) => {
+                    // Older Rex server without `undoable` support: fall back to a plain close.
+                    let _ = ctrl.call(method, plain_payload)?;
+                    false
+                }
+                Err(err) => {
+                    if let Some(ctrl) = self.ctrl.take() {
+                        ctrl.ws.close();
+                    }
+                    self.stack.clear();
+                    return Err(err);
+                }
+            }
+        } else {
+            if let Err(err) = ctrl.call(method, plain_payload) {
+                if !is_protocol_error(&err) {
+                    if let Some(ctrl) = self.ctrl.take() {
+                        ctrl.ws.close();
+                    }
+                    self.stack.clear();
+                }
+                return Err(err);
+            }
+            false
+        };
+
+        let _ = ctrl.take_events();
+        if held {
+            self.stack.push(now);
+        } else if self.stack.is_empty()
+            && let Some(ctrl) = self.ctrl.take()
+        {
+            ctrl.ws.close();
+        }
+        Ok(())
+    }
+
+    /// Commits held closes once the newest one is older than `grace` by closing
+    /// the control connection, letting Rex free the hidden blocks/sessions.
+    pub fn commit_expired(&mut self, now: Instant, grace: Duration) {
+        if self
+            .stack
+            .last()
+            .is_some_and(|closed_at| now.saturating_duration_since(*closed_at) >= grace)
+        {
+            self.stack.clear();
+            if let Some(ctrl) = self.ctrl.take() {
+                ctrl.ws.close();
+            }
+        }
+    }
+
+    /// Calls `client.undo_close` in LIFO order for every held close younger
+    /// than `grace`, then closes the control connection so any older closes are
+    /// freed while all restored blocks/sessions stay alive.
+    pub fn rollback_recent(&mut self, now: Instant, grace: Duration) -> usize {
+        let Some(mut ctrl) = self.ctrl.take() else {
+            self.stack.clear();
+            return 0;
+        };
+        let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
+        let mut undone = 0;
+        while let Some(closed_at) = self.stack.pop() {
+            if now.saturating_duration_since(closed_at) > grace {
+                break;
+            }
+            match ctrl.call("client.undo_close", json!({})) {
+                Ok(_) => {
+                    let _ = ctrl.take_events();
+                    undone += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        self.stack.clear();
+        ctrl.ws.close();
+        undone
+    }
+}
+
+fn is_protocol_error(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("Rex ")
 }
 
 /// Transfers the Rex window holding `block_id` into `dest_session_id` (creating
@@ -1329,6 +1512,186 @@ mod tests {
             connect_for_attach(&sock, Some("block:gone")),
             AttachLookup::NotFound(_)
         ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn undo_closer_closes_undoable_rolls_back_recent_and_commits_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            // Connection 1: two closes (non-last block, then last block), then rollback of only the newer one.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                server_handshake(&mut stream);
+                let _ = server_recv(&mut stream);
+                server_send(
+                    &mut stream,
+                    0x1,
+                    br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+                );
+
+                let mut seen: Vec<(String, Value)> = Vec::new();
+                loop {
+                    let (op, raw) = server_recv(&mut stream);
+                    if op == 0x8 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_slice(&raw).unwrap();
+                    let id = req["id"].as_str().unwrap().to_string();
+                    let method = req["method"].as_str().unwrap().to_string();
+                    let payload = req["payload"].clone();
+                    seen.push((method.clone(), payload.clone()));
+
+                    let resp_payload = match method.as_str() {
+                        "session.attach" => {
+                            if seen.iter().filter(|(m, _)| m == "block.close").count() == 0 {
+                                json!({
+                                    "view": {
+                                        "windows": [
+                                            {"window_id": "w1", "focused_block_id": "block:b1"},
+                                            {"window_id": "w2", "focused_block_id": "block:b2"}
+                                        ]
+                                    }
+                                })
+                            } else {
+                                json!({
+                                    "view": {
+                                        "windows": [
+                                            {"window_id": "w2", "focused_block_id": "block:b2"}
+                                        ]
+                                    }
+                                })
+                            }
+                        }
+                        "block.close" => {
+                            assert_eq!(payload["block_id"], "block:b1");
+                            assert_eq!(payload["undoable"], true);
+                            json!({})
+                        }
+                        "session.destroy" => {
+                            assert_eq!(payload["session_id"], "session:s1");
+                            assert_eq!(payload["undoable"], true);
+                            json!({})
+                        }
+                        "client.undo_close" => json!({"session_id": "session:s1"}),
+                        other => panic!("unexpected method {other}"),
+                    };
+                    server_send(
+                        &mut stream,
+                        0x1,
+                        json!({"type": "response", "id": id, "payload": resp_payload})
+                            .to_string()
+                            .as_bytes(),
+                    );
+                }
+
+                let methods: Vec<&str> = seen.iter().map(|(m, _)| m.as_str()).collect();
+                assert_eq!(
+                    methods,
+                    vec![
+                        "session.attach",
+                        "block.close",
+                        "session.attach",
+                        "session.destroy",
+                        "client.undo_close",
+                    ]
+                );
+            }
+
+            // Connection 2: older server rejecting `undoable` falls back to plain close and disconnects.
+            {
+                let (mut stream, _) = listener.accept().unwrap();
+                server_handshake(&mut stream);
+                let _ = server_recv(&mut stream);
+                server_send(
+                    &mut stream,
+                    0x1,
+                    br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+                );
+
+                let mut fallback_seen = false;
+                loop {
+                    let (op, raw) = server_recv(&mut stream);
+                    if op == 0x8 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_slice(&raw).unwrap();
+                    let id = req["id"].as_str().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let resp = match method {
+                        "session.attach" => json!({
+                            "type": "response",
+                            "id": id,
+                            "payload": {
+                                "view": {
+                                    "windows": [{"window_id": "w1", "focused_block_id": "block:old"}]
+                                }
+                            }
+                        }),
+                        "session.destroy" if req["payload"].get("undoable").is_some() => json!({
+                            "type": "response",
+                            "id": id,
+                            "error": {"code": "bad_request", "message": "unknown field undoable"}
+                        }),
+                        "session.destroy" => {
+                            fallback_seen = true;
+                            json!({"type": "response", "id": id, "payload": {}})
+                        }
+                        other => panic!("unexpected method {other}"),
+                    };
+                    server_send(&mut stream, 0x1, resp.to_string().as_bytes());
+                }
+                assert!(fallback_seen);
+            }
+        });
+
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(8);
+        let mut closer = UndoCloser::new(sock);
+
+        // Close non-last block at t0, then last block at t0 + 5s.
+        closer
+            .close_block(Some("session:s1"), "block:b1", t0, true)
+            .unwrap();
+        closer
+            .close_block(
+                Some("session:s1"),
+                "block:b2",
+                t0 + Duration::from_secs(5),
+                true,
+            )
+            .unwrap();
+        assert!(closer.has_uncommitted());
+        assert_eq!(
+            closer.next_commit_deadline(grace),
+            Some(t0 + Duration::from_secs(13))
+        );
+
+        // Not expired yet at t0 + 10s (newest close is only 5s old).
+        closer.commit_expired(t0 + Duration::from_secs(10), grace);
+        assert!(closer.has_uncommitted());
+
+        // Rollback at t0 + 10s undoes ONLY b2 (5s old <= 8s) and stops before b1 (10s old > 8s).
+        assert_eq!(
+            closer.rollback_recent(t0 + Duration::from_secs(10), grace),
+            1
+        );
+        assert!(!closer.has_uncommitted());
+
+        // Older server fallback doesn't leave an uncommitted stack entry.
+        closer
+            .close_block(
+                Some("session:s1"),
+                "block:old",
+                t0 + Duration::from_secs(11),
+                true,
+            )
+            .unwrap();
+        assert!(!closer.has_uncommitted());
+
         server.join().unwrap();
     }
 }

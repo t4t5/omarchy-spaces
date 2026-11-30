@@ -860,3 +860,288 @@ esac
         "calls:\n{calls}"
     );
 }
+
+#[test]
+fn attach_closes_block_immediately_on_child_exited_in_multi_block_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut ctrl, _) = listener.accept().unwrap();
+        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let _ = ws_recv(&mut ctrl);
+        ws_send(
+            &mut ctrl,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+
+        let mut data_stream: Option<UnixStream> = None;
+        let mut closed_block = false;
+        loop {
+            let (op, raw) = ws_recv(&mut ctrl);
+            if op == 0x8 {
+                break;
+            }
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let payload = match method {
+                "session.list" => json!({
+                    "sessions": [{"session_id": "session:s1", "label": "multi"}]
+                }),
+                "session.attach" => json!({
+                    "view": {
+                        "windows": [
+                            {"window_id": "window:w1", "focused_block_id": "block:b1"},
+                            {"window_id": "window:w2", "focused_block_id": "block:b2"}
+                        ]
+                    }
+                }),
+                "block.method" => match req["payload"]["method"].as_str().unwrap() {
+                    "format" => json!({"content": ""}),
+                    _ => json!({}),
+                },
+                "data.connect" => {
+                    ws_send(
+                        &mut ctrl,
+                        0x1,
+                        json!({"type": "response", "id": id, "payload": {"ticket": "AQIDBA"}})
+                            .to_string()
+                            .as_bytes(),
+                    );
+                    let (mut data, _) = listener.accept().unwrap();
+                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let _ = ws_recv(&mut data);
+                    let mut welcome = vec![0u8; 32];
+                    welcome[0] = 0x81;
+                    welcome[24..32].copy_from_slice(&9u64.to_le_bytes());
+                    ws_send(&mut data, 0x2, &welcome);
+                    data_stream = Some(data);
+                    continue;
+                }
+                "block.close" => {
+                    assert_eq!(req["payload"]["session_id"], "session:s1");
+                    assert_eq!(req["payload"]["block_id"], "block:b1");
+                    closed_block = true;
+                    json!({})
+                }
+                other => panic!("unexpected method {other}"),
+            };
+            ws_send(
+                &mut ctrl,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+            if method == "block.method" && req["payload"]["method"] == "format" {
+                ws_send(
+                    &mut ctrl,
+                    0x1,
+                    json!({
+                        "type": "event",
+                        "payload": {
+                            "type": "session_event",
+                            "payload": {
+                                "session_id": "session:s1",
+                                "event": {
+                                    "type": "block_event",
+                                    "payload": {
+                                        "block_id": "block:b1",
+                                        "name": "child_exited",
+                                        "payload": {"exit_code": 0}
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                );
+            }
+        }
+        drop(data_stream);
+        assert!(closed_block, "expected block.close on ProcessEnded");
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["attach", "block:b1"])
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn daemon_closes_immediately_with_undoable_and_rolls_back_on_sigterm() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+
+    // Fake Hyprland socket so `hyprland_alive()` returns true.
+    let hypr_sig = "test-sig";
+    let hypr_dir = dir.path().join("hypr").join(hypr_sig);
+    fs::create_dir_all(&hypr_dir).unwrap();
+    let hypr_sock = hypr_dir.join(".socket.sock");
+    let hypr_listener = UnixListener::bind(&hypr_sock).unwrap();
+    let _hypr_thread = thread::spawn(move || {
+        for stream in hypr_listener.incoming() {
+            let Ok(mut s) = stream else { break };
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"{\"id\":1,\"name\":\"s1:1\"}");
+        }
+    });
+
+    // Fake `space events` script: emits snapshot with block:b1, then removes it, then waits.
+    let fake_space = dir.path().join("fake-space-events");
+    fs::write(
+        &fake_space,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "events" ]; then
+  echo '{"version":1,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":false,"spaces":[{"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]}]}'
+  sleep 0.1
+  echo '{"version":1,"seq":1,"type":"space.changed","changed":["terminals"],"space":{"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[]}}'
+  sleep 30
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (closed_tx, closed_rx) = mpsc::channel::<()>();
+    let (undone_tx, undone_rx) = mpsc::channel::<()>();
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        // Connection 1: `watch_sessions`
+        let (mut watch_stream, _) = listener.accept().unwrap();
+        let watch_thread = thread::spawn(move || {
+            ws_handshake(&mut watch_stream);
+            let _ = ws_recv(&mut watch_stream);
+            ws_send(
+                &mut watch_stream,
+                0x1,
+                br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+            );
+            loop {
+                let (op, raw) = ws_recv(&mut watch_stream);
+                if op == 0x8 {
+                    break;
+                }
+                let req: Value = serde_json::from_slice(&raw).unwrap();
+                let id = req["id"].as_str().unwrap();
+                let payload = match req["method"].as_str().unwrap() {
+                    "session.attach_all" => json!({
+                        "sessions": [{"session_id": "session:s1", "label": "app"}]
+                    }),
+                    "session.view" => json!({
+                        "view": {
+                            "windows": [{"window_id": "w1", "focused_block_id": "block:b1"}]
+                        }
+                    }),
+                    "block.method" => json!({}),
+                    _ => json!({}),
+                };
+                ws_send(
+                    &mut watch_stream,
+                    0x1,
+                    json!({"type": "response", "id": id, "payload": payload})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+        });
+
+        // Connection 2: `UndoCloser`
+        let (mut close_stream, _) = listener.accept().unwrap();
+        ws_handshake(&mut close_stream);
+        let _ = ws_recv(&mut close_stream);
+        ws_send(
+            &mut close_stream,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        loop {
+            let (op, raw) = ws_recv(&mut close_stream);
+            if op == 0x8 {
+                break;
+            }
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let payload = match method {
+                "session.attach" => json!({
+                    "view": {
+                        "windows": [{"window_id": "w1", "focused_block_id": "block:b1"}]
+                    }
+                }),
+                "session.destroy" => {
+                    assert_eq!(req["payload"]["session_id"], "session:s1");
+                    assert_eq!(req["payload"]["undoable"], true);
+                    let _ = closed_tx.send(());
+                    json!({})
+                }
+                "client.undo_close" => {
+                    let _ = undone_tx.send(());
+                    json!({"session_id": "session:s1"})
+                }
+                other => panic!("unexpected UndoCloser method {other}"),
+            };
+            ws_send(
+                &mut close_stream,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        drop(watch_thread);
+    });
+
+    let mut child = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["daemon", "--close-grace-ms", "8000"])
+        .env("SPACES_BIN", &fake_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("HYPRLAND_INSTANCE_SIGNATURE", hypr_sig)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Must close immediately (~150ms debounce), NOT wait 8 seconds!
+    closed_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("daemon should issue undoable close immediately");
+
+    // Send SIGTERM within the 8-second rollback grace -> must call client.undo_close and exit 0.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    undone_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("daemon should call client.undo_close on SIGTERM within grace window");
+
+    let status = child.wait().unwrap();
+    assert!(
+        status.success(),
+        "daemon should exit cleanly on SIGTERM: {status:?}"
+    );
+    server.join().unwrap();
+}

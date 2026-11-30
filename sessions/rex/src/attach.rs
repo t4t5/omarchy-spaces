@@ -486,8 +486,13 @@ pub fn run(opts: AttachOptions) -> Result<()> {
                         );
                         destroy_if_empty(&mut ctrl, &session_id, &block_id);
                     }
-                    ExitReason::ProcessEnded => {
-                        destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                    ExitReason::ProcessEnded
+                        if !destroy_if_empty(&mut ctrl, &session_id, &block_id) =>
+                    {
+                        let _ = ctrl.call(
+                            "block.close",
+                            json!({ "session_id": session_id, "block_id": block_id }),
+                        );
                     }
                     _ => {}
                 }

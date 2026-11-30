@@ -248,6 +248,40 @@ impl UnixWebSocket {
         }
     }
 
+    /// Drains any buffered or currently readable frames without blocking,
+    /// answering WebSocket Pings along the way. Returns `Ok(false)` if the
+    /// peer sent a Close frame, or `Err` if the socket dropped.
+    pub fn drain_nonblocking(&mut self) -> io::Result<bool> {
+        loop {
+            while let Some((op, _)) = self.try_pop_frame()? {
+                if op == 0x8 {
+                    return Ok(false);
+                }
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ready < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ready == 0 {
+                return Ok(true);
+            }
+            if pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                self.read_more()?;
+            } else {
+                return Ok(true);
+            }
+        }
+    }
+
     pub fn close(mut self) {
         let _ = self.send_frame(0x8, &[]);
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
