@@ -144,6 +144,12 @@ pub fn open_terminal(
     serde_json::from_str(&out).context("parsing `space terminal --json`")
 }
 
+/// Names space `space`; an empty `name` has it called after its folder again.
+pub fn rename_space(space: &str, name: &str) -> Result<()> {
+    let _ = run_space(&["rename", "--", space, name])?;
+    Ok(())
+}
+
 /// Names tab `tab` (an id such as `s1:2`); an empty `name` unnames it.
 pub fn rename_tab(tab: &str, name: &str) -> Result<()> {
     let _ = run_space(&["tab", "rename", "--", tab, name])?;
