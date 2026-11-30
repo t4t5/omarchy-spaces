@@ -7,8 +7,8 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
 
 use crate::paths;
 
@@ -19,12 +19,31 @@ type Unknown = BTreeMap<String, IgnoredAny>;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Custom command argv `space shell` runs in place of `$SHELL` (for
+    /// companions like `["space-rex", "shell"]`, multiplexers, or another
+    /// shell). Ignored by `--exec` and agent conversation restores.
+    #[serde(deserialize_with = "deserialize_shell")]
+    pub shell: Option<Vec<String>>,
     /// What comes back after a restart (`space restore`).
     pub restore: Restore,
     /// The sounds when an agent needs you (`sound.rs`).
     pub sounds: Sounds,
     #[serde(flatten)]
     unknown: Unknown,
+}
+
+fn deserialize_shell<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    let argv: Option<Vec<String>> = Option::deserialize(deserializer)?;
+    if let Some(ref argv) = argv
+        && argv.first().is_none_or(|arg| arg.trim().is_empty())
+    {
+        return Err(serde::de::Error::custom(
+            "shell must be a non-empty command array (e.g. [\"space-rex\", \"shell\"])",
+        ));
+    }
+    Ok(argv)
 }
 
 /// `[restore]`: whether the plugin restores on start, and what comes back.
@@ -131,6 +150,18 @@ mod tests {
         let restore = config.restore;
         assert!(restore.auto && restore.agents && restore.browsers);
         assert!(!config.sounds.enabled, "no new noises unless you ask");
+    }
+
+    #[test]
+    fn reads_shell_command() {
+        let config = read("shell = [\"space-rex\", \"shell\", \"--auto\"]\n").unwrap();
+        assert_eq!(
+            config.shell,
+            Some(vec!["space-rex".into(), "shell".into(), "--auto".into()])
+        );
+        assert!(read("shell = []\n").is_err());
+        assert!(read("shell = [\"\"]\n").is_err());
+        assert!(read("shell = \"space-rex\"\n").is_err());
     }
 
     #[test]

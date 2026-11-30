@@ -5814,3 +5814,61 @@ fn events_reports_restoring_at_login_before_auto_restore_starts() {
     drop(stream_off);
     drop(watch_off);
 }
+
+#[test]
+fn shell_runs_configured_command_and_falls_back_when_missing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    let custom = env.home().join("my-shell");
+    fs::write(
+        &custom,
+        "#!/bin/sh\nprintf 'CUSTOM:%s:%s:%s\n' \"$1\" \"${SPACE_ID:-}\" \"${SPACES_RUN:-}\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&custom, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fallback = env.home().join("fallback-shell");
+    fs::write(&fallback, "#!/bin/sh\necho FALLBACK\n").unwrap();
+    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Configured `shell` runs in place of `$SHELL` and preserves `SPACE_ID` + `SPACES_RUN`.
+    env.write_config(&format!("shell = [\"{}\", \"--flag\"]\n", custom.display()));
+    let out = env
+        .command(&["shell"])
+        .env("SHELL", &fallback)
+        .env("SPACE_ID", "s7")
+        .env("SPACES_RUN", r#"["claude"]"#)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "CUSTOM:--flag:s7:[\"claude\"]\n"
+    );
+
+    // 2. `space shell --exec` bypasses `config.shell`.
+    let out = env
+        .command(&["shell", "--exec"])
+        .env("SHELL", &fallback)
+        .env("SPACES_RUN", r#"["/bin/echo","DIRECT"]"#)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "DIRECT\n");
+
+    // 3. Missing configured shell warns and falls back to `$SHELL` instead of failing.
+    env.write_config("shell = [\"definitely-missing-companion-binary\"]\n");
+    let out = env
+        .command(&["shell"])
+        .env("SHELL", &fallback)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "FALLBACK\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("falling back to $SHELL"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

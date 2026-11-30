@@ -25,16 +25,14 @@ rex-install:
     fi
     cat <<'EOF'
 
-    To open Rex terminals from your keys, add one of these inside your
-    omarchy-spaces block in ~/.config/hypr/bindings.lua (then run `hyprctl reload`):
+    To use Rex from your normal `space` keybindings and the bar/sidebar `+` buttons
+    (no bindings.lua changes needed), add one line to ~/.config/omarchy-spaces/config.toml:
 
-      -- Option 1: Rex everywhere (falls back to local if Rex is down)
-      o.rebind("SUPER + RETURN", "Terminal", "space-rex terminal --fallback-local")
-      o.rebind("SUPER + N", "New space", "space-rex new --fallback-local")
+      # Option 1: Rex everywhere (falls back to $SHELL if Rex is offline)
+      shell = ["space-rex", "shell"]
 
-      -- Option 2: Rex inside Rex spaces, local elsewhere
-      o.rebind("SUPER + RETURN", "Terminal", "space-rex terminal --auto")
-      o.rebind("SUPER + SHIFT + N", "New Rex space", "space-rex new --fallback-local")
+      # Option 2: Rex inside Rex spaces, local $SHELL elsewhere
+      # shell = ["space-rex", "shell", "--auto"]
     EOF
 
 # Stop and remove space-rex and its user service
@@ -45,7 +43,7 @@ rex-uninstall:
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
     systemctl --user daemon-reload 2>/dev/null || true
     cargo uninstall space-rex 2>/dev/null || true
-    echo "Removed space-rex and space-rex.service. Remove any space-rex bindings you added in ~/.config/hypr/bindings.lua."
+    echo "Removed space-rex and space-rex.service. Remove any `shell = [\"space-rex\", ...]` line from ~/.config/omarchy-spaces/config.toml if you added one."
 
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:

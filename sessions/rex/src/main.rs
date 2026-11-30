@@ -36,6 +36,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Run inside `space shell` (via `shell = ["space-rex", "shell"]` in config.toml):
+    /// creates or joins the space's Rex session and attaches in-place, falling back to `$SHELL`.
+    Shell {
+        /// Use Rex only when the space is already Rex-backed; otherwise `exec $SHELL`.
+        #[arg(long)]
+        auto: bool,
+    },
     /// Open a new Spaces space backed by a new Rex session.
     New {
         /// Working directory for the new Rex shell (defaults to current directory).
@@ -144,6 +151,11 @@ fn main() -> ExitCode {
     let socket = client::discover_socket(explicit_socket.as_deref());
 
     let result = match cli.command {
+        Cmd::Shell { auto } => commands::shell(commands::ShellArgs {
+            socket,
+            explicit_socket,
+            auto,
+        }),
         Cmd::New {
             dir,
             name,

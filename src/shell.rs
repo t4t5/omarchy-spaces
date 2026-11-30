@@ -6,13 +6,15 @@
 //! directly inside the transparent PTY proxy and exits when the command
 //! finishes.
 
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
 use crate::agent;
+use crate::config::Config;
 use crate::paths;
 use crate::pty;
 use crate::terminal::shell_quote;
@@ -125,9 +127,54 @@ fn build_command(shell: &str, run: Option<Vec<String>>, resume: Option<String>) 
     command
 }
 
+/// Resolves a configured `shell` program (`config.toml`): expands `~/`, checks
+/// next to the running `space` executable first for bare names, then searches
+/// `PATH`. Returns `None` when the program doesn't exist so `space shell` can
+/// fall back to `$SHELL` instead of closing the terminal.
+fn resolve_configured_shell(program: &str) -> Option<PathBuf> {
+    let expanded = if let Some(rest) = program.strip_prefix("~/") {
+        paths::home().join(rest)
+    } else {
+        PathBuf::from(program)
+    };
+    if program.contains('/') {
+        return is_executable_file(&expanded).then_some(expanded);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join(program);
+        if is_executable_file(&sibling) {
+            return Some(sibling);
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(program))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Builds a `Command` for a custom `config.toml` `shell = [...]` hook.
+/// Preserves `SPACES_RUN` when `has_run` is true so companion wrappers can run
+/// commands passed via `space new -- <cmd>` inside their session.
+fn build_configured_shell_command(program: &Path, args: &[String], has_run: bool) -> Command {
+    let mut command = Command::new(program);
+    command.args(args).env_remove(RESUME).env_remove(RESTORE);
+    if !has_run {
+        command.env_remove(RUN);
+    }
+    command
+}
+
 /// Your login shell (or first what `RUN` or `RESUME` says, or directly `RUN`
-/// when `exec` is set), wrapped in a transparent PTY proxy when attached to a
-/// terminal so OSC 7501 works in every terminal emulator.
+/// when `exec` is set, or `config.toml`'s `shell` hook when configured),
+/// wrapped in a transparent PTY proxy when attached to a terminal so OSC 7501
+/// works in every terminal emulator.
 pub fn shell(exec: bool) -> Result<()> {
     let mut exit_guard = RestoreExitGuard::from_env();
     let run = std::env::var(RUN).ok().and_then(|raw| parse_run(&raw));
@@ -144,11 +191,33 @@ pub fn shell(exec: bool) -> Result<()> {
         } else {
             None
         };
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/sh".into());
-        build_command(&shell, run, resume)
+        let configured = if resume.is_none() {
+            Config::load_or_default().shell.and_then(|argv| {
+                let program = &argv[0];
+                match resolve_configured_shell(program) {
+                    Some(resolved) => Some(build_configured_shell_command(
+                        &resolved,
+                        &argv[1..],
+                        run.is_some(),
+                    )),
+                    None => {
+                        eprintln!(
+                            "space: warning: configured shell '{program}' not found; falling back to $SHELL"
+                        );
+                        None
+                    }
+                }
+            })
+        } else {
+            None
+        };
+        configured.unwrap_or_else(|| {
+            let shell = std::env::var("SHELL")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/bin/sh".into());
+            build_command(&shell, run, resume)
+        })
     };
     if pty::should_proxy() {
         let status = pty::run(command)?;

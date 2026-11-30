@@ -646,3 +646,217 @@ esac
         "calls:\n{calls}"
     );
 }
+
+#[test]
+fn shell_subcommand_creates_rex_session_attaches_and_falls_back_to_local_shell() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let log = dir.path().join("space.log");
+    let fallback_shell = dir.path().join("fallback-shell");
+    fs::write(&fallback_shell, "#!/bin/sh\necho LOCAL-SHELL\n").unwrap();
+    fs::set_permissions(&fallback_shell, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_space = dir.path().join("fake-space-shell");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> {}
+case "${{1:-}}" in
+  ls)
+    cat <<'EOF'
+{{"version":1,"monitors":[],"spaces":[
+  {{"id":"s1","label":"local","named":true,"meta":{{}},"active":true,"terminals":[]}}
+]}}
+EOF
+    ;;
+  meta)
+    exit 0
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log.display()
+    );
+    fs::write(&fake_space, script).unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. `--auto` in an unlinked space execs `$SHELL` without touching Rex.
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["shell", "--auto"])
+        .env("SPACES_BIN", &fake_space)
+        .env("SPACE_ID", "s1")
+        .env("SHELL", &fallback_shell)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "LOCAL-SHELL\n");
+
+    // 2. When Rex is offline, `space-rex shell` warns and falls back to `$SHELL`.
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .arg("shell")
+        .env("SPACES_BIN", &fake_space)
+        .env("SPACE_ID", "s1")
+        .env("SHELL", &fallback_shell)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "LOCAL-SHELL\n");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("starting local shell"));
+
+    // 3. When Rex is online, `space-rex shell` creates a session, sets `rex.session`,
+    //    and attaches in-place.
+    fs::write(&log, "").unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        // Connection 1: `create_session`
+        {
+            let (mut ctrl, _) = listener.accept().unwrap();
+            assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+            let _ = ws_recv(&mut ctrl);
+            ws_send(
+                &mut ctrl,
+                0x1,
+                br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+            );
+            let (_, raw) = ws_recv(&mut ctrl);
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["method"], "session.create");
+            assert_eq!(req["payload"]["label"], "local");
+            ws_send(
+                &mut ctrl,
+                0x1,
+                json!({
+                    "type": "response",
+                    "id": req["id"],
+                    "payload": {
+                        "session_id": "session:s9",
+                        "initial_windows": [{"window_id": "window:w9", "block_ids": ["block:b9"]}]
+                    }
+                })
+                .to_string()
+                .as_bytes(),
+            );
+        }
+
+        // Connection 2: `attach::run`
+        let (mut ctrl, _) = listener.accept().unwrap();
+        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let _ = ws_recv(&mut ctrl);
+        ws_send(
+            &mut ctrl,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        let mut data_stream: Option<UnixStream> = None;
+        loop {
+            let (op, raw) = ws_recv(&mut ctrl);
+            if op == 0x8 {
+                break;
+            }
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let payload = match method {
+                "session.list" => {
+                    json!({"sessions": [{"session_id": "session:s9", "label": "local"}]})
+                }
+                "session.attach" => {
+                    json!({"view": {"windows": [{"window_id": "window:w9", "focused_block_id": "block:b9"}]}})
+                }
+                "block.method" => match req["payload"]["method"].as_str().unwrap() {
+                    "format" => json!({"content": "REX-SHELL-OK"}),
+                    _ => json!({}),
+                },
+                "data.connect" => {
+                    ws_send(
+                        &mut ctrl,
+                        0x1,
+                        json!({"type": "response", "id": id, "payload": {"ticket": "AQIDBA"}})
+                            .to_string()
+                            .as_bytes(),
+                    );
+                    let (mut data, _) = listener.accept().unwrap();
+                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let _ = ws_recv(&mut data);
+                    let mut welcome = vec![0u8; 32];
+                    welcome[0] = 0x81;
+                    welcome[24..32].copy_from_slice(&7u64.to_le_bytes());
+                    ws_send(&mut data, 0x2, &welcome);
+                    data_stream = Some(data);
+                    continue;
+                }
+                "session.destroy" => json!({}),
+                other => panic!("unexpected method {other}"),
+            };
+            ws_send(
+                &mut ctrl,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+            if method == "block.method" && req["payload"]["method"] == "format" {
+                ws_send(
+                    &mut ctrl,
+                    0x1,
+                    json!({
+                        "type": "event",
+                        "payload": {
+                            "type": "session_event",
+                            "payload": {
+                                "session_id": "session:s9",
+                                "event": {
+                                    "type": "block_event",
+                                    "payload": {
+                                        "block_id": "block:b9",
+                                        "name": "child_exited",
+                                        "payload": {"exit_code": 0}
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                );
+            }
+        }
+        drop(data_stream);
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .arg("shell")
+        .env("SPACES_BIN", &fake_space)
+        .env("SPACE_ID", "s1")
+        .env("SHELL", &fallback_shell)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    assert!(String::from_utf8_lossy(&out.stdout).contains("REX-SHELL-OK"));
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        calls
+            .lines()
+            .any(|l| l == "meta set -s s1 rex.session session:s9"),
+        "calls:\n{calls}"
+    );
+}

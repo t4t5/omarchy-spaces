@@ -7,15 +7,27 @@
 
 use std::env;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use space_session::attached_dir;
 
-use crate::attach::restore_argv;
+use crate::attach::{self, AttachOptions, restore_argv};
 use crate::client;
 use crate::pending;
 use crate::spaces::{self, REX_SESSION_META_KEY, SpaceInfo};
+
+const SPACES_RUN_ENV: &str = "SPACES_RUN";
+const SPACE_ID_ENV: &str = "SPACE_ID";
+
+pub struct ShellArgs {
+    pub socket: PathBuf,
+    pub explicit_socket: Option<PathBuf>,
+    pub auto: bool,
+}
 
 pub struct NewSpaceArgs {
     pub socket: PathBuf,
@@ -64,6 +76,123 @@ struct OpenedOutput {
     rex_session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rex_block: Option<String>,
+}
+
+/// `space-rex shell [--auto]`: invoked by `space shell` via `config.toml`'s
+/// `shell = ["space-rex", "shell"]` hook inside an already-opened terminal.
+///
+/// Creates or joins the current space's Rex session, tags `rex.session` in
+/// `space meta`, and attaches in-place. Falls back directly to `exec $SHELL`
+/// if `--auto` is set in a non-Rex space or if Rex isn't reachable.
+pub fn shell(args: ShellArgs) -> Result<()> {
+    let space_id = env::var(SPACE_ID_ENV).ok().filter(|s| !s.is_empty());
+    let run = env::var(SPACES_RUN_ENV)
+        .ok()
+        .and_then(|raw| parse_spaces_run(&raw))
+        .unwrap_or_default();
+    let dir = env::current_dir()
+        .or_else(|_| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .context("HOME not set")
+        })
+        .unwrap_or_else(|_| PathBuf::from("/"));
+
+    let space_info = space_id.as_deref().and_then(|id| {
+        spaces::ls()
+            .ok()
+            .and_then(|list| list.spaces.into_iter().find(|s| s.id == id))
+    });
+
+    if args.auto && !space_info.as_ref().is_some_and(SpaceInfo::has_rex) {
+        return exec_local_shell(&run);
+    }
+
+    let mut rex_env: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref sid) = space_id {
+        rex_env.push((SPACE_ID_ENV, sid.as_str()));
+    }
+
+    let opened = open_block_for_shell(&args.socket, space_info.as_ref(), &dir, &run, &rex_env);
+    let (session_id, block_id, created_session) = match opened {
+        Ok(ids) => ids,
+        Err(err) => {
+            eprintln!("space-rex: warning: {err:#}; starting local shell instead");
+            return exec_local_shell(&run);
+        }
+    };
+
+    pending::mark(&pending::pending_dir(), &block_id);
+    if created_session && let Some(ref sid) = space_id {
+        let _ = spaces::set_meta(sid, REX_SESSION_META_KEY, &session_id);
+    }
+
+    attach::run(AttachOptions {
+        socket: args.socket,
+        explicit_socket: args.explicit_socket,
+        state_dir: attached_dir(),
+        target: Some(block_id),
+        close_on_hangup: false,
+        reconnect: true,
+    })
+}
+
+fn open_block_for_shell(
+    socket: &Path,
+    space: Option<&SpaceInfo>,
+    dir: &Path,
+    command: &[String],
+    env_pairs: &[(&str, &str)],
+) -> Result<(String, String, bool)> {
+    if let Some(session_id) = space.and_then(SpaceInfo::rex_session)
+        && let Ok(block_id) =
+            client::new_window(socket, session_id, None, Some(dir), command, env_pairs)
+    {
+        return Ok((session_id.to_string(), block_id, false));
+    }
+    let label = space
+        .filter(|s| s.named && !s.label.is_empty())
+        .map(|s| s.label.as_str())
+        .or_else(|| {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+        });
+    let (session_id, block_id) =
+        client::create_session(socket, label, Some(dir), command, env_pairs)?;
+    Ok((session_id, block_id, true))
+}
+
+fn parse_spaces_run(raw: &str) -> Option<Vec<String>> {
+    let argv: Vec<String> = serde_json::from_str(raw).ok()?;
+    if argv.first().is_none_or(|arg| arg.is_empty()) {
+        return None;
+    }
+    Some(argv)
+}
+
+fn exec_local_shell(run: &[String]) -> Result<()> {
+    let shell = env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let shell_name = shell.rsplit('/').next().unwrap_or("sh");
+    let mut command = Command::new(&shell);
+    command.env_remove(SPACES_RUN_ENV);
+    if !run.is_empty() {
+        if shell_name == "fish" {
+            command
+                .args(["-i", "-c", "$argv[2..]; exec $argv[1]", "--", &shell])
+                .args(run);
+        } else {
+            command
+                .args(["-i", "-c", "\"$@\"; exec \"$0\"", &shell])
+                .args(run);
+        }
+    } else {
+        command.arg0(format!("-{shell_name}"));
+    }
+    Err(command.exec()).context("can't start local shell")
 }
 
 pub fn new_space(args: NewSpaceArgs) -> Result<()> {
