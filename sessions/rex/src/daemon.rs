@@ -43,7 +43,11 @@ use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
 const CLOSE_DEBOUNCE: Duration = Duration::from_millis(150);
-const NEW_BLOCK_GRACE: Duration = Duration::from_secs(2);
+/// How long a newly announced block is left alone before it can be adopted.
+/// `space-rex shell` claims its block in a report file as soon as Rex returns
+/// it, so this only has to cover Rex announcing the block to the daemon
+/// slightly before the shell writes that file.
+const NEW_BLOCK_GRACE: Duration = Duration::from_millis(300);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
 const TRANSFER_COOLDOWN: Duration = Duration::from_secs(5);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
@@ -150,7 +154,7 @@ struct Reconciler {
     /// Live Rex blocks announced by Rex (`block_id -> LiveBlock`).
     rex_blocks: HashMap<String, LiveBlock>,
     /// When each Rex block was first observed by the daemon (ignored for
-    /// `new_block_grace` so `space-rex shell` finishes attaching first).
+    /// `new_block_grace` so `space-rex shell` can claim it first).
     first_seen: HashMap<String, Instant>,
 
     /// Blocks we adopted recently whose windows haven't shown up in
@@ -1395,10 +1399,7 @@ mod tests {
         rec.on_rex_event(RexEvent::Ready, t0);
 
         // Within `NEW_BLOCK_GRACE`, newly seen blocks are ignored.
-        assert!(
-            rec.plan(t0 + Duration::from_secs(1), &live, true)
-                .is_empty()
-        );
+        assert!(rec.plan(t0 + NEW_BLOCK_GRACE / 2, &live, true).is_empty());
 
         // After `NEW_BLOCK_GRACE`, first block creates a new space.
         assert_eq!(

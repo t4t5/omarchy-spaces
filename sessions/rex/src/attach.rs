@@ -98,6 +98,37 @@ pub fn restore_argv(block_id: &str, explicit_socket: Option<&Path>) -> Vec<Strin
     argv
 }
 
+/// The first report a process attaching `block_id` writes: which block its
+/// window shows, and how to bring it back.
+fn claim_report(
+    pid: u32,
+    started: &str,
+    block_id: &str,
+    explicit_socket: Option<&Path>,
+) -> WindowReport {
+    let mut report = WindowReport::new(pid, started.to_string());
+    report.session = Some(Handle {
+        provider: "rex".into(),
+        token: block_id.to_string(),
+    });
+    report.restore = Some(restore_argv(block_id, explicit_socket));
+    report
+}
+
+/// Writes this process's `windows/<pid>.json` claiming `block_id`, before
+/// `run` would. `space-rex shell` calls it the moment Rex returns a new
+/// block, so the daemon sees the block already has a window and doesn't
+/// adopt it into a second one. `run` takes the file over (same pid) and
+/// removes it when it ends.
+pub fn claim_block(state_dir: &Path, block_id: &str, explicit_socket: Option<&Path>) {
+    let pid = std::process::id();
+    let started = process_started(pid).unwrap_or_default();
+    let _ = write_window_report(
+        &state_dir.join(format!("{pid}.json")),
+        &claim_report(pid, &started, block_id, explicit_socket),
+    );
+}
+
 /// Runs `space-rex attach`.
 pub fn run(opts: AttachOptions) -> Result<()> {
     let hup = HupPipe::install().context("can't install hangup handler")?;
@@ -125,13 +156,10 @@ pub fn run(opts: AttachOptions) -> Result<()> {
     let mut osc7577_reported = false;
     if let Some(ref block_id) = explicit_block {
         let argv = restore_argv(block_id, opts.explicit_socket.as_deref());
-        let mut initial = WindowReport::new(pid, started.clone());
-        initial.session = Some(Handle {
-            provider: "rex".into(),
-            token: block_id.clone(),
-        });
-        initial.restore = Some(argv.clone());
-        let _ = write_window_report(&state_path, &initial);
+        let _ = write_window_report(
+            &state_path,
+            &claim_report(pid, &started, block_id, opts.explicit_socket.as_deref()),
+        );
         if let Some(ref token) = osc7577_token {
             emit_osc_7577_report(pid, &argv, token);
             osc7577_reported = true;

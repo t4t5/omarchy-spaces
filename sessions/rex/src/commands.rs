@@ -80,6 +80,12 @@ pub fn shell(args: ShellArgs) -> Result<()> {
         }
     };
 
+    // Claim the block first, before anything slower (`space meta set` runs a
+    // process): `space-rex daemon` adopts new blocks nobody has claimed after
+    // a short grace, and would open this one a second window.
+    let state_dir = windows_dir();
+    attach::claim_block(&state_dir, &block_id, args.explicit_socket.as_deref());
+
     if created_session && let Some(ref sid) = space_id {
         let _ = spaces::set_meta(sid, REX_SESSION_META_KEY, &session_id);
     }
@@ -87,7 +93,7 @@ pub fn shell(args: ShellArgs) -> Result<()> {
     attach::run(AttachOptions {
         socket: args.socket,
         explicit_socket: args.explicit_socket,
-        state_dir: windows_dir(),
+        state_dir,
         target: Some(block_id),
         session_hint: Some(session_id),
         close_on_hangup: false,

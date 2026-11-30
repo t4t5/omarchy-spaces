@@ -147,7 +147,7 @@ Extract them while writing the second companion, not before.
 
 **Whether a block is on screen.** The daemon decides this from live report files: a block is on screen while some `attached/*.json` with a valid pid and start time has it as its `session`. It uses that test both before closing a block and before adopting one.
 - **Fixes a real bug:** `space ls` and `space events` skip windows on special workspaces (`src/live.rs:412`). So moving a Rex window to the scratchpad closes its block after the 150 ms debounce. When the window comes back, `attach` finds its block gone and exits.
-- **Ignore new blocks briefly.** The daemon also ignores blocks it first saw less than about 2 seconds ago. That covers a block `space-rex shell` is still opening, because `attach` writes its report before connecting.
+- **Ignore new blocks briefly.** `space-rex shell` writes its report claiming a block as soon as Rex returns it, before anything else. The daemon ignores blocks it first saw less than about 300 ms ago, which covers Rex announcing a block slightly before the shell's report lands, so blocks opened on other devices still appear almost at once.
 - **Delete `pending.rs`,** which these two replace.
 
 **Adoption scope.** By default, adopt only into sessions linked with `rex.session`. Make "new sessions from other devices become spaces" opt-in.

@@ -484,6 +484,9 @@ case "${{1:-}}" in
 EOF
     ;;
   meta)
+    if grep -qs '"token":"block:b9"' "${{XDG_RUNTIME_DIR:-/nonexistent}}"/omarchy-spaces/windows/*.json; then
+      echo claimed >> {}
+    fi
     exit 0
     ;;
   *)
@@ -492,6 +495,7 @@ EOF
     ;;
 esac
 "#,
+        log.display(),
         log.display()
     );
     fs::write(&fake_space, script).unwrap();
@@ -657,6 +661,14 @@ esac
         calls
             .lines()
             .any(|l| l == "meta set -s s1 rex.session session:s9"),
+        "calls:\n{calls}"
+    );
+    // The window report claims the new block before `space meta set` runs,
+    // so `space-rex daemon` never adopts it into a second window.
+    let meta_at = calls.lines().position(|l| l.starts_with("meta set"));
+    assert_eq!(
+        calls.lines().nth(meta_at.unwrap() + 1),
+        Some("claimed"),
         "calls:\n{calls}"
     );
 }
