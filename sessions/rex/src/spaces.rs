@@ -144,6 +144,12 @@ pub fn open_terminal(
     serde_json::from_str(&out).context("parsing `space terminal --json`")
 }
 
+/// Names tab `tab` (an id such as `s1:2`); an empty `name` unnames it.
+pub fn rename_tab(tab: &str, name: &str) -> Result<()> {
+    let _ = run_space(&["tab", "rename", "--", tab, name])?;
+    Ok(())
+}
+
 pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {
     let _ = run_space(&["meta", "set", "-s", space, key, value])?;
     Ok(())

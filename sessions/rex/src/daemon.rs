@@ -13,6 +13,10 @@
 //!   linked Rex session (`session.set_label`), and named tabs' labels to the
 //!   Rex windows on them (`session.set_window_label`), which the Rex apps show
 //!   as tabs. Unnamed tabs leave their Rex windows' labels alone.
+//! - **Rex -> Spaces (tab names):** a Rex window renamed in Rex (such as with
+//!   "Rename tab" in the Rex apps) names the Spaces tab its blocks are on
+//!   (`space tab rename`), and clearing the label unnames it. Rex's echoes of
+//!   labels the daemon set itself are told apart and ignored.
 //! - **Spaces -> Rex (move sync):** transfers a Rex window when its Spaces
 //!   window moves to another space (`session.transfer_window`).
 //! - **Spaces -> Rex (instant undoable close):** when a previously attached Rex
@@ -25,7 +29,7 @@
 //!   `SIGTERM`/`SIGINT` within that window, the daemon calls `client.undo_close`
 //!   so live sessions survive logouts and compositor restarts.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -51,6 +55,12 @@ const NEW_BLOCK_GRACE: Duration = Duration::from_millis(300);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
 const TRANSFER_COOLDOWN: Duration = Duration::from_secs(5);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
+/// How long a Rex window label the daemon set is expected back as Rex's
+/// `window_label_changed` echo, rather than taken for a rename made in Rex.
+const LABEL_ECHO_TTL: Duration = Duration::from_secs(5);
+/// How long a tab renamed in Rex has to show its new name in `space events`
+/// before Spaces' name is pushed back to Rex.
+const TAB_RENAME_TTL: Duration = Duration::from_secs(5);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(15);
 const TICK_MAX: Duration = Duration::from_millis(500);
@@ -122,6 +132,12 @@ enum Action {
         window_id: String,
         label: String,
     },
+    /// Names a Spaces tab after a rename made in Rex (an empty `label`
+    /// unnames it).
+    RenameTab {
+        tab_id: String,
+        label: String,
+    },
     TransferBlock {
         block_id: String,
         dest_space_id: String,
@@ -180,8 +196,24 @@ struct Reconciler {
     synced_labels: HashMap<String, String>,
     /// Last label pushed to each Rex window (`window_id -> label`).
     synced_window_labels: HashMap<String, String>,
+    /// Labels we set on each Rex window whose `window_label_changed` echo
+    /// hasn't arrived yet (`window_id -> [(label, until)]`).
+    window_label_echoes: HashMap<String, Vec<(String, Instant)>>,
+    /// Rex windows renamed in Rex, whose Spaces tab is to follow
+    /// (`window_id -> TabRename`).
+    tab_renames: HashMap<String, TabRename>,
     /// Rex sessions whose `rex.session` meta we already asked Spaces to set.
     meta_pushed: HashMap<String, String>,
+}
+
+/// A Rex window renamed in Rex, waiting for its Spaces tab to follow.
+#[derive(Debug)]
+struct TabRename {
+    /// The new name, or `None` when the label was cleared.
+    label: Option<String>,
+    /// Whether `Action::RenameTab` was planned for it.
+    issued: bool,
+    until: Instant,
 }
 
 impl Reconciler {
@@ -213,6 +245,8 @@ impl Reconciler {
             transfer_cooldown: HashMap::new(),
             synced_labels: HashMap::new(),
             synced_window_labels: HashMap::new(),
+            window_label_echoes: HashMap::new(),
+            tab_renames: HashMap::new(),
             meta_pushed: HashMap::new(),
         }
     }
@@ -329,6 +363,20 @@ impl Reconciler {
                         block.window_label = label.clone();
                     }
                 }
+                let echo = label
+                    .as_deref()
+                    .is_some_and(|l| self.take_label_echo(&window_id, l, now));
+                if !echo {
+                    // Renamed in Rex (such as "Rename tab" in the Rex apps).
+                    self.tab_renames.insert(
+                        window_id.clone(),
+                        TabRename {
+                            label: label.clone(),
+                            issued: false,
+                            until: now + TAB_RENAME_TTL,
+                        },
+                    );
+                }
                 if let Some(label) = label {
                     self.synced_window_labels.insert(window_id, label);
                 } else {
@@ -349,6 +397,55 @@ impl Reconciler {
         self.closed_in_flight.clear();
         self.mismatch_since.clear();
         self.transfer_cooldown.clear();
+        self.window_label_echoes.clear();
+        self.tab_renames.clear();
+    }
+
+    /// Whether `label` on `window_id` is Rex echoing a label we set, rather
+    /// than a rename made in Rex. Consumes that echo and any older ones.
+    fn take_label_echo(&mut self, window_id: &str, label: &str, now: Instant) -> bool {
+        let Some(pending) = self.window_label_echoes.get_mut(window_id) else {
+            return false;
+        };
+        pending.retain(|(_, until)| *until > now);
+        let found = pending.iter().position(|(l, _)| l == label);
+        if let Some(i) = found {
+            pending.drain(..=i);
+        }
+        if pending.is_empty() {
+            self.window_label_echoes.remove(window_id);
+        }
+        found.is_some()
+    }
+
+    /// The Spaces tabs (`(space_id, tab_id)`) showing blocks of Rex window
+    /// `window_id`.
+    fn tabs_of_rex_window(&self, window_id: &str) -> BTreeSet<(String, String)> {
+        let mut tabs = BTreeSet::new();
+        for space in self.spaces.values() {
+            let rex_windows = space
+                .windows
+                .iter()
+                .map(|w| (w.tab.as_deref(), w.session.as_ref()))
+                .chain(
+                    space
+                        .terminals
+                        .iter()
+                        .map(|t| (t.tab.as_deref(), t.session.as_ref())),
+                );
+            for (tab, sess) in rex_windows {
+                if let (Some(tab), Some(sess)) = (tab, sess)
+                    && sess.provider == "rex"
+                    && self
+                        .rex_blocks
+                        .get(&sess.token)
+                        .is_some_and(|b| b.window_id.as_deref() == Some(window_id))
+                {
+                    tabs.insert((space.id.clone(), tab.to_string()));
+                }
+            }
+        }
+        tabs
     }
 
     fn index_space(&mut self, space: SpaceInfo) {
@@ -507,9 +604,47 @@ impl Reconciler {
             }
         }
 
+        // 2a. Inbound tab label sync (Rex window renamed in Rex -> its Spaces
+        //     tab). Only when the Rex window's blocks share one tab, as in 2b.
+        //     The rename stays pending until `space events` shows the new
+        //     name, so 2b doesn't push the old one back meanwhile.
+        let mut renamed: Vec<String> = self.tab_renames.keys().cloned().collect();
+        renamed.sort();
+        for window_id in renamed {
+            let tabs = self.tabs_of_rex_window(&window_id);
+            let Some(rename) = self.tab_renames.get_mut(&window_id) else {
+                continue;
+            };
+            let tab = match (tabs.len(), tabs.first()) {
+                (1, Some((space_id, tab_id))) => self
+                    .spaces
+                    .get(space_id)
+                    .and_then(|s| s.tabs.iter().find(|t| &t.id == tab_id)),
+                _ => None,
+            };
+            let Some(tab) = tab.filter(|_| rename.until > now) else {
+                self.tab_renames.remove(&window_id);
+                continue;
+            };
+            let done = match rename.label.as_deref() {
+                Some(label) => tab.named && tab.label == label,
+                None => !tab.named,
+            };
+            if done {
+                self.tab_renames.remove(&window_id);
+            } else if !rename.issued {
+                rename.issued = true;
+                actions.push(Action::RenameTab {
+                    tab_id: tab.id.clone(),
+                    label: rename.label.clone().unwrap_or_default(),
+                });
+            }
+        }
+
         // 2b. Outbound tab label sync (named Spaces tab -> Rex window). A Rex
         //     window whose blocks sit on differently named tabs is skipped
-        //     rather than relabeled back and forth.
+        //     rather than relabeled back and forth, and so is one whose tab
+        //     is following a rename made in Rex (2a).
         let mut wanted: BTreeMap<(String, String), Option<&str>> = BTreeMap::new();
         let mut window_labels: HashMap<&str, Option<&str>> = HashMap::new();
         for space in self.spaces.values() {
@@ -551,6 +686,9 @@ impl Reconciler {
             let Some(label) = label else {
                 continue;
             };
+            if self.tab_renames.contains_key(&window_id) {
+                continue;
+            }
             let current = window_labels.get(window_id.as_str()).copied().flatten();
             if current != Some(label)
                 && self
@@ -561,6 +699,10 @@ impl Reconciler {
             {
                 self.synced_window_labels
                     .insert(window_id.clone(), label.to_string());
+                self.window_label_echoes
+                    .entry(window_id.clone())
+                    .or_default()
+                    .push((label.to_string(), now + LABEL_ECHO_TTL));
                 actions.push(Action::SyncWindowLabel {
                     session_id,
                     window_id,
@@ -1194,6 +1336,14 @@ fn execute_action(
             {
                 eprintln!("space-rex: failed to rename {window_id}: {err:#}");
                 reconciler.synced_window_labels.remove(&window_id);
+            }
+            false
+        }
+        Action::RenameTab { tab_id, label } => {
+            // On failure the rename expires after `TAB_RENAME_TTL`, and
+            // Spaces' name goes back to Rex.
+            if let Err(err) = spaces::rename_tab(&tab_id, &label) {
+                eprintln!("space-rex: failed to rename tab {tab_id}: {err:#}");
             }
             false
         }
@@ -2123,5 +2273,114 @@ mod tests {
                 label: "right".into(),
             }]
         );
+    }
+
+    #[test]
+    fn renames_the_spaces_tab_when_its_rex_window_is_renamed_in_rex() {
+        let live = HashSet::new();
+        let t0 = Instant::now();
+        let mut rec = Reconciler::new(true, false, true, Duration::from_secs(5));
+        let layout = [
+            ("0x1", "s1:1", "block:b1"),
+            ("0x2", "s1:1", "block:b2"),
+            ("0x3", "s1:2", "block:b3"),
+        ];
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![space_with_tabs("rex", &layout)],
+            },
+            t0,
+        );
+        for (block, window) in [
+            ("block:b1", "win:1"),
+            ("block:b2", "win:1"),
+            ("block:b3", "win:2"),
+        ] {
+            rec.on_rex_event(
+                RexEvent::Up(rex_block(block, "session:r1", Some(window), Some("app"))),
+                t0,
+            );
+        }
+        rec.on_rex_event(RexEvent::Ready, t0);
+        let label_changed = |window: &str, label: Option<&str>| RexEvent::WindowLabelChanged {
+            session_id: "session:r1".into(),
+            window_id: window.into(),
+            label: label.map(String::from),
+        };
+        let tab_changed = |label: &str, named: bool| SpaceEvent::TabChanged {
+            space: "s1".into(),
+            tab: space_session::TabInfo {
+                id: "s1:1".into(),
+                label: label.into(),
+                named,
+            },
+        };
+        let rename_tab = |label: &str| Action::RenameTab {
+            tab_id: "s1:1".into(),
+            label: label.into(),
+        };
+        let sync_label = |label: &str| Action::SyncWindowLabel {
+            session_id: "session:r1".into(),
+            window_id: "win:1".into(),
+            label: label.into(),
+        };
+
+        // Rex echoing the label the daemon set isn't a rename.
+        assert_eq!(rec.plan(t0, &live, true), vec![sync_label("rex")]);
+        rec.on_rex_event(label_changed("win:1", Some("rex")), t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
+
+        // Renamed in Rex: the tab follows, once, and the old name isn't pushed
+        // back while Spaces catches up.
+        rec.on_rex_event(label_changed("win:1", Some("phone")), t0);
+        assert_eq!(rec.plan(t0, &live, true), vec![rename_tab("phone")]);
+        assert!(rec.plan(t0, &live, true).is_empty());
+        rec.on_space_event(tab_changed("phone", true), t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
+
+        // Two quick renames in Spaces: Rex's late echo of the first isn't
+        // taken for a rename made in Rex.
+        rec.on_space_event(tab_changed("a", true), t0);
+        assert_eq!(rec.plan(t0, &live, true), vec![sync_label("a")]);
+        rec.on_space_event(tab_changed("b", true), t0);
+        assert_eq!(rec.plan(t0, &live, true), vec![sync_label("b")]);
+        rec.on_rex_event(label_changed("win:1", Some("a")), t0);
+        let actions = rec.plan(t0, &live, true);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::RenameTab { .. })),
+            "{actions:?}"
+        );
+        rec.on_rex_event(label_changed("win:1", Some("b")), t0);
+        let actions = rec.plan(t0, &live, true);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::RenameTab { .. })),
+            "{actions:?}"
+        );
+        rec.on_rex_event(label_changed("win:1", Some("b")), t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
+
+        // Clearing the label in Rex unnames the tab; an unnamed tab is
+        // already as it should be.
+        rec.on_rex_event(label_changed("win:2", None), t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
+        rec.on_rex_event(label_changed("win:1", None), t0);
+        assert_eq!(rec.plan(t0, &live, true), vec![rename_tab("")]);
+        rec.on_space_event(tab_changed("zsh", false), t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
+
+        // If Spaces never follows (the rename failed), Spaces' name goes back
+        // to Rex once the rename expires.
+        rec.on_space_event(tab_changed("keep", true), t0);
+        assert_eq!(rec.plan(t0, &live, true), vec![sync_label("keep")]);
+        rec.on_rex_event(label_changed("win:1", Some("keep")), t0);
+        rec.on_rex_event(label_changed("win:1", Some("lost")), t0);
+        assert_eq!(rec.plan(t0, &live, true), vec![rename_tab("lost")]);
+        let expired = t0 + TAB_RENAME_TTL + Duration::from_millis(10);
+        assert_eq!(rec.plan(expired, &live, true), vec![sync_label("keep")]);
     }
 }
