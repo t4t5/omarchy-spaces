@@ -52,6 +52,7 @@ pub struct LiveBlock {
 pub enum RexEvent {
     Up(LiveBlock),
     Down {
+        session_id: String,
         block_id: String,
     },
     SessionLabelChanged {
@@ -826,7 +827,10 @@ fn handle_watch_event(
             };
             if let Some((_, blocks)) = tracked.remove(sid) {
                 for block_id in blocks {
-                    emit(RexEvent::Down { block_id })?;
+                    emit(RexEvent::Down {
+                        session_id: sid.to_string(),
+                        block_id,
+                    })?;
                 }
             }
         }
@@ -858,11 +862,16 @@ fn handle_watch_event(
                             blocks.retain(|b| b != block_id);
                         }
                         emit(RexEvent::Down {
+                            session_id: sid.to_string(),
                             block_id: block_id.to_string(),
                         })?;
                     }
                 }
-                "block_created" | "window_created" | "window_closed" | "session_view_changed" => {
+                "block_created"
+                | "window_created"
+                | "window_closed"
+                | "window_transferred"
+                | "session_view_changed" => {
                     let label = tracked.get(sid).and_then(|(l, _)| l.clone());
                     sync_watched_session(ctrl, all_attached, tracked, sid, label, emit)?;
                 }
@@ -896,6 +905,7 @@ fn sync_watched_session(
     for old_id in &prev_ids {
         if !new_set.contains(old_id.as_str()) {
             emit(RexEvent::Down {
+                session_id: session_id.to_string(),
                 block_id: old_id.clone(),
             })?;
         }

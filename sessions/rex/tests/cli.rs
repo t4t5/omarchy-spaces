@@ -146,29 +146,33 @@ fn ws_send(stream: &mut UnixStream, opcode: u8, payload: &[u8]) {
     stream.write_all(&out).unwrap();
 }
 
-fn ws_recv(stream: &mut UnixStream) -> (u8, Vec<u8>) {
+fn ws_try_recv(stream: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 2];
-    stream.read_exact(&mut hdr).unwrap();
+    stream.read_exact(&mut hdr).ok()?;
     let opcode = hdr[0] & 0x0f;
     let masked = hdr[1] & 0x80 != 0;
     let mut len = (hdr[1] & 0x7f) as usize;
     if len == 126 {
         let mut ext = [0u8; 2];
-        stream.read_exact(&mut ext).unwrap();
+        stream.read_exact(&mut ext).ok()?;
         len = u16::from_be_bytes(ext) as usize;
     }
     let mut mask = [0u8; 4];
     if masked {
-        stream.read_exact(&mut mask).unwrap();
+        stream.read_exact(&mut mask).ok()?;
     }
     let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).unwrap();
+    stream.read_exact(&mut payload).ok()?;
     if masked {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= mask[i & 3];
         }
     }
-    (opcode, payload)
+    Some((opcode, payload))
+}
+
+fn ws_recv(stream: &mut UnixStream) -> (u8, Vec<u8>) {
+    ws_try_recv(stream).unwrap()
 }
 
 fn write_fake_space(dir: &Path, log_path: &Path) -> std::path::PathBuf {
@@ -1037,8 +1041,7 @@ fi
                 0x1,
                 br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
             );
-            loop {
-                let (op, raw) = ws_recv(&mut watch_stream);
+            while let Some((op, raw)) = ws_try_recv(&mut watch_stream) {
                 if op == 0x8 {
                     break;
                 }
@@ -1143,5 +1146,189 @@ fi
         status.success(),
         "daemon should exit cleanly on SIGTERM: {status:?}"
     );
+    server.join().unwrap();
+}
+
+#[test]
+fn daemon_transfers_rex_window_on_incremental_cross_space_move_events() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+
+    // Fake `space events`: emits snapshot with s1 (block:b1) and s2 (block:b2),
+    // then moves block:b1 from s1 to s2 via `space.removed` + `space.changed`
+    // (the exact incremental sequence `space events` produces).
+    let fake_space = dir.path().join("fake-space-move");
+    fs::write(
+        &fake_space,
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  events)
+    echo '{"version":1,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":false,"spaces":[{"id":"s1","label":"alpha","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]},{"id":"s2","label":"beta","named":true,"meta":{"rex.session":"session:s2"},"active":false,"terminals":[{"address":"0x2","tab":"s2:1","session":{"provider":"rex","token":"block:b2"}}]}]}'
+    sleep 0.1
+    echo '{"version":1,"seq":1,"type":"space.removed","id":"s1","space":{"id":"s1","label":"alpha","named":true,"meta":{"rex.session":"session:s1"},"active":false,"terminals":[]}}'
+    echo '{"version":1,"seq":2,"type":"space.changed","changed":["terminals"],"space":{"id":"s2","label":"beta","named":true,"meta":{"rex.session":"session:s2"},"active":true,"terminals":[{"address":"0x2","tab":"s2:1","session":{"provider":"rex","token":"block:b2"}},{"address":"0x1","tab":"s2:1","session":{"provider":"rex","token":"block:b1"}}]}}'
+    sleep 30
+    ;;
+  meta)
+    exit 0
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (transferred_tx, transferred_rx) = mpsc::channel::<(String, String, String)>();
+    let (destroyed_tx, destroyed_rx) = mpsc::channel::<String>();
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        // Connection 1: `watch_sessions`
+        let (mut watch_stream, _) = listener.accept().unwrap();
+        let watch_thread = thread::spawn(move || {
+            ws_handshake(&mut watch_stream);
+            let _ = ws_recv(&mut watch_stream);
+            ws_send(
+                &mut watch_stream,
+                0x1,
+                br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+            );
+            while let Some((op, raw)) = ws_try_recv(&mut watch_stream) {
+                if op == 0x8 {
+                    break;
+                }
+                let req: Value = serde_json::from_slice(&raw).unwrap();
+                let id = req["id"].as_str().unwrap();
+                let payload = match req["method"].as_str().unwrap() {
+                    "session.attach_all" => json!({
+                        "sessions": [
+                            {"session_id": "session:s1", "label": "alpha"},
+                            {"session_id": "session:s2", "label": "beta"}
+                        ]
+                    }),
+                    "session.view" => match req["payload"]["session_id"].as_str() {
+                        Some("session:s1") => json!({
+                            "view": {
+                                "windows": [{"window_id": "window:w1", "focused_block_id": "block:b1"}]
+                            }
+                        }),
+                        _ => json!({
+                            "view": {
+                                "windows": [{"window_id": "window:w2", "focused_block_id": "block:b2"}]
+                            }
+                        }),
+                    },
+                    _ => json!({}),
+                };
+                ws_send(
+                    &mut watch_stream,
+                    0x1,
+                    json!({"type": "response", "id": id, "payload": payload})
+                        .to_string()
+                        .as_bytes(),
+                );
+            }
+        });
+
+        // Connection 2: `transfer_block`
+        let (mut xfer_stream, _) = listener.accept().unwrap();
+        ws_handshake(&mut xfer_stream);
+        let _ = ws_recv(&mut xfer_stream);
+        ws_send(
+            &mut xfer_stream,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        let mut transferred = false;
+        while let Some((op, raw)) = ws_try_recv(&mut xfer_stream) {
+            if op == 0x8 {
+                break;
+            }
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let payload = match method {
+                "session.list" => json!({
+                    "sessions": [
+                        {"session_id": "session:s1", "label": "alpha"},
+                        {"session_id": "session:s2", "label": "beta"}
+                    ]
+                }),
+                "session.attach" => match req["payload"]["session_id"].as_str() {
+                    Some("session:s1") if !transferred => json!({
+                        "view": {
+                            "windows": [{"window_id": "window:w1", "focused_block_id": "block:b1"}]
+                        }
+                    }),
+                    Some("session:s1") => json!({"view": {"windows": []}}),
+                    _ => json!({
+                        "view": {
+                            "windows": [{"window_id": "window:w2", "focused_block_id": "block:b2"}]
+                        }
+                    }),
+                },
+                "session.transfer_window" => {
+                    transferred = true;
+                    let _ = transferred_tx.send((
+                        req["payload"]["session_id"].as_str().unwrap().into(),
+                        req["payload"]["window_id"].as_str().unwrap().into(),
+                        req["payload"]["to_session_id"].as_str().unwrap().into(),
+                    ));
+                    json!({})
+                }
+                "session.destroy" => {
+                    let _ =
+                        destroyed_tx.send(req["payload"]["session_id"].as_str().unwrap().into());
+                    json!({})
+                }
+                other => panic!("unexpected transfer_block method {other}"),
+            };
+            ws_send(
+                &mut xfer_stream,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+        drop(watch_thread);
+    });
+
+    let mut child = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["daemon", "--no-adopt", "--no-close"])
+        .env("SPACES_BIN", &fake_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let xfer = transferred_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("daemon should transfer Rex window after incremental move events");
+    assert_eq!(
+        xfer,
+        (
+            "session:s1".to_string(),
+            "window:w1".to_string(),
+            "session:s2".to_string(),
+        )
+    );
+    let destroyed = destroyed_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("daemon should destroy empty source Rex session after transfer");
+    assert_eq!(destroyed, "session:s1");
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
     server.join().unwrap();
 }

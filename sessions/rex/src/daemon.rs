@@ -43,6 +43,7 @@ use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
 const CLOSE_DEBOUNCE: Duration = Duration::from_millis(150);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
+const TRANSFER_COOLDOWN: Duration = Duration::from_secs(5);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(15);
@@ -152,9 +153,12 @@ struct Reconciler {
     /// Blocks we just asked Rex to close, suppressed from re-adoption until
     /// Rex confirms `RexEvent::Down` (or the TTL expires).
     closed_in_flight: HashMap<String, Instant>,
-    /// Blocks that moved to a different Spaces space and are waiting out
-    /// `move_settle` (`block_id -> (dest_space_id, deadline)`).
-    pending_moves: HashMap<String, (String, Instant)>,
+    /// When a space-vs-session mismatch was first observed for an attached
+    /// block (level-triggered cross-space move detection).
+    mismatch_since: HashMap<String, Instant>,
+    /// Per-block cooldown after issuing `TransferBlock` to a destination space
+    /// (`block_id -> (dest_space_id, until)`), preventing tight retry loops.
+    transfer_cooldown: HashMap<String, (String, Instant)>,
     /// Last label pushed to each Rex session so we don't repeat unchanged syncs.
     synced_labels: HashMap<String, String>,
     /// Rex sessions whose `rex.session` meta we already asked Spaces to set.
@@ -179,7 +183,8 @@ impl Reconciler {
             adopted_windows: HashMap::new(),
             closing: HashMap::new(),
             closed_in_flight: HashMap::new(),
-            pending_moves: HashMap::new(),
+            mismatch_since: HashMap::new(),
+            transfer_cooldown: HashMap::new(),
             synced_labels: HashMap::new(),
             meta_pushed: HashMap::new(),
         }
@@ -226,7 +231,8 @@ impl Reconciler {
             SpaceEvent::RestoreStarted => {
                 self.restoring = true;
                 self.closing.clear();
-                self.pending_moves.clear();
+                self.mismatch_since.clear();
+                self.transfer_cooldown.clear();
             }
             SpaceEvent::RestoreFinished => {
                 self.restoring = false;
@@ -240,12 +246,22 @@ impl Reconciler {
             RexEvent::Up(block) => {
                 self.rex_blocks.insert(block.block_id.clone(), block);
             }
-            RexEvent::Down { block_id } => {
-                self.rex_blocks.remove(&block_id);
-                self.adopting.remove(&block_id);
-                self.closing.remove(&block_id);
-                self.closed_in_flight.remove(&block_id);
-                self.pending_moves.remove(&block_id);
+            RexEvent::Down {
+                session_id,
+                block_id,
+            } => {
+                if self
+                    .rex_blocks
+                    .get(&block_id)
+                    .is_some_and(|b| b.session_id == session_id)
+                {
+                    self.rex_blocks.remove(&block_id);
+                    self.adopting.remove(&block_id);
+                    self.closing.remove(&block_id);
+                    self.closed_in_flight.remove(&block_id);
+                    self.mismatch_since.remove(&block_id);
+                    self.transfer_cooldown.remove(&block_id);
+                }
             }
             RexEvent::SessionLabelChanged { session_id, label } => {
                 for block in self.rex_blocks.values_mut() {
@@ -270,7 +286,8 @@ impl Reconciler {
         self.rex_blocks.clear();
         self.closing.clear();
         self.closed_in_flight.clear();
-        self.pending_moves.clear();
+        self.mismatch_since.clear();
+        self.transfer_cooldown.clear();
     }
 
     fn index_space(&mut self, space: SpaceInfo) {
@@ -310,31 +327,31 @@ impl Reconciler {
         if self.restoring {
             return;
         }
-        for (block_id, before) in prev {
-            match self.attached.get(block_id) {
-                None => {
-                    if self.close_enabled && self.rex_blocks.contains_key(block_id) {
-                        self.closing
-                            .entry(block_id.clone())
-                            .or_insert_with(|| now + self.close_debounce);
-                    }
-                    self.pending_moves.remove(block_id);
+        for block_id in prev.keys() {
+            if !self.attached.contains_key(block_id) {
+                if self.close_enabled && self.rex_blocks.contains_key(block_id) {
+                    self.closing
+                        .entry(block_id.clone())
+                        .or_insert_with(|| now + self.close_debounce);
                 }
-                Some(after) if after.space_id != before.space_id => {
-                    self.pending_moves.insert(
-                        block_id.clone(),
-                        (after.space_id.clone(), now + self.move_settle),
-                    );
-                }
-                Some(_) => {}
+                self.mismatch_since.remove(block_id);
+                self.transfer_cooldown.remove(block_id);
             }
         }
+    }
+
+    fn space_rex_session(&self, space_id: &str) -> Option<&str> {
+        self.spaces
+            .get(space_id)
+            .and_then(SpaceInfo::rex_session)
+            .or_else(|| self.meta_pushed.get(space_id).map(String::as_str))
     }
 
     /// Computes all actions ready to execute at `now`.
     fn plan(&mut self, now: Instant, pending_dir: &Path, desktop_healthy: bool) -> Vec<Action> {
         self.adopting.retain(|_, deadline| *deadline > now);
         self.closed_in_flight.retain(|_, deadline| *deadline > now);
+        self.transfer_cooldown.retain(|_, (_, until)| *until > now);
         if !self.spaces_ready || !self.rex_ready || self.restoring {
             return Vec::new();
         }
@@ -342,26 +359,22 @@ impl Reconciler {
         let mut actions = Vec::new();
 
         // 1. Heal missing `rex.session` metadata on spaces holding attached Rex
-        //    blocks (when that Rex session isn't already linked elsewhere).
-        let claimed_sessions: HashSet<&str> = self
+        //    blocks (when that Rex session isn't already linked to another live
+        //    space).
+        let claimed_sessions: HashSet<String> = self
             .spaces
-            .values()
-            .filter_map(SpaceInfo::rex_session)
+            .keys()
+            .filter_map(|id| self.space_rex_session(id).map(String::from))
             .collect();
         let mut to_link: Vec<(String, String)> = Vec::new();
         for (block_id, att) in &self.attached {
             let Some(rex) = self.rex_blocks.get(block_id) else {
                 continue;
             };
-            let Some(space) = self.spaces.get(&att.space_id) else {
-                continue;
-            };
-            if space.rex_session().is_none()
+            if self.space_rex_session(&att.space_id).is_none()
                 && !claimed_sessions.contains(rex.session_id.as_str())
-                && self.meta_pushed.get(&space.id).map(String::as_str)
-                    != Some(rex.session_id.as_str())
             {
-                to_link.push((space.id.clone(), rex.session_id.clone()));
+                to_link.push((att.space_id.clone(), rex.session_id.clone()));
             }
         }
         to_link.sort();
@@ -379,7 +392,7 @@ impl Reconciler {
 
         // 2. Outbound label sync (Spaces -> Rex).
         for space in self.spaces.values() {
-            if space.id == "home" || space.label.is_empty() {
+            if space.label.is_empty() {
                 continue;
             }
             let Some(session_id) = space
@@ -410,40 +423,66 @@ impl Reconciler {
             }
         }
 
-        // 3. Outbound cross-space moves (Spaces -> Rex `session.transfer_window`).
-        let ready_moves: Vec<(String, String)> = self
-            .pending_moves
-            .iter()
-            .filter(|(_, (_, deadline))| *deadline <= now)
-            .map(|(bid, (dest, _))| (bid.clone(), dest.clone()))
+        // 3. Level-triggered cross-space move sync (Spaces -> Rex
+        //    `session.transfer_window`). Compare each attached Rex block's live
+        //    Spaces space against its live Rex session so moves are detected
+        //    regardless of how `space events` orders `space.removed` /
+        //    `space.changed` lines.
+        let claimed_sessions: HashSet<String> = self
+            .spaces
+            .keys()
+            .filter_map(|id| self.space_rex_session(id).map(String::from))
             .collect();
-        for (block_id, dest_space_id) in ready_moves {
-            self.pending_moves.remove(&block_id);
+        let mut attached_blocks: Vec<String> = self.attached.keys().cloned().collect();
+        attached_blocks.sort();
+        for block_id in attached_blocks {
             let Some(att) = self.attached.get(&block_id) else {
                 continue;
             };
-            if att.space_id != dest_space_id {
-                continue;
-            }
             let Some(rex) = self.rex_blocks.get(&block_id) else {
+                self.mismatch_since.remove(&block_id);
                 continue;
             };
-            let Some(dest_space) = self.spaces.get(&dest_space_id) else {
+            let Some(dest_space) = self.spaces.get(&att.space_id) else {
+                self.mismatch_since.remove(&block_id);
                 continue;
             };
-            let dest_session_id = dest_space
-                .rex_session()
-                .or_else(|| self.meta_pushed.get(&dest_space_id).map(String::as_str))
-                .map(String::from);
-            if dest_session_id.as_deref() == Some(rex.session_id.as_str()) {
+            let dest_session_id = self.space_rex_session(&att.space_id).map(String::from);
+            let mismatched = match dest_session_id.as_deref() {
+                Some(dest_sid) => dest_sid != rex.session_id,
+                None => claimed_sessions.contains(rex.session_id.as_str()),
+            };
+            if !mismatched {
+                self.mismatch_since.remove(&block_id);
+                self.transfer_cooldown.remove(&block_id);
                 continue;
             }
+            if self
+                .transfer_cooldown
+                .get(&block_id)
+                .is_some_and(|(space, until)| space == &att.space_id && *until > now)
+            {
+                continue;
+            }
+            let since = *self.mismatch_since.entry(block_id.clone()).or_insert(now);
+            if now.saturating_duration_since(since) < self.move_settle {
+                continue;
+            }
+            self.mismatch_since.remove(&block_id);
+            self.transfer_cooldown.insert(
+                block_id.clone(),
+                (att.space_id.clone(), now + TRANSFER_COOLDOWN),
+            );
             actions.push(Action::TransferBlock {
                 block_id,
-                dest_space_id,
+                dest_space_id: att.space_id.clone(),
                 dest_session_id,
                 dest_label: dest_space.label.clone(),
             });
+            // Transfer one block per plan step so a newly created destination
+            // session (and any sibling panes in the same Rex window) is fed
+            // back via `note_transferred` before planning remaining moves.
+            break;
         }
 
         // 4. Debounced close for disappeared windows (Spaces -> Rex).
@@ -586,20 +625,58 @@ impl Reconciler {
     }
 
     fn note_transferred(&mut self, block_id: &str, dest_space_id: &str, dest_session_id: &str) {
-        if let Some(rex) = self.rex_blocks.get_mut(block_id) {
+        let dest_label = self
+            .rex_blocks
+            .values()
+            .find(|b| b.session_id == dest_session_id)
+            .and_then(|b| b.session_label.clone())
+            .or_else(|| {
+                self.spaces
+                    .get(dest_space_id)
+                    .map(|s| s.label.clone())
+                    .filter(|l| !l.is_empty())
+            });
+        let moved_window = self
+            .rex_blocks
+            .get(block_id)
+            .map(|b| (b.session_id.clone(), b.window_id.clone()));
+        if let Some((old_sid, Some(win_id))) = moved_window {
+            for block in self.rex_blocks.values_mut() {
+                if block.session_id == old_sid
+                    && block.window_id.as_deref() == Some(win_id.as_str())
+                {
+                    block.session_id = dest_session_id.to_string();
+                    block.session_label = dest_label.clone();
+                    self.mismatch_since.remove(&block.block_id);
+                }
+            }
+        } else if let Some(rex) = self.rex_blocks.get_mut(block_id) {
             rex.session_id = dest_session_id.to_string();
+            rex.session_label = dest_label;
         }
+        self.mismatch_since.remove(block_id);
         self.adopted_sessions
             .insert(dest_session_id.to_string(), dest_space_id.to_string());
         self.meta_pushed
             .insert(dest_space_id.to_string(), dest_session_id.to_string());
+        if let Some(space) = self.spaces.get_mut(dest_space_id) {
+            space.meta.insert(
+                REX_SESSION_META_KEY.into(),
+                serde_json::json!(dest_session_id),
+            );
+        }
     }
 
     fn next_deadline(&self) -> Option<Instant> {
         self.closing
             .values()
-            .chain(self.pending_moves.values().map(|(_, t)| t))
             .copied()
+            .chain(
+                self.mismatch_since
+                    .values()
+                    .map(|&since| since + self.move_settle),
+            )
+            .chain(self.transfer_cooldown.values().map(|&(_, until)| until))
             .min()
     }
 
@@ -791,8 +868,8 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
             return Ok(());
         }
 
-        // Loop while planning produces adoptions so multi-block bursts adopt
-        // sequentially with updated space/window state.
+        // Loop while planning produces adoptions or transfers so multi-block
+        // bursts process sequentially with updated space/window state.
         loop {
             let now = Instant::now();
             undo_closer.poll_connection();
@@ -815,13 +892,13 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
             if actions.is_empty() {
                 break;
             }
-            let mut adopted_any = false;
+            let mut progress = false;
             for action in actions {
                 if execute_action(&opts, &mut reconciler, &mut undo_closer, action, now) {
-                    adopted_any = true;
+                    progress = true;
                 }
             }
-            if !adopted_any {
+            if !progress {
                 break;
             }
         }
@@ -954,15 +1031,23 @@ fn execute_action(
                 Some(&dest_label),
             ) {
                 Ok(Some(new_sid)) => {
-                    let _ = spaces::set_meta(&dest_space_id, REX_SESSION_META_KEY, &new_sid);
+                    if reconciler
+                        .spaces
+                        .get(&dest_space_id)
+                        .and_then(SpaceInfo::rex_session)
+                        != Some(new_sid.as_str())
+                    {
+                        let _ = spaces::set_meta(&dest_space_id, REX_SESSION_META_KEY, &new_sid);
+                    }
                     reconciler.note_transferred(&block_id, &dest_space_id, &new_sid);
+                    true
                 }
-                Ok(None) => {}
+                Ok(None) => false,
                 Err(err) => {
                     eprintln!("space-rex: failed to transfer {block_id}: {err:#}");
+                    false
                 }
             }
-            false
         }
         Action::CloseBlock {
             block_id,
@@ -1249,16 +1334,26 @@ mod tests {
             }]
         );
 
-        // Move block:b1 from s1 to s2 -> waits settle window, then transfers.
+        // Move block:b1 from s1 to s2 via incremental `space.changed` events
+        // (source space loses the terminal before destination space gains it).
         rec.on_space_event(
-            SpaceEvent::Snapshot {
-                restoring: false,
-                spaces: vec![
-                    space_with("s1", "renamed", Some("session:r1"), &[]),
-                    space_with("s2", "dest", Some("session:r2"), &[("0x1", "block:b1")]),
-                ],
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "renamed", Some("session:r1"), &[]),
+                changed: vec!["terminals".into()],
             },
             t0 + Duration::from_millis(20),
+        );
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s2", "dest", Some("session:r2"), &[("0x1", "block:b1")]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_millis(25),
+        );
+        // First plan records mismatch_since and waits out MOVE_SETTLE.
+        assert!(
+            rec.plan(t0 + Duration::from_millis(25), dir.path(), true)
+                .is_empty()
         );
         assert!(
             rec.plan(t0 + Duration::from_millis(100), dir.path(), true)
@@ -1272,6 +1367,221 @@ mod tests {
                 dest_session_id: Some("session:r2".into()),
                 dest_label: "dest".into(),
             }]
+        );
+        rec.note_transferred("block:b1", "s2", "session:r2");
+
+        // A late RexEvent::Down from the old session must not erase the moved block.
+        rec.on_rex_event(RexEvent::Down {
+            session_id: "session:r1".into(),
+            block_id: "block:b1".into(),
+        });
+        assert_eq!(
+            rec.rex_blocks
+                .get("block:b1")
+                .map(|b| b.session_id.as_str()),
+            Some("session:r2")
+        );
+        assert!(
+            rec.plan(t0 + Duration::from_millis(350), dir.path(), true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn transfers_when_source_space_is_removed_and_when_dest_has_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![
+                    space_with(
+                        "s1",
+                        "api",
+                        Some("session:r1"),
+                        &[("0x1", "block:b1"), ("0x2", "block:b2")],
+                    ),
+                    space_with("s2", "web", None, &[]),
+                ],
+            },
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:b1",
+            "session:r1",
+            Some("win:1"),
+            Some("api"),
+        )));
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:b2",
+            "session:r1",
+            Some("win:2"),
+            Some("api"),
+        )));
+        rec.on_rex_event(RexEvent::Ready);
+        assert!(rec.plan(t0, dir.path(), true).is_empty());
+
+        // Move both windows from s1 (keeping s1 alive) into unlinked space s2.
+        // Transfers plan sequentially so the second reuses the session created
+        // by the first instead of spawning two Rex sessions for s2.
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "api", Some("session:r1"), &[]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_millis(10),
+        );
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with(
+                    "s2",
+                    "web",
+                    None,
+                    &[("0x1", "block:b1"), ("0x2", "block:b2")],
+                ),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_millis(15),
+        );
+        assert!(
+            rec.plan(t0 + Duration::from_millis(20), dir.path(), true)
+                .is_empty()
+        );
+        assert_eq!(
+            rec.plan(t0 + Duration::from_millis(300), dir.path(), true),
+            vec![Action::TransferBlock {
+                block_id: "block:b1".into(),
+                dest_space_id: "s2".into(),
+                dest_session_id: None,
+                dest_label: "web".into(),
+            }]
+        );
+        rec.note_transferred("block:b1", "s2", "session:r_web");
+
+        // Second block now sees session:r_web and transfers into the same session.
+        assert_eq!(
+            rec.plan(t0 + Duration::from_millis(300), dir.path(), true),
+            vec![Action::TransferBlock {
+                block_id: "block:b2".into(),
+                dest_space_id: "s2".into(),
+                dest_session_id: Some("session:r_web".into()),
+                dest_label: "web".into(),
+            }]
+        );
+        rec.note_transferred("block:b2", "s2", "session:r_web");
+        assert!(
+            rec.plan(t0 + Duration::from_millis(300), dir.path(), true)
+                .is_empty()
+        );
+
+        // Moving the sole window of a removed space into an existing Rex space
+        // (`space.removed` precedes `space.changed` in `space events`).
+        rec.on_space_event(
+            SpaceEvent::SpaceCreated(space_with(
+                "s3",
+                "solo",
+                Some("session:r3"),
+                &[("0x3", "block:b3")],
+            )),
+            t0 + Duration::from_millis(400),
+        );
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:b3",
+            "session:r3",
+            Some("win:3"),
+            Some("solo"),
+        )));
+        assert!(
+            rec.plan(t0 + Duration::from_millis(400), dir.path(), true)
+                .is_empty()
+        );
+
+        rec.on_space_event(
+            SpaceEvent::SpaceRemoved { id: "s3".into() },
+            t0 + Duration::from_millis(450),
+        );
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with(
+                    "s2",
+                    "web",
+                    Some("session:r_web"),
+                    &[
+                        ("0x1", "block:b1"),
+                        ("0x2", "block:b2"),
+                        ("0x3", "block:b3"),
+                    ],
+                ),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_millis(455),
+        );
+        assert!(
+            rec.plan(t0 + Duration::from_millis(460), dir.path(), true)
+                .is_empty()
+        );
+        assert_eq!(
+            rec.plan(t0 + Duration::from_millis(750), dir.path(), true),
+            vec![Action::TransferBlock {
+                block_id: "block:b3".into(),
+                dest_space_id: "s2".into(),
+                dest_session_id: Some("session:r_web".into()),
+                dest_label: "web".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn moving_sole_window_into_unlinked_home_relinks_and_syncs_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![
+                    space_with("home", "home", None, &[]),
+                    space_with("s1", "api", Some("session:r1"), &[("0x1", "block:b1")]),
+                ],
+            },
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:b1",
+            "session:r1",
+            Some("win:1"),
+            Some("api"),
+        )));
+        rec.on_rex_event(RexEvent::Ready);
+        assert!(rec.plan(t0, dir.path(), true).is_empty());
+
+        rec.on_space_event(
+            SpaceEvent::SpaceRemoved { id: "s1".into() },
+            t0 + Duration::from_millis(20),
+        );
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("home", "home", None, &[("0x1", "block:b1")]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_millis(25),
+        );
+
+        assert_eq!(
+            rec.plan(t0 + Duration::from_millis(30), dir.path(), true),
+            vec![
+                Action::SetMeta {
+                    space_id: "home".into(),
+                    session_id: "session:r1".into(),
+                },
+                Action::SyncLabel {
+                    session_id: "session:r1".into(),
+                    label: "home".into(),
+                },
+            ]
         );
     }
 }

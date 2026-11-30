@@ -54,24 +54,25 @@ pub struct AttachOptions {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockExit {
-    Detach,
     ChildExited,
     BlockClosed,
+    SessionDestroyed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LoopOutcome {
     Exit(ExitReason),
     BlockClosed,
+    SessionDestroyed,
     TransportDropped,
 }
 
 impl From<BlockExit> for LoopOutcome {
     fn from(exit: BlockExit) -> Self {
         match exit {
-            BlockExit::Detach => Self::Exit(ExitReason::Detach),
             BlockExit::ChildExited => Self::Exit(ExitReason::ProcessEnded),
             BlockExit::BlockClosed => Self::BlockClosed,
+            BlockExit::SessionDestroyed => Self::SessionDestroyed,
         }
     }
 }
@@ -438,10 +439,11 @@ pub fn run(opts: AttachOptions) -> Result<()> {
 
         data_ws.close();
         match outcome {
-            Some(LoopOutcome::BlockClosed) => {
-                // `session.transfer_window` emits `block_closed` on the old
-                // session while keeping the block alive in the destination
-                // session. Follow it in-place if it moved.
+            Some(LoopOutcome::BlockClosed | LoopOutcome::SessionDestroyed) => {
+                // `session.transfer_window` emits `block_closed` (and a
+                // following `session.destroy` emits `session_destroyed`) on
+                // the old session while keeping the block alive in the
+                // destination session. Follow it in-place if it moved.
                 let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
                 if let Some((new_session_id, _)) =
                     find_block_session(&mut ctrl, &block_id, Some(&session_id))
@@ -451,7 +453,9 @@ pub fn run(opts: AttachOptions) -> Result<()> {
                     let _ = write_attached_state(&state_path, &tracker.snapshot(pid, &started));
                     continue 'reconnect;
                 }
-                destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                if matches!(outcome, Some(LoopOutcome::BlockClosed)) {
+                    destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                }
                 ctrl.ws.close();
                 return Ok(());
             }
@@ -938,7 +942,19 @@ impl BlockTracker {
         let Some(outer) = ev.get("payload") else {
             return outcome;
         };
-        if outer.get("type").and_then(Value::as_str) != Some("session_event") {
+        let outer_type = outer.get("type").and_then(Value::as_str);
+        if outer_type == Some("session_destroyed") {
+            if outer
+                .get("payload")
+                .and_then(|p| p.get("session_id"))
+                .and_then(Value::as_str)
+                == Some(self.session_id.as_str())
+            {
+                outcome.exit = Some(BlockExit::SessionDestroyed);
+            }
+            return outcome;
+        }
+        if outer_type != Some("session_event") {
             return outcome;
         }
         let Some(se) = outer.get("payload") else {
@@ -952,7 +968,7 @@ impl BlockTracker {
         };
         match inner.get("type").and_then(Value::as_str) {
             Some("session_destroyed") => {
-                outcome.exit = Some(BlockExit::Detach);
+                outcome.exit = Some(BlockExit::SessionDestroyed);
             }
             Some("block_closed") => {
                 if inner

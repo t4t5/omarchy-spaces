@@ -16,7 +16,8 @@ rex-install:
     mkdir -p "$unit_dir"
     sed "s|^ExecStart=.*$|ExecStart=$bin daemon|" sessions/rex/systemd/space-rex.service > "$unit_dir/space-rex.service"
     systemctl --user daemon-reload
-    systemctl --user enable --now space-rex.service
+    systemctl --user enable space-rex.service
+    systemctl --user restart space-rex.service
     echo "space-rex.service: $(systemctl --user is-active space-rex.service || true)"
     if "$bin" ls >/dev/null 2>&1; then
       echo "Rex server: connected"
