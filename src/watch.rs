@@ -102,6 +102,7 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut config_seen = stamp(&paths::config_file());
     let mut focused = hypr.active_window_address()?;
     let mut read_all = true;
+    let mut was_restoring = false;
     let mut slow_at = Instant::now();
     // When to read again after a switch shown before its burst settled.
     let mut again_at: Option<Instant> = None;
@@ -114,6 +115,13 @@ pub fn watch(sounds: bool) -> Result<()> {
 
     loop {
         let now = Instant::now();
+        let restoring = restore::running();
+        let restore_ended = was_restoring && !restoring;
+        was_restoring = restoring;
+        if restore_ended {
+            read_all = true;
+            refresh(&hypr, &mut snapshot);
+        }
         if now >= slow_at {
             read_all = true;
             slow_at = now + SLOW;
@@ -124,7 +132,9 @@ pub fn watch(sounds: bool) -> Result<()> {
                 hub = serve_hub();
             }
             // Hyprland has no event for a window resized or a split turned.
-            refresh(&hypr, &mut snapshot);
+            if !restore_ended {
+                refresh(&hypr, &mut snapshot);
+            }
             match config.as_ref().map(|config| config.restore.browsers) {
                 Some(true) => browsers.refresh(&snapshot.browser_windows, now),
                 Some(false) => browsers.forget(),
@@ -278,7 +288,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             eprintln!("space: warning: {e:#}");
         }
         if let Some(hub) = &hub {
-            hub.publish(events::State::of(&snapshot, &live, &rows));
+            hub.publish(events::State::of(&snapshot, &live, &rows, restoring));
         }
         let json = serde_json::to_string(&view::state(&snapshot, &live, &rows))?;
         if json != printed {

@@ -84,14 +84,14 @@ pub(crate) struct State {
 
 impl State {
     /// What the watch has just read, with agents' statuses as it follows them.
-    pub(crate) fn of(snapshot: &Snapshot, live: &Live, rows: &[Row]) -> Self {
+    pub(crate) fn of(snapshot: &Snapshot, live: &Live, rows: &[Row], restoring: bool) -> Self {
         let space = snapshot.active().map(str::to_string);
         let tab = space
             .as_deref()
             .and_then(|space| Some(name::tab_id(space, snapshot.active_tab()?)));
         Self {
             focused: Focused { space, tab },
-            restoring: crate::restore::running(),
+            restoring,
             list: list::list(rows, Some((snapshot, live))),
         }
     }

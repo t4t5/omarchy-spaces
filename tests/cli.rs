@@ -5609,3 +5609,74 @@ fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() 
     assert_eq!(pinned["label"], "api");
     assert_eq!(pinned["folder"], pinned_dir.to_str().unwrap());
 }
+
+#[test]
+fn restore_finished_refreshes_background_space_sessions_before_firing() {
+    let env = Env::new();
+    let app = env.dir("app");
+    env.add_terminal("s1:1", &app);
+    let bg = env.add_terminal("s2:1", &app);
+    let bg_pid = 1000 + u32::from_str_radix(bg.trim_start_matches("0x"), 16).unwrap();
+    env.set_active("s1:1");
+
+    // Simulate a restore in progress where the background space's attach client
+    // hasn't written `attached/<pid>.json` yet when `watch` first starts.
+    let restoring = env.root.path().join("run/omarchy-spaces/restoring");
+    fs::create_dir_all(restoring.parent().unwrap()).unwrap();
+    let pid = std::process::id();
+    let started = space_session::process_started(pid).unwrap();
+    fs::write(&restoring, format!("{pid} {started}\n")).unwrap();
+
+    let watch = Watch::start(&env);
+    let stream = Watch::run(env.command(&["events"]));
+    let snap = stream.next_state(Duration::from_secs(3));
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["restoring"], true);
+    let s2 = snap["spaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s2")
+        .unwrap();
+    assert!(s2["terminals"][0].get("session").is_none());
+
+    // Now the background attach client reports its session and restore ends —
+    // with no Hyprland events and well before `watch`'s 2s `SLOW` tick.
+    fs::write(
+        env.cwds().join(format!("{bg_pid}.attached")),
+        json!({
+            "session": { "provider": "rex", "token": "hal-1:bg" },
+            "folder": "/nonexistent-remote/srv/bg",
+            "program": "claude",
+            "restore": ["/usr/bin/space-rex", "attach", "hal-1:bg"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_file(&restoring).unwrap();
+
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    let mut saw_bg_session = false;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("never saw restore.finished before SLOW tick");
+        let ev = stream.next_state(left);
+        if ev["type"] == "space.changed"
+            && ev["space"]["id"] == "s2"
+            && ev["space"]["terminals"][0]["session"]
+                == json!({ "provider": "rex", "token": "hal-1:bg" })
+        {
+            saw_bg_session = true;
+        } else if ev["type"] == "restore.finished" {
+            assert!(
+                saw_bg_session,
+                "background space's session should be published before restore.finished"
+            );
+            break;
+        }
+    }
+
+    drop(stream);
+    drop(watch);
+}
