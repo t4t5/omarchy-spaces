@@ -29,11 +29,9 @@ rex-install:
     To use Rex from your normal `space` keybindings and the bar/sidebar `+` buttons
     (no bindings.lua changes needed), add one line to ~/.config/omarchy-spaces/config.toml:
 
-      # Option 1: Rex everywhere (falls back to $SHELL if Rex is offline)
       shell = ["space-rex", "shell"]
 
-      # Option 2: Rex inside Rex spaces, local $SHELL elsewhere
-      # shell = ["space-rex", "shell", "--auto"]
+    It falls back to your $SHELL whenever Rex is offline.
     EOF
 
 # Stop and remove space-rex and its user service

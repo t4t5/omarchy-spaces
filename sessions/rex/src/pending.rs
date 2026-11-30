@@ -1,10 +1,9 @@
 //! Short-lived launch markers in `$XDG_RUNTIME_DIR/space-rex/pending/`.
 //!
-//! When `space-rex new`, `space-rex tab`, or `space-rex terminal` creates a
-//! Rex block and hands it to `space ... --exec`, Rex announces the new block
-//! immediately — before Hyprland maps the window and `space-rex attach` writes
-//! `attached/<pid>.json`. Marking the block pending prevents `space-rex daemon`
-//! from adopting a duplicate window during that brief window.
+//! When `space-rex shell` creates a Rex block for the terminal it runs in, Rex
+//! announces the new block immediately, before `attach` writes
+//! `attached/<pid>.json`. Marking the block pending keeps `space-rex daemon`
+//! from adopting a duplicate window in that gap.
 
 use std::env;
 use std::fs;
@@ -29,11 +28,6 @@ pub fn mark(dir: &Path, block_id: &str) {
     let path = marker_path(dir, block_id);
     let now = now_secs();
     let _ = fs::write(path, format!("{now}\n"));
-}
-
-/// Removes a pending marker once the window is attached or abandoned.
-pub fn clear(dir: &Path, block_id: &str) {
-    let _ = fs::remove_file(marker_path(dir, block_id));
 }
 
 /// Returns whether `block_id` was marked pending within `ttl`, pruning stale
@@ -81,13 +75,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn marks_checks_and_clears_pending_blocks() {
+    fn marks_and_checks_pending_blocks() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!is_pending(dir.path(), "block:abc", PENDING_TTL));
         mark(dir.path(), "block:abc");
         assert!(is_pending(dir.path(), "block:abc", PENDING_TTL));
-        clear(dir.path(), "block:abc");
-        assert!(!is_pending(dir.path(), "block:abc", PENDING_TTL));
+        assert!(!is_pending(dir.path(), "block:other", PENDING_TTL));
     }
 
     #[test]

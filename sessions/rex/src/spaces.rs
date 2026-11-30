@@ -56,12 +56,6 @@ pub struct SpaceInfo {
     #[serde(default)]
     pub meta: BTreeMap<String, Value>,
     #[serde(default)]
-    pub folder: Option<String>,
-    #[serde(default)]
-    pub active: bool,
-    #[serde(default)]
-    pub tabs: Option<Vec<TabInfo>>,
-    #[serde(default)]
     pub terminals: Vec<TerminalInfo>,
 }
 
@@ -72,48 +66,13 @@ impl SpaceInfo {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
     }
-
-    pub fn has_rex(&self) -> bool {
-        self.rex_session().is_some()
-            || self.terminals.iter().any(|t| {
-                t.session
-                    .as_ref()
-                    .is_some_and(|handle| handle.provider == "rex")
-            })
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TabInfo {
-    pub id: String,
-    #[serde(default)]
-    pub slot: Option<u8>,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub named: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TerminalInfo {
     pub address: String,
     #[serde(default)]
-    pub tab: Option<String>,
-    #[serde(default)]
-    pub folder: Option<String>,
-    #[serde(default)]
-    pub program: Option<String>,
-    #[serde(default)]
     pub session: Option<Handle>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct CurrentPlace {
-    pub space: String,
-    #[serde(default)]
-    pub tab: Option<String>,
-    #[serde(default)]
-    pub window: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -215,11 +174,6 @@ pub fn ls() -> Result<SpaceList> {
     serde_json::from_str(&out).context("parsing `space ls --json`")
 }
 
-pub fn current() -> Result<CurrentPlace> {
-    let out = run_space(&["current", "--json"])?;
-    serde_json::from_str(&out).context("parsing `space current --json`")
-}
-
 pub fn new_space(
     dir: Option<&Path>,
     name: Option<&str>,
@@ -304,62 +258,6 @@ pub fn open_terminal(
     }
     let out = run_space_owned(&args)?;
     serde_json::from_str(&out).context("parsing `space terminal --json`")
-}
-
-pub fn open_local_terminal(
-    space: Option<&str>,
-    beside: Option<&str>,
-    silent: bool,
-    command: &[String],
-) -> Result<()> {
-    let mut args: Vec<String> = vec!["terminal".into()];
-    if let Some(beside) = beside {
-        args.push("--beside".into());
-        args.push(beside.to_string());
-    } else if let Some(space) = space {
-        args.push("-s".into());
-        args.push(space.to_string());
-    }
-    if silent {
-        args.push("--silent".into());
-    }
-    if !command.is_empty() {
-        args.push("--".into());
-        args.extend(command.iter().cloned());
-    }
-    let _ = run_space_owned(&args)?;
-    Ok(())
-}
-
-pub fn open_local_tab(
-    space: Option<&str>,
-    dir: Option<&Path>,
-    name: Option<&str>,
-    silent: bool,
-    command: &[String],
-) -> Result<()> {
-    let mut args: Vec<String> = vec!["tab".into(), "new".into()];
-    if let Some(space) = space {
-        args.push("-s".into());
-        args.push(space.to_string());
-    }
-    if silent {
-        args.push("--silent".into());
-    }
-    if let Some(name) = name.filter(|n| !n.is_empty()) {
-        args.push("--name".into());
-        args.push(name.to_string());
-    }
-    if let Some(dir) = dir.filter(|d| d.is_dir()) {
-        args.push("--dir".into());
-        args.push(dir.to_string_lossy().into_owned());
-    }
-    if !command.is_empty() {
-        args.push("--".into());
-        args.extend(command.iter().cloned());
-    }
-    let _ = run_space_owned(&args)?;
-    Ok(())
 }
 
 pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {

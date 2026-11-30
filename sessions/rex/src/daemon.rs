@@ -1088,16 +1088,10 @@ mod tests {
             label: label.into(),
             named: true,
             meta,
-            folder: None,
-            active: false,
-            tabs: None,
             terminals: blocks
                 .iter()
                 .map(|(addr, tok)| TerminalInfo {
                     address: (*addr).into(),
-                    tab: Some(format!("{id}:1")),
-                    folder: None,
-                    program: None,
                     session: Some(Handle {
                         provider: "rex".into(),
                         token: (*tok).into(),

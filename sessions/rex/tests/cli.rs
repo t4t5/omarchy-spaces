@@ -2,7 +2,6 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 
@@ -173,124 +172,6 @@ fn ws_try_recv(stream: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
 
 fn ws_recv(stream: &mut UnixStream) -> (u8, Vec<u8>) {
     ws_try_recv(stream).unwrap()
-}
-
-fn write_fake_space(dir: &Path, log_path: &Path) -> std::path::PathBuf {
-    let bin = dir.join("fake-space");
-    let script = format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\n' "$*" >> {}
-case "${{1:-}}" in
-  new)
-    echo '{{"version":1,"id":"s1","tab":"s1:1","dir":"/tmp","window":"0x123"}}'
-    ;;
-  meta)
-    exit 0
-    ;;
-  *)
-    echo "unexpected args: $*" >&2
-    exit 1
-    ;;
-esac
-"#,
-        log_path.display()
-    );
-    fs::write(&bin, script).unwrap();
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-    bin
-}
-
-#[test]
-fn new_space_creates_rex_session_launches_space_exec_and_sets_meta() {
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("server.sock");
-    let log = dir.path().join("space.log");
-    let fake_space = write_fake_space(dir.path(), &log);
-    let project = dir.path().join("demo");
-    fs::create_dir_all(&project).unwrap();
-
-    let listener = UnixListener::bind(&sock).unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        assert_eq!(ws_handshake(&mut stream), "/api/control");
-        let _ = ws_recv(&mut stream);
-        ws_send(
-            &mut stream,
-            0x1,
-            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
-        );
-        let (_, req) = ws_recv(&mut stream);
-        let req: Value = serde_json::from_slice(&req).unwrap();
-        assert_eq!(req["method"], "session.create");
-        assert_eq!(req["payload"]["label"], "demo");
-        let resp = json!({
-            "type": "response",
-            "id": req["id"],
-            "payload": {
-                "session_id": "session:s1",
-                "initial_windows": [{"window_id": "window:w1", "block_ids": ["block:b1"]}]
-            }
-        });
-        ws_send(&mut stream, 0x1, resp.to_string().as_bytes());
-    });
-
-    let out = Command::new(space_rex_bin())
-        .args(["--socket"])
-        .arg(&sock)
-        .args(["new", "--json", "--name", "demo"])
-        .arg(&project)
-        .env("SPACES_BIN", &fake_space)
-        .env("XDG_RUNTIME_DIR", dir.path())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    server.join().unwrap();
-
-    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["space"], "s1");
-    assert_eq!(parsed["window"], "0x123");
-    assert_eq!(parsed["rex_session"], "session:s1");
-    assert_eq!(parsed["rex_block"], "block:b1");
-
-    let calls = fs::read_to_string(&log).unwrap();
-    let lines: Vec<&str> = calls.lines().collect();
-    assert_eq!(lines.len(), 2, "calls: {calls}");
-    assert!(lines[0].contains("--exec --"));
-    assert!(lines[0].contains("attach block:b1"));
-    assert_eq!(lines[1], "meta set -s s1 rex.session session:s1");
-}
-
-#[test]
-fn new_space_falls_back_to_local_when_rex_offline() {
-    let dir = tempfile::tempdir().unwrap();
-    let missing_sock = dir.path().join("offline.sock");
-    let log = dir.path().join("space.log");
-    let fake_space = write_fake_space(dir.path(), &log);
-
-    let out = Command::new(space_rex_bin())
-        .args(["--socket"])
-        .arg(&missing_sock)
-        .args(["new", "--json", "--fallback-local"])
-        .arg(dir.path())
-        .env("SPACES_BIN", &fake_space)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["space"], "s1");
-    assert!(parsed.get("rex_session").is_none());
-
-    let calls = fs::read_to_string(&log).unwrap();
-    assert!(!calls.contains("--exec"));
 }
 
 #[test]
@@ -533,125 +414,6 @@ fn ls_prints_sessions_and_blocks_as_json() {
 }
 
 #[test]
-fn terminal_auto_uses_local_for_unlinked_space_and_rex_for_linked_space() {
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("server.sock");
-    let log = dir.path().join("space.log");
-    let fake_space = dir.path().join("fake-space-auto");
-    let script = format!(
-        r#"#!/usr/bin/env bash
-set -euo pipefail
-printf '%s\n' "$*" >> {}
-case "${{1:-}}" in
-  ls)
-    cat <<'EOF'
-{{"version":1,"monitors":[],"spaces":[
-  {{"id":"s1","label":"local","named":true,"meta":{{}},"active":true,"terminals":[]}},
-  {{"id":"s2","label":"remote","named":true,"meta":{{"rex.session":"session:r2"}},"active":false,"terminals":[]}}
-]}}
-EOF
-    ;;
-  current)
-    echo '{{"version":1,"space":"s1","tab":"s1:1","window":null,"source":"focused"}}'
-    ;;
-  terminal)
-    echo '{{"version":1,"space":"s2","tab":"s2:1","dir":"/tmp","window":"0x222"}}'
-    ;;
-  *)
-    echo "unexpected args: $*" >&2
-    exit 1
-    ;;
-esac
-"#,
-        log.display()
-    );
-    fs::write(&fake_space, script).unwrap();
-    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
-
-    // 1. Unlinked space s1 -> opens a plain local terminal without touching Rex.
-    let out = Command::new(space_rex_bin())
-        .args(["--socket"])
-        .arg(&sock)
-        .args(["terminal", "--auto"])
-        .env("SPACES_BIN", &fake_space)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let calls = fs::read_to_string(&log).unwrap();
-    assert!(
-        calls.lines().any(|l| l == "terminal"),
-        "expected plain `space terminal`, got:\n{calls}"
-    );
-    assert!(!calls.contains("--exec"), "unexpected --exec:\n{calls}");
-
-    // 2. Linked space s2 -> creates a Rex window in session:r2 and launches via --exec.
-    let listener = UnixListener::bind(&sock).unwrap();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        ws_handshake(&mut stream);
-        let _ = ws_recv(&mut stream);
-        ws_send(
-            &mut stream,
-            0x1,
-            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
-        );
-        for _ in 0..2 {
-            let (_, raw) = ws_recv(&mut stream);
-            let req: Value = serde_json::from_slice(&raw).unwrap();
-            let id = req["id"].as_str().unwrap();
-            let payload = match req["method"].as_str().unwrap() {
-                "session.attach" => {
-                    assert_eq!(req["payload"]["session_id"], "session:r2");
-                    json!({"view": {}})
-                }
-                "session.new_window" => {
-                    assert_eq!(req["payload"]["session_id"], "session:r2");
-                    json!({"window_id": "window:w2", "block_ids": ["block:b2"]})
-                }
-                other => panic!("unexpected method {other}"),
-            };
-            ws_send(
-                &mut stream,
-                0x1,
-                json!({"type": "response", "id": id, "payload": payload})
-                    .to_string()
-                    .as_bytes(),
-            );
-        }
-    });
-
-    fs::write(&log, "").unwrap();
-    let out = Command::new(space_rex_bin())
-        .args(["--socket"])
-        .arg(&sock)
-        .args(["terminal", "--auto", "-s", "s2", "--json"])
-        .env("SPACES_BIN", &fake_space)
-        .env("XDG_RUNTIME_DIR", dir.path())
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    server.join().unwrap();
-
-    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["rex_session"], "session:r2");
-    assert_eq!(parsed["rex_block"], "block:b2");
-
-    let calls = fs::read_to_string(&log).unwrap();
-    assert!(
-        calls.contains("--exec --") && calls.contains("attach block:b2"),
-        "calls:\n{calls}"
-    );
-}
-
-#[test]
 fn shell_subcommand_creates_rex_session_attaches_and_falls_back_to_local_shell() {
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("server.sock");
@@ -687,21 +449,7 @@ esac
     fs::write(&fake_space, script).unwrap();
     fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. `--auto` in an unlinked space execs `$SHELL` without touching Rex.
-    let out = Command::new(space_rex_bin())
-        .args(["--socket"])
-        .arg(&sock)
-        .args(["shell", "--auto"])
-        .env("SPACES_BIN", &fake_space)
-        .env("SPACE_ID", "s1")
-        .env("SHELL", &fallback_shell)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "LOCAL-SHELL\n");
-
-    // 2. When Rex is offline, `space-rex shell` warns and falls back to `$SHELL`.
+    // 1. When Rex is offline, `space-rex shell` warns and falls back to `$SHELL`.
     let out = Command::new(space_rex_bin())
         .args(["--socket"])
         .arg(&sock)
@@ -716,7 +464,7 @@ esac
     assert_eq!(String::from_utf8_lossy(&out.stdout), "LOCAL-SHELL\n");
     assert!(String::from_utf8_lossy(&out.stderr).contains("starting local shell"));
 
-    // 3. When Rex is online, `space-rex shell` creates a session, sets `rex.session`,
+    // 2. When Rex is online, `space-rex shell` creates a session, sets `rex.session`,
     //    and attaches in-place.
     fs::write(&log, "").unwrap();
     let listener = UnixListener::bind(&sock).unwrap();
