@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
-use space_session::{Handle, WindowReport};
+use space_session::{Handle, Restore, WindowReport};
 
 use crate::agent::{self, Conversation};
 use crate::folder::Folder;
@@ -55,15 +55,8 @@ pub struct Shell {
     pub agent: Option<Agent>,
     /// The conversation the agent it's running is in, to pick up again.
     pub conversation: Option<Conversation>,
-    /// Command argv to restore this window under `space shell` on
-    /// `space restore`.
-    pub restore: Option<Vec<String>>,
-    /// Whether `restore` should run inside the user's interactive shell
-    /// (`space shell --in-shell`) instead of as the terminal's sole process.
-    pub restore_in_shell: bool,
-    /// Explicit working directory required to run `restore` (e.g. from OSC 7577
-    /// `cwd`).
-    pub restore_cwd: Option<PathBuf>,
+    /// How `space restore` brings this window back, when it says.
+    pub restore: Option<Restore>,
 }
 
 /// What a terminal's agent is doing.
@@ -198,18 +191,13 @@ struct FakeReport {
     checkout: Option<String>,
     #[serde(default)]
     program: Option<String>,
-    #[serde(default)]
-    restore: Option<Vec<String>>,
-    #[serde(default)]
-    restore_in_shell: bool,
-    #[serde(default)]
-    restore_cwd: Option<String>,
+    #[serde(default, deserialize_with = "space_session::deserialize_restore")]
+    restore: Option<Restore>,
 }
 
 /// Combined fields from a window's reports (`windows/<pid>.json`), ordered
 /// outermost -> innermost:
-/// - `restore` (with `restore_in_shell` / `restore_cwd`) comes from the
-///   outermost report that sets a non-empty `restore` (so the adapter's
+/// - `restore` comes from the outermost report that has one (so the adapter's
 ///   accepted OSC 7577 record wins over an inner companion's file).
 /// - Every other field comes from the innermost report that sets it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -220,26 +208,14 @@ pub struct CombinedReport {
     pub folder: Option<String>,
     pub checkout: Option<String>,
     pub program: Option<String>,
-    pub restore: Option<Vec<String>>,
-    pub restore_in_shell: bool,
-    pub restore_cwd: Option<PathBuf>,
+    pub restore: Option<Restore>,
 }
 
 pub fn combine_reports(reports: &[WindowReport]) -> CombinedReport {
-    let mut combined = CombinedReport::default();
-    if let Some(outer) = reports.iter().find(|r| {
-        r.restore
-            .as_ref()
-            .is_some_and(|a| a.first().is_some_and(|s| !s.is_empty()))
-    }) {
-        combined.restore = outer.restore.clone();
-        combined.restore_in_shell = outer.restore_in_shell;
-        combined.restore_cwd = outer
-            .restore_cwd
-            .as_deref()
-            .filter(|c| !c.is_empty())
-            .map(PathBuf::from);
-    }
+    let mut combined = CombinedReport {
+        restore: reports.iter().find_map(|r| r.restore.clone()),
+        ..CombinedReport::default()
+    };
     for report in reports {
         if let Some(session) = &report.session {
             combined.session = Some(session.clone());
@@ -277,8 +253,6 @@ pub fn window_report(place: Place) -> Option<WindowReport> {
         report.checkout = parsed.checkout;
         report.program = parsed.program;
         report.restore = parsed.restore;
-        report.restore_in_shell = parsed.restore_in_shell;
-        report.restore_cwd = parsed.restore_cwd;
         return Some(report);
     }
     if place.of != 1 {
@@ -331,19 +305,7 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
                 .ok()
                 .and_then(|p| p.trim().parse().ok())
         });
-        let restore = fake_report
-            .as_ref()
-            .and_then(|a| a.restore.clone())
-            .filter(|argv| argv.first().is_some_and(|arg| !arg.is_empty()));
-        let restore_in_shell =
-            restore.is_some() && fake_report.as_ref().is_some_and(|a| a.restore_in_shell);
-        let restore_cwd = restore.as_ref().and_then(|_| {
-            fake_report
-                .as_ref()
-                .and_then(|a| a.restore_cwd.as_deref())
-                .filter(|c| !c.is_empty())
-                .map(PathBuf::from)
-        });
+        let restore = fake_report.as_ref().and_then(|a| a.restore.clone());
         let session = fake_report.and_then(|a| a.session);
         return Some(Shell {
             pid: shell,
@@ -360,8 +322,6 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok()),
             restore,
-            restore_in_shell,
-            restore_cwd,
         });
     }
     let stat = Stat::read(shell)?;
@@ -448,8 +408,6 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             noted.and_then(|(_, noted)| noted.conversation)
         },
         restore: combined.restore,
-        restore_in_shell: combined.restore_in_shell,
-        restore_cwd: combined.restore_cwd,
     })
 }
 
@@ -495,8 +453,6 @@ fn reported_shell(shell_pid: u32, inner_pid: u32, reports: &[WindowReport]) -> S
             noted.and_then(|(_, noted)| noted.conversation)
         },
         restore: combined.restore,
-        restore_in_shell: combined.restore_in_shell,
-        restore_cwd: combined.restore_cwd,
     }
 }
 
@@ -888,8 +844,6 @@ mod tests {
             agent: None,
             conversation: None,
             restore: None,
-            restore_in_shell: false,
-            restore_cwd: None,
         };
         assert_eq!(at(Path::new("/p/ren"), Some("claude")).label(), "claude");
         assert_eq!(at(Path::new("/p/ren/src"), None).label(), "src");
@@ -901,12 +855,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut outer = WindowReport::new(9, "100");
         outer.folder = Some("/local/home".into());
-        outer.restore = Some(vec![
-            "/usr/bin/space-rex".into(),
-            "attach".into(),
-            "osc".into(),
-        ]);
-        outer.restore_in_shell = false;
+        let outer_restore = Restore {
+            argv: vec!["/usr/bin/nvim".into(), "-S".into()],
+            in_shell: true,
+            cwd: Some("/local/home".into()),
+        };
+        outer.restore = Some(outer_restore.clone());
 
         let mut inner = WindowReport::new(42, "12345");
         inner.session = Some(Handle {
@@ -917,9 +871,11 @@ mod tests {
         inner.folder = Some("/srv/app/src".into());
         inner.checkout = Some("/srv/app".into());
         inner.program = Some("pi".into());
-        inner.restore = Some(vec!["space-rex".into(), "attach".into(), "file".into()]);
+        let inner_restore = Restore::new(vec!["space-rex".into(), "attach".into(), "file".into()]);
+        inner.restore = Some(inner_restore.clone());
 
-        // Outermost restore wins; innermost wins for every other field.
+        // The outermost restore wins whole; innermost wins for every other
+        // field.
         let shell = reported_shell(10, 42, &[outer.clone(), inner.clone()]);
         assert_eq!(shell.pid, 10);
         assert_eq!(shell.inner_pid, Some(9001));
@@ -934,23 +890,13 @@ mod tests {
         assert_eq!(shell.folder_source, FolderSource::Remote);
         assert_eq!(shell.checkout, Some(Folder::here("/srv/app")));
         assert_eq!(shell.program.as_deref(), Some("pi"));
-        assert_eq!(
-            shell.restore,
-            Some(vec![
-                "/usr/bin/space-rex".into(),
-                "attach".into(),
-                "osc".into()
-            ])
-        );
+        assert_eq!(shell.restore, Some(outer_restore));
 
         // When outer has no restore, inner's restore counts.
         let mut outer_no_restore = outer;
         outer_no_restore.restore = None;
         let shell = reported_shell(10, 42, &[outer_no_restore, inner.clone()]);
-        assert_eq!(
-            shell.restore,
-            Some(vec!["space-rex".into(), "attach".into(), "file".into()])
-        );
+        assert_eq!(shell.restore, Some(inner_restore));
 
         // Startup state without `folder`/`checkout` falls back to launch cwd,
         // marked `Fallback` so it doesn't masquerade as a local folder.
@@ -970,11 +916,6 @@ mod tests {
         let shell = reported_shell(10, 42, &[local_state]);
         assert_eq!(shell.folder_source, FolderSource::Local);
         assert_eq!(shell.launch_folder(), Some(local_dir.as_path()));
-
-        // Empty or blank restore argv is ignored.
-        let mut empty_restore = inner;
-        empty_restore.restore = Some(vec!["".into()]);
-        assert_eq!(reported_shell(10, 42, &[empty_restore]).restore, None);
     }
 
     #[test]

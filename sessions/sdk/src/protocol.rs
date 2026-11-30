@@ -2,7 +2,10 @@
 //! `$XDG_RUNTIME_DIR/omarchy-spaces/windows/<pid>.json` and exposed in
 //! `space ls --json`, `space window ls --json`, and `space events`.
 
-use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Version of the ephemeral `windows/<pid>.json` runtime report file.
 pub const WINDOW_REPORT_VERSION: u32 = 1;
@@ -54,19 +57,79 @@ pub struct WindowReport {
     /// Foreground command name (`claude`, `nvim`), or `None` at the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
-    /// Command argv Spaces should run to bring this window back on
-    /// `space restore` (non-empty, no shell parsing).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore: Option<Vec<String>>,
-    /// Whether `restore` should run inside the user's interactive shell
-    /// (`space shell --in-shell`) rather than as the terminal's sole process.
+    /// How `space restore` brings this window back.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_restore",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restore: Option<Restore>,
+}
+
+/// How `space restore` brings a window back: the `restore` of a window report,
+/// of a saved terminal in `session.json`, and of an accepted OSC 7577 record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Restore {
+    /// The command, run without shell parsing. Never empty when read with
+    /// [`deserialize_restore`]. Give the program as an absolute path:
+    /// `space restore` runs it with Hyprland's `PATH`.
+    pub argv: Vec<String>,
+    /// Run `argv` as the foreground job of the user's interactive shell,
+    /// leaving the shell when it ends (`space shell --in-shell`), rather than
+    /// as the terminal's only process.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub restore_in_shell: bool,
-    /// Explicit working directory required to run `restore` (e.g. from OSC 7577
-    /// `cwd`). When set and the directory no longer exists on restore, the
-    /// command is not resumed.
+    pub in_shell: bool,
+    /// The directory `argv` needs (OSC 7577 `cwd`). When it's gone by
+    /// `space restore`, the window comes back without the command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore_cwd: Option<String>,
+    pub cwd: Option<PathBuf>,
+}
+
+impl Restore {
+    /// Runs `argv` as the terminal's only process, in the window's folder.
+    pub fn new(argv: Vec<String>) -> Self {
+        Self {
+            argv,
+            in_shell: false,
+            cwd: None,
+        }
+    }
+}
+
+/// Reads an optional [`Restore`], for `#[serde(deserialize_with)]`.
+///
+/// A `restore` that isn't a [`Restore`], or can't run (an empty `argv` or
+/// program), reads as `None` rather than failing, so a bad one never costs
+/// the rest of its report or saved window. An empty `cwd` reads as none.
+pub fn deserialize_restore<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Restore>, D::Error> {
+    #[derive(Deserialize)]
+    struct Fields {
+        argv: Vec<String>,
+        #[serde(default)]
+        in_shell: bool,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Wire {
+        Restore(Fields),
+        Other(IgnoredAny),
+    }
+    let Some(Wire::Restore(fields)) = Option::<Wire>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let runnable = fields
+        .argv
+        .first()
+        .is_some_and(|program| !program.is_empty());
+    Ok(runnable.then(|| Restore {
+        argv: fields.argv,
+        in_shell: fields.in_shell,
+        cwd: fields.cwd.filter(|dir| !dir.as_os_str().is_empty()),
+    }))
 }
 
 impl WindowReport {
@@ -83,8 +146,6 @@ impl WindowReport {
             checkout: None,
             program: None,
             restore: None,
-            restore_in_shell: false,
-            restore_cwd: None,
         }
     }
 }
@@ -108,24 +169,64 @@ mod tests {
             folder: Some("/srv/app/src".into()),
             checkout: Some("/srv/app".into()),
             program: Some("claude".into()),
-            restore: Some(vec![
+            restore: Some(Restore::new(vec![
                 "space-rex".into(),
                 "attach".into(),
                 "hal-1:pane-3".into(),
-            ]),
-            restore_in_shell: false,
-            restore_cwd: None,
+            ])),
         };
         let json = serde_json::to_string(&report).unwrap();
         let parsed: WindowReport = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, report);
 
         let mut in_shell = report;
-        in_shell.restore_in_shell = true;
-        in_shell.restore_cwd = Some("/home/user/project".into());
-        let json = serde_json::to_string(&in_shell).unwrap();
-        let parsed: WindowReport = serde_json::from_str(&json).unwrap();
+        in_shell.restore = Some(Restore {
+            argv: vec!["lazygit".into()],
+            in_shell: true,
+            cwd: Some("/home/user/project".into()),
+        });
+        let json = serde_json::to_value(&in_shell).unwrap();
+        assert_eq!(
+            json["restore"],
+            serde_json::json!({ "argv": ["lazygit"], "in_shell": true, "cwd": "/home/user/project" })
+        );
+        let parsed: WindowReport = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, in_shell);
+    }
+
+    #[test]
+    fn reads_restore_leniently() {
+        let restore_of = |restore: &str| {
+            let raw = format!(
+                r#"{{"pid":7,"started":"1","session":{{"provider":"p","token":"t"}},"restore":{restore}}}"#
+            );
+            let report: WindowReport = serde_json::from_str(&raw).unwrap();
+            assert!(report.session.is_some(), "the rest of the report counts");
+            report.restore
+        };
+        assert_eq!(
+            restore_of(r#"{"argv":["/bin/x","a"]}"#),
+            Some(Restore::new(vec!["/bin/x".into(), "a".into()]))
+        );
+        assert_eq!(
+            restore_of(r#"{"argv":["/bin/x"],"in_shell":true,"cwd":"/p"}"#),
+            Some(Restore {
+                argv: vec!["/bin/x".into()],
+                in_shell: true,
+                cwd: Some("/p".into()),
+            })
+        );
+        assert_eq!(
+            restore_of(r#"{"argv":["/bin/x"],"cwd":""}"#).unwrap().cwd,
+            None
+        );
+        assert_eq!(restore_of(r#"{"argv":[]}"#), None);
+        assert_eq!(restore_of(r#"{"argv":[""]}"#), None);
+        assert_eq!(restore_of("null"), None);
+        // Anything that isn't a `Restore`, such as a bare argv array.
+        assert_eq!(restore_of(r#"["/bin/x","a"]"#), None);
+        assert_eq!(restore_of(r#""/bin/x""#), None);
+        assert_eq!(restore_of(r#"{"argv":"/bin/x"}"#), None);
     }
 
     #[test]
@@ -135,8 +236,6 @@ mod tests {
         assert_eq!(parsed.version, WINDOW_REPORT_VERSION);
         assert_eq!(parsed.session, None);
         assert_eq!(parsed.restore, None);
-        assert!(!parsed.restore_in_shell);
-        assert_eq!(parsed.restore_cwd, None);
 
         let value = serde_json::to_value(&parsed).unwrap();
         assert_eq!(

@@ -8,7 +8,7 @@ pub mod runtime;
 pub mod spaces;
 pub mod tty;
 
-pub use protocol::{Handle, WINDOW_REPORT_VERSION, WindowReport};
+pub use protocol::{Handle, Restore, WINDOW_REPORT_VERSION, WindowReport, deserialize_restore};
 pub use runtime::{
     ReportGuard, build_interactive_argv, build_resume_interactive_argv, hyprland_alive,
     is_known_shell_path, list_live_reports, parse_etc_shells, process_started, read_window_report,

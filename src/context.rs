@@ -207,8 +207,6 @@ mod tests {
                     agent: None,
                     conversation: None,
                     restore: None,
-                    restore_in_shell: false,
-                    restore_cwd: None,
                 },
             }],
         );

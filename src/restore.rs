@@ -110,14 +110,7 @@ pub(crate) fn session_of(
                         .space_windows
                         .iter()
                         .find(|w| w.address == t.address)?;
-                    let restore = t
-                        .shell
-                        .restore
-                        .as_ref()
-                        .filter(|argv| argv.first().is_some_and(|arg| !arg.is_empty()))
-                        .cloned();
-                    let restore_in_shell = restore.is_some() && t.shell.restore_in_shell;
-                    let restore_cwd = restore.as_ref().and_then(|_| t.shell.restore_cwd.clone());
+                    let restore = t.shell.restore.clone();
                     let conversation = if restore.is_some() {
                         None
                     } else {
@@ -131,8 +124,6 @@ pub(crate) fn session_of(
                         folder: Some(folder),
                         conversation,
                         restore,
-                        restore_in_shell,
-                        restore_cwd,
                     });
                     session_window(snapshot, window, kind, before)
                 })
@@ -763,30 +754,21 @@ fn restored_command_for_uid(
     euid: u32,
 ) -> String {
     let running_as_root = euid == 0;
-    let raw_restore = (!running_as_root)
-        .then(|| {
-            terminal
-                .restore
-                .as_ref()
-                .filter(|argv| argv.first().is_some_and(|arg| !arg.is_empty()))
-        })
-        .flatten();
-
-    // When a restore record specified an explicit `cwd` (OSC 7577 `cwd`) and
-    // that directory no longer exists, don't resume the command.
-    let (restore_argv, explicit_cwd) = match (raw_restore, terminal.restore_cwd.as_deref()) {
-        (Some(_), Some(cwd)) if !cwd.is_dir() => (None, None),
-        (Some(argv), Some(cwd)) => (Some(argv), Some(cwd.to_path_buf())),
-        (other, _) => (other, None),
-    };
-
-    let dir = explicit_cwd.unwrap_or_else(|| {
-        terminal::launch_dir(
+    // Root never resumes commands, and one whose `cwd` is gone comes back
+    // without it.
+    let restore = terminal
+        .restore
+        .as_ref()
+        .filter(|_| !running_as_root)
+        .filter(|restore| restore.cwd.as_deref().is_none_or(Path::is_dir));
+    let dir = match restore.and_then(|restore| restore.cwd.clone()) {
+        Some(cwd) => cwd,
+        None => terminal::launch_dir(
             terminal.folder.as_ref().map(Folder::path),
-            restore_argv.is_some() && !terminal.restore_in_shell,
-        )
-    });
-    let encoded_run = restore_argv.and_then(|argv| shell::encode_run(argv).ok());
+            restore.is_some_and(|restore| !restore.in_shell),
+        ),
+    };
+    let encoded_run = restore.and_then(|restore| shell::encode_run(&restore.argv).ok());
     let resume = if !running_as_root && encoded_run.is_none() {
         terminal
             .conversation
@@ -802,7 +784,7 @@ fn restored_command_for_uid(
     let command = match (&encoded_run, &resume) {
         (Some(run), _) => {
             env.push((shell::RUN, run));
-            if terminal.restore_in_shell {
+            if restore.is_some_and(|restore| restore.in_shell) {
                 launch::resume_in_shell_terminal()
             } else {
                 launch::exec_terminal()
@@ -901,17 +883,18 @@ fn on_monitor(rect: Rect, monitor: Option<&hypr::Monitor>) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use space_session::Restore;
 
     #[test]
     fn restored_command_uses_exec_and_home_for_remote_restore_argv() {
         let config = Config::default();
         let remote = session::Terminal {
             folder: Some(Folder::here("/nonexistent-remote-host/srv/api")),
-            restore: Some(vec![
+            restore: Some(Restore::new(vec![
                 "space-rex".into(),
                 "attach".into(),
                 "hal-1:pane-7".into(),
-            ]),
+            ])),
             ..Default::default()
         };
         let cmd = restored_command_for_uid(&config, "s1", &remote, "tok-1", 1000);
@@ -932,9 +915,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let in_shell = session::Terminal {
             folder: Some(Folder::here("/")),
-            restore: Some(vec!["lazygit".into()]),
-            restore_in_shell: true,
-            restore_cwd: Some(tmp.path().to_path_buf()),
+            restore: Some(Restore {
+                argv: vec!["lazygit".into()],
+                in_shell: true,
+                cwd: Some(tmp.path().to_path_buf()),
+            }),
             ..Default::default()
         };
         let cmd = restored_command_for_uid(&config, "s1", &in_shell, "tok-in", 1000);
@@ -948,12 +933,14 @@ mod tests {
             "{cmd}"
         );
 
-        // Missing `restore_cwd` drops the resume command and opens a plain shell.
+        // A missing `cwd` drops the resume command and opens a plain shell.
         let gone_cwd = session::Terminal {
             folder: Some(Folder::here(tmp.path())),
-            restore: Some(vec!["lazygit".into()]),
-            restore_in_shell: true,
-            restore_cwd: Some(tmp.path().join("no-such-dir")),
+            restore: Some(Restore {
+                argv: vec!["lazygit".into()],
+                in_shell: true,
+                cwd: Some(tmp.path().join("no-such-dir")),
+            }),
             ..Default::default()
         };
         let cmd = restored_command_for_uid(&config, "s1", &gone_cwd, "tok-gone", 1000);
@@ -964,10 +951,10 @@ mod tests {
         let as_root = restored_command_for_uid(&config, "s1", &remote, "tok-root", 0);
         assert!(!as_root.contains("SPACES_RUN="), "{as_root}");
 
-        // Empty/blank restore argv falls back to a normal shell.
+        // An empty argv falls back to a normal shell.
         let empty = session::Terminal {
             folder: Some(Folder::here("/nonexistent-remote-host/srv/api")),
-            restore: Some(vec!["".into()]),
+            restore: Some(Restore::new(vec!["".into()])),
             ..Default::default()
         };
         let fallback = restored_command_for_uid(&config, "s1", &empty, "tok-2", 1000);

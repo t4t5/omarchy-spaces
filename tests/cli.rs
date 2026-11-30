@@ -5376,7 +5376,7 @@ fn attached_session_surfaces_in_ls_window_events_and_restores_via_exec() {
             "folder": "/nonexistent-remote/srv/api/src",
             "checkout": "/nonexistent-remote/srv/api",
             "program": "claude",
-            "restore": ["space-rex", "attach", "hal-1:pane-1"]
+            "restore": { "argv": ["space-rex", "attach", "hal-1:pane-1"] }
         })
         .to_string(),
     )
@@ -5420,7 +5420,7 @@ fn attached_session_surfaces_in_ls_window_events_and_restores_via_exec() {
             "folder": "/nonexistent-remote/srv/api/src",
             "checkout": "/nonexistent-remote/srv/api",
             "program": "claude",
-            "restore": ["space-rex", "attach", "hal-1:pane-2"]
+            "restore": { "argv": ["space-rex", "attach", "hal-1:pane-2"] }
         })
         .to_string(),
     )
@@ -5448,7 +5448,7 @@ fn attached_session_surfaces_in_ls_window_events_and_restores_via_exec() {
 
     // Wait for `session.json` to settle with the updated `restore` argv.
     let session_path = env.state().join("session.json");
-    let want_restore = json!(["space-rex", "attach", "hal-1:pane-2"]);
+    let want_restore = json!({ "argv": ["space-rex", "attach", "hal-1:pane-2"] });
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
         if let Ok(text) = fs::read_to_string(&session_path)
@@ -5527,7 +5527,7 @@ fn restore_fast_exit_returns_immediately_instead_of_timing_out() {
                     "tab": 1,
                     "terminal": {
                         "folder": "/nonexistent-remote/srv/gone",
-                        "restore": ["/bin/sh", "-c", "exit 0"]
+                        "restore": { "argv": ["/bin/sh", "-c", "exit 0"] }
                     },
                     "address": "0x1"
                 }]
@@ -5583,7 +5583,7 @@ fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() 
             "folder": "/nonexistent-remote/srv/api/src",
             "checkout": "/nonexistent-remote/srv/api",
             "program": "claude",
-            "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"]
+            "restore": { "argv": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"] }
         })
         .to_string(),
     )
@@ -5619,7 +5619,7 @@ fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() 
             "folder": "/nonexistent-remote/srv/api/src",
             "checkout": "/nonexistent-remote/srv/api",
             "program": "claude",
-            "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-2"]
+            "restore": { "argv": ["/usr/bin/space-rex", "attach", "hal-1:pane-2"] }
         })
         .to_string(),
     )
@@ -5673,7 +5673,7 @@ fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() 
             "folder": "/nonexistent-remote/srv/api/src",
             "checkout": "/nonexistent-remote/srv/api",
             "program": "claude",
-            "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-3"]
+            "restore": { "argv": ["/usr/bin/space-rex", "attach", "hal-1:pane-3"] }
         })
         .to_string(),
     )
@@ -5723,7 +5723,7 @@ fn restore_finished_refreshes_background_space_sessions_before_firing() {
             "session": { "provider": "rex", "token": "hal-1:bg" },
             "folder": "/nonexistent-remote/srv/bg",
             "program": "claude",
-            "restore": ["/usr/bin/space-rex", "attach", "hal-1:bg"]
+            "restore": { "argv": ["/usr/bin/space-rex", "attach", "hal-1:bg"] }
         })
         .to_string(),
     )
@@ -5930,7 +5930,7 @@ fn space_shell_pty_tracks_osc_7577_and_local_osc7_and_ignores_spoofed_output() {
     // 1. Prints a spoofed OSC 7577 (wrong token, like `cat` of a file) -> must NOT create a record.
     // 2. Prints a remote OSC 7 (`file://other-host/srv/api`) -> must NOT set folder.
     // 3. Prints a local OSC 7 (`file://localhost/<local_dir>`) -> sets folder.
-    // 4. Spawns a subshell (`sh -c ...`) implementing `resume-wrap ssh hal-1` -> sets `restore` with `restore_in_shell: true`.
+    // 4. Spawns a subshell (`sh -c ...`) implementing `resume-wrap ssh hal-1` -> sets `restore` with `in_shell: true`.
     let script = tmp.path().join("osc-test.sh");
     fs::write(
         &script,
@@ -6019,9 +6019,10 @@ sh -c '
         report["folder"],
         json!(local_dir.to_string_lossy().as_ref())
     );
-    assert_eq!(report["restore"], json!(["resume-wrap", "ssh", "hal-1"]));
-    assert_eq!(report["restore_in_shell"], json!(true));
-    assert_eq!(report["restore_cwd"], Value::Null);
+    assert_eq!(
+        report["restore"],
+        json!({ "argv": ["resume-wrap", "ssh", "hal-1"], "in_shell": true })
+    );
 }
 
 #[test]
@@ -6048,9 +6049,11 @@ fn osc_7577_record_takes_precedence_over_agent_conversation_and_restores() {
     fs::write(
         env.cwds().join(format!("{pid1}.window")),
         json!({
-            "restore": ["pi", "--session", "abc123"],
-            "restore_in_shell": true,
-            "restore_cwd": app.to_string_lossy().as_ref(),
+            "restore": {
+                "argv": ["pi", "--session", "abc123"],
+                "in_shell": true,
+                "cwd": app.to_string_lossy().as_ref(),
+            },
         })
         .to_string(),
     )
@@ -6074,9 +6077,14 @@ fn osc_7577_record_takes_precedence_over_agent_conversation_and_restores() {
     let mut saved: Value =
         serde_json::from_str(&fs::read_to_string(&session_path).unwrap()).unwrap();
     let term = &saved["spaces"][0]["windows"][0]["terminal"];
-    assert_eq!(term["restore"], json!(["pi", "--session", "abc123"]));
-    assert_eq!(term["restore_in_shell"], json!(true));
-    assert_eq!(term["restore_cwd"], json!(app.to_string_lossy().as_ref()));
+    assert_eq!(
+        term["restore"],
+        json!({
+            "argv": ["pi", "--session", "abc123"],
+            "in_shell": true,
+            "cwd": app.to_string_lossy().as_ref(),
+        })
+    );
     assert_eq!(
         term["conversation"],
         Value::Null,

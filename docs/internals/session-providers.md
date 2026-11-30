@@ -37,7 +37,7 @@ Any live window process—a non-terminal window, the `space shell` adapter, or a
   "folder": "/srv/remote-api/src",
   "checkout": "/srv/remote-api",
   "program": "claude",
-  "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"]
+  "restore": { "argv": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"] }
 }
 ```
 
@@ -47,7 +47,7 @@ Any live window process—a non-terminal window, the `space shell` adapter, or a
 - `folder`, `checkout`, and `program` override `/proc` probing for tab labels and space names. When `checkout` is set, Spaces names the space after `checkout` directly without probing `.git` locally.
 - A space's own folder is where its new local terminals open, so a remote `folder` (including remote-host OSC 7) never replaces a local one. Spaces takes the space's folder from the terminal the space follows when that terminal's folder is on this computer, else from its first local terminal. A remote session's `checkout` (or `folder`) fills in only while the space has no local folder, so a remote-only space keeps its name.
 - `child_pid` and `foreground_pid` are optional hints for local multiplexers so `space current` / `space status --pid` (`child_pid`) and built-in agent adapters (`foreground_pid`) still match the outer window.
-- `restore` is an optional non-empty command argv (no shell parsing) telling `space restore` how to bring the window back, with optional `restore_in_shell` (run inside `$SHELL` rather than closing on exit) and `restore_cwd` (explicit directory required to resume).
+- `restore` is optional and tells `space restore` how to bring the window back: `{ argv, in_shell, cwd }`. `argv` is the command, run without shell parsing; give its program as an absolute path (see below). `in_shell` (default `false`) runs it as the foreground job of the user's shell, leaving the shell when it ends, rather than as the terminal's only process. `cwd` is the directory it needs: when that's gone by `space restore`, the window comes back without the command. A `restore` that isn't this shape, or has an empty `argv`, is ignored, and the rest of the report still counts.
 
 ## Program resume (OSC 7577 and `restore`)
 
@@ -56,7 +56,7 @@ Companions and terminal programs can declare how to resume themselves in either 
 1. **OSC 7577 (standard Program Resume Protocol):** `space shell` mints a per-terminal cryptographic `OSC7577_TOKEN` (except when running as root), verifies the SHA-256 `mac`, ±60s `time` window, replay monotonicity, same-user PID ancestry, and start time, and writes accepted records into the adapter's `windows/<pid>.json`. Ancestor records beat descendant records, and a record clears 2 seconds after its owner exits unless the terminal itself is ending.
 2. **Report file (`windows/<pid>.json`):** write `restore` directly in the report file with no signing required (also works in terminals that don't run under `space shell`).
 
-When a live terminal has a `restore` command, Spaces persists it in `session.json` (taking precedence over built-in per-agent conversation detection, which stays as a fallback). On `space restore`, Spaces replays `restore` under `space shell` (or `space shell --in-shell` when its owner wasn't the first process) in the window's original space, tab, split tree, monitor, and floating geometry, with zero provider RPCs or liveness checks. If `restore_cwd` was set and no longer exists, or if running as root, the command is not resumed.
+When a live terminal has a `restore` command, Spaces persists it in `session.json` (taking precedence over built-in per-agent conversation detection, which stays as a fallback). On `space restore`, Spaces replays `restore` under `space shell` (or `space shell --in-shell` when its owner wasn't the first process) in the window's original space, tab, split tree, monitor, and floating geometry, with zero provider RPCs or liveness checks. If its `cwd` was set and no longer exists, or if running as root, the command is not resumed.
 
 The attach program owns what happens next:
 

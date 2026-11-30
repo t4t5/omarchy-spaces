@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use space_session::Restore;
 
 use crate::agent::Conversation;
 use crate::browser::Browser;
@@ -137,17 +138,13 @@ pub struct Terminal {
     /// reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
-    /// Command argv to run under `space shell` on `space restore`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore: Option<Vec<String>>,
-    /// Whether `restore` should run inside the user's interactive shell
-    /// (`space shell --in-shell`) instead of as the terminal's sole process.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub restore_in_shell: bool,
-    /// Explicit working directory required to run `restore` (e.g. from OSC 7577
-    /// `cwd`). When set and missing on restore, the command is not resumed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore_cwd: Option<PathBuf>,
+    /// How `space restore` brings it back, as its window reported.
+    #[serde(
+        default,
+        deserialize_with = "space_session::deserialize_restore",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restore: Option<Restore>,
 }
 
 impl Window {
@@ -693,11 +690,21 @@ mod tests {
         let mut with_restore = session("a", &["/srv/app"]);
         with_restore.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
             folder: Some(Folder::here("/srv/app")),
-            restore: Some(vec!["space-rex".into(), "attach".into(), "tok-1".into()]),
+            restore: Some(Restore {
+                argv: vec!["space-rex".into(), "attach".into(), "tok-1".into()],
+                in_shell: true,
+                cwd: Some("/srv/app".into()),
+            }),
             ..Default::default()
         });
         write(&path, &with_restore).unwrap();
         assert_eq!(read(&path).unwrap(), Some(with_restore));
+
+        // A `restore` of another shape is dropped, and the window still reads.
+        let saved = r#"{"version":1,"instance":"a","spaces":[{"windows":[
+            {"tab":1,"terminal":{"folder":"/x","restore":["space-rex","attach"]},"address":"0x/x"}]}]}"#;
+        fs::write(&path, saved).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(session("a", &["/x"])));
     }
 
     #[test]

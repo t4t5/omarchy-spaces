@@ -24,7 +24,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use space_session::osc7577;
 use space_session::{
-    ExitReason, Handle, HupPipe, RawGuard, ReportGuard, WINDOW_REPORT_VERSION, WinchPipe,
+    ExitReason, Handle, HupPipe, RawGuard, ReportGuard, Restore, WINDOW_REPORT_VERSION, WinchPipe,
     WindowReport, get_winsize, is_known_shell_path, parse_etc_shells, process_started,
     should_close_on_hangup, write_all_fd, write_window_report,
 };
@@ -111,7 +111,7 @@ fn claim_report(
         provider: "rex".into(),
         token: block_id.to_string(),
     });
-    report.restore = Some(restore_argv(block_id, explicit_socket));
+    report.restore = Some(Restore::new(restore_argv(block_id, explicit_socket)));
     report
 }
 
@@ -928,9 +928,7 @@ impl BlockTracker {
             folder: self.folder.clone(),
             checkout: None,
             program: self.program.clone(),
-            restore: Some(self.restore.clone()),
-            restore_in_shell: false,
-            restore_cwd: None,
+            restore: Some(Restore::new(self.restore.clone())),
         }
     }
 
@@ -1157,11 +1155,11 @@ mod tests {
         );
         assert_eq!(
             s.restore,
-            Some(vec![
+            Some(Restore::new(vec![
                 "/usr/bin/space-rex".into(),
                 "attach".into(),
                 "block:b1".into()
-            ])
+            ]))
         );
 
         let out = t.apply_event(&json!({

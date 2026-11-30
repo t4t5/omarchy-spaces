@@ -278,7 +278,7 @@ pub fn is_known_shell_path(path: &str, known_shells: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::Handle;
+    use crate::protocol::{Handle, Restore};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -298,9 +298,11 @@ mod tests {
             folder: Some("/srv/app".into()),
             checkout: None,
             program: Some("claude".into()),
-            restore: Some(vec!["space-rex".into(), "attach".into(), "t1".into()]),
-            restore_in_shell: false,
-            restore_cwd: None,
+            restore: Some(Restore::new(vec![
+                "space-rex".into(),
+                "attach".into(),
+                "t1".into(),
+            ])),
         };
         write_window_report(&path, &report).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;

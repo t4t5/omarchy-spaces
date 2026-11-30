@@ -3,8 +3,7 @@
 //!
 //! - **OSC 7501** (Program Status Protocol) and **OSC 133;A** (prompt start) ->
 //!   `$XDG_RUNTIME_DIR/omarchy-spaces/status/pid-<child_pid>.json`.
-//! - **OSC 7577** (Program Resume Protocol) -> `restore` (plus
-//!   `restore_in_shell` / `restore_cwd`) in
+//! - **OSC 7577** (Program Resume Protocol) -> `restore` in
 //!   `$XDG_RUNTIME_DIR/omarchy-spaces/windows/<adapter_pid>.json`.
 //! - **OSC 7** (working directory, local host only) -> `folder` in
 //!   `$XDG_RUNTIME_DIR/omarchy-spaces/windows/<adapter_pid>.json`.
@@ -19,14 +18,14 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use space_session::osc7577::{self, Outcome as ResumeOutcome, Report as ResumeReport};
 use space_session::{
-    RawGuard, ReportGuard, WinchPipe, WindowReport, process_started, write_all_fd,
+    RawGuard, ReportGuard, Restore, WinchPipe, WindowReport, process_started, write_all_fd,
     write_window_report,
 };
 
@@ -384,11 +383,7 @@ fn sync_adapter_report(
     }
     let mut report = WindowReport::new(adapter_pid, adapter_started);
     report.folder = local_folder.map(String::from);
-    if let Some(rec) = preferred {
-        report.restore = Some(rec.argv.clone());
-        report.restore_in_shell = rec.in_shell;
-        report.restore_cwd = rec.cwd.clone();
-    }
+    report.restore = preferred.map(|rec| rec.restore.clone());
     if write_window_report(report_path, &report).is_ok() {
         *report_written = true;
     }
@@ -461,9 +456,9 @@ impl ProcessInspector for ProcInspector {
 struct ResumeRecord {
     pid: u32,
     started: String,
-    argv: Vec<String>,
-    cwd: Option<String>,
-    in_shell: bool,
+    /// What the adapter reports as its window's `restore`: `in_shell` unless
+    /// its owner is the adapter's first process.
+    restore: Restore,
     seq: u64,
     exited_at: Option<Instant>,
 }
@@ -550,18 +545,18 @@ impl ResumeStore {
                 let rec = ResumeRecord {
                     pid,
                     started,
-                    argv,
-                    cwd,
-                    in_shell: pid != self.child_pid,
+                    restore: Restore {
+                        argv,
+                        in_shell: pid != self.child_pid,
+                        cwd: cwd.map(PathBuf::from),
+                    },
                     seq: self.next_seq,
                     exited_at: None,
                 };
-                let changed = self.records.get(&pid).is_none_or(|prev| {
-                    prev.argv != rec.argv
-                        || prev.cwd != rec.cwd
-                        || prev.in_shell != rec.in_shell
-                        || prev.started != rec.started
-                });
+                let changed = self
+                    .records
+                    .get(&pid)
+                    .is_none_or(|prev| prev.restore != rec.restore || prev.started != rec.started);
                 self.records.insert(pid, rec);
                 changed
             }
@@ -1225,8 +1220,8 @@ mod tests {
         ));
         let pref = store.preferred(&proc).unwrap();
         assert_eq!(pref.pid, 300);
-        assert!(pref.in_shell);
-        assert_eq!(pref.cwd.as_deref(), Some("/home/u/proj"));
+        assert!(pref.restore.in_shell);
+        assert_eq!(pref.restore.cwd.as_deref(), Some(Path::new("/home/u/proj")));
 
         // Ancestor (200) reports -> ancestor wins over descendant 300!
         assert!(store.apply_payload(&payload_of(200, &["nvim"], None), token, now_unix, &proc));
@@ -1241,7 +1236,7 @@ mod tests {
         ));
         let pref = store.preferred(&proc).unwrap();
         assert_eq!(pref.pid, 100);
-        assert!(!pref.in_shell);
+        assert!(!pref.restore.in_shell);
 
         // Clear for 100 falls back to 200.
         let clear100 = osc7577::format_clear(100, now_unix, token);
