@@ -121,8 +121,8 @@ enum Cmd {
         /// Open in this space's folder (defaults to caller's or active space).
         #[arg(short, long, conflicts_with = "beside")]
         space: Option<String>,
-        /// Open beside this window (as `hyprctl clients` shows it), splitting
-        /// its tab.
+        /// Open on this window's tab (as `hyprctl clients` shows it), next to
+        /// it when its tab is on screen.
         #[arg(long, value_name = "WINDOW", value_parser = window_address, conflicts_with = "space")]
         beside: Option<String>,
         /// Open the terminal in the background without switching focus to it.

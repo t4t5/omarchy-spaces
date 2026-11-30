@@ -85,7 +85,7 @@ space ls [--json]            # list spaces with window counts; --json, for scrip
 space events                 # a line of JSON each time something changes, for scripts
 space restore                # open the spaces from before the last restart again
 space restore <file>         # or those of an earlier session
-space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>]  # a terminal in the folder you are in, a space's, or beside a window; optionally runs a command
+space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>]  # a terminal in the folder you are in, a space's, or on a window's tab; optionally runs a command
 space watch [--sounds]       # what the plugin runs, and for it alone; --sounds also rings for agents
 ```
 

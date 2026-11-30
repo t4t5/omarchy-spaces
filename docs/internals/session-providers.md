@@ -17,7 +17,7 @@ space terminal --beside 0x55a4c1d0 --silent --json --exec -- space-rex attach ha
 Rather than bypassing `space shell`, `--exec` runs `<cmd...>` directly inside `space shell --exec`'s transparent PTY proxy (`src/pty.rs`) and exits when the command finishes so the terminal window closes cleanly instead of dropping into `$SHELL`.
 
 - **Live agent status for free:** OSC 7501 passes straight through the PTY byte stream (including over SSH and `hc attach`), so companions need no status-parsing code. For server-side or reconnect status updates, companions can write OSC 7501 to stdout or call `space status set <state> -w <addr>`.
-- **Targeting splits safely:** `space terminal --beside <window>` targets a Hyprland window address (`0x...`) instead of a tab id, because tab ids change when `space renumber` runs while window addresses stay stable for the lifetime of the window. Passing `--silent` opens the split on that window's workspace without stealing focus.
+- **Targeting splits safely:** `space terminal --beside <window>` opens the terminal on the same tab as a Hyprland window address (`0x...`) rather than a tab id, because tab ids change when `space renumber` runs while window addresses stay stable for the lifetime of the window. Hyprland decides where on the tab it goes: next to that window when its tab is on screen and `--silent` isn't set (Spaces focuses the window first), otherwise next to whichever window was last focused on that tab. Passing `--silent` opens it without stealing focus.
 - **Local launch directory:** Launching a desktop terminal emulator always uses an existing local directory (`$HOME` when a space's stored folder is a non-local remote path).
 
 ## Window self-reporting (`attached/<pid>.json`)
@@ -35,24 +35,37 @@ Any process running in a terminal (`space-rex attach`, `space-herdr attach`, or 
   "folder": "/srv/remote-api/src",
   "checkout": "/srv/remote-api",
   "program": "claude",
-  "restore": ["space-rex", "attach", "hal-1:pane-1"]
+  "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"]
 }
 ```
 
 - `started` is field 22 (process start time in clock ticks) of `/proc/<pid>/stat`. Spaces verifies `pid` and `started` before trusting the file, preventing recycled PIDs from reading stale state.
 - `session` (`{ provider, token }`) is optional and opaque to Spaces. When present, Spaces exposes it as `session` on the terminal in `space ls --json`, `space window ls --json`, and `space events`.
 - `folder`, `checkout`, and `program` override `/proc` probing for tab labels and space names. When `checkout` is set, Spaces names the space after `checkout` directly without probing `.git` locally.
+- A space's own folder is where its new local terminals open, so a remote `folder` never replaces a local one. Spaces takes the space's folder from the terminal the space follows when that terminal's folder is on this computer (any plain shell, or a companion terminal whose `folder` exists locally, such as a local multiplexer's), else from its first local terminal. A remote session's `checkout` (or `folder`) fills in only while the space has no local folder, so a remote-only space keeps its name.
 - `child_pid` and `foreground_pid` are optional hints for local multiplexers so `space current` / `space status --pid` (`child_pid`) and built-in agent adapters (`foreground_pid`) still match the outer window.
-- `restore` is an optional non-empty command argv (no shell parsing) telling `space restore` how to bring the window back.
+- `restore` is an optional non-empty command argv (no shell parsing) telling `space restore` how to bring the window back. Give its program as an absolute path (see below).
 
 ## Self-declared restore (`restore` argv)
 
-When a live window declares `"restore": ["space-rex", "attach", "hal-1:pane-1"]`, Spaces persists that argv alongside the window in `session.json`. On `space restore`, Spaces replays it under `space shell --exec` in the window's original space, tab, split tree, monitor, and floating geometry, with zero provider RPCs or liveness checks.
+When a live window declares `"restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"]`, Spaces persists that argv alongside the window in `session.json`. On `space restore`, Spaces replays it under `space shell --exec` in the window's original space, tab, split tree, monitor, and floating geometry, with zero provider RPCs or liveness checks.
 
 The attach program owns what happens next:
 
 - **Pane closed elsewhere while the laptop was off:** exit immediately. `space shell --exec` signals early exit so `space restore` doesn't stall waiting for a window to map, and `space restore` filters closed windows before arranging splits so remaining panes cleanly take the room.
 - **Server offline or network still coming up on boot:** stay open showing a reconnecting state so the window, split layout, and session handle stay intact until connectivity returns.
+
+Write the program as an absolute path, such as `std::env::current_exe()` in Rust. `space restore` starts it with Hyprland's `PATH`, which often lacks `~/.local/bin`, and a command that can't start closes its window at once, just as an attach for a pane that's gone would, so the session would silently not come back.
+
+## Closing a session when its window closes
+
+Spaces no longer closes companion sessions itself: whether closing a window ends its remote pane is the companion's decision. Get it wrong during a logout or a Hyprland restart and a remote agent is killed with nothing to undo it, so prefer this pattern:
+
+1. On `SIGHUP` (the window closed), the attach client always detaches, leaving the remote pane running.
+2. The long-running companion, which follows `space ls --json` or `space events`, notices that no window shows the pane's `session` any more.
+3. After a few seconds, if Hyprland is still running, the machine isn't shutting down (`space_session::shutting_down()`), and still no window shows the pane, the companion closes it on the server.
+
+On a logout or a Hyprland restart, either the companion stops with the graphical session or Hyprland is gone by the time the delay is up, so the panes survive. `space_session::should_close_on_hangup()` is a quicker check an attach client can make by itself (it waits 50 ms, then asks whether Hyprland still answers), but it's a guess made while the session may be ending, so use it only for panes that are cheap to lose.
 
 ## Watching changes (`space events`)
 
@@ -68,5 +81,5 @@ Rust companions can depend on the `space-session` crate in `sessions/sdk/`, whic
 
 - `Handle` and `AttachedState` types with `ATTACHED_STATE_VERSION`
 - `attached_dir()`, `write_attached_state()`, `read_attached_state()`, `StateGuard`, and `process_started()`
-- `should_close_on_hangup()` and `shutting_down()` so attach clients can distinguish `Super+W` window closes from Hyprland restarts or machine shutdowns
+- `should_close_on_hangup()` and `shutting_down()`, to tell a `Super+W` window close from a Hyprland restart or a shutdown (see [Closing a session when its window closes](#closing-a-session-when-its-window-closes))
 - `RawGuard`, `WinchPipe`, `HupPipe`, `ExitReason`, `get_winsize()`, and `write_all_fd()` for raw-TTY attach loops

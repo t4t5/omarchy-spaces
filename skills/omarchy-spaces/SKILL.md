@@ -103,7 +103,7 @@ space ls --json                 # spaces, tabs, data and agent status
 space current [--json]          # the space and tab a command run here acts on
 space new [dir] --silent --json [--exec] [-- <cmd...>] # open a space without going there; prints its id; optionally runs a command
 space tab new --silent --json [--exec] [-- <cmd...>]   # the same for a tab; -s <space> for another space
-space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>] # open a terminal in a space's folder or beside a window
+space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>] # open a terminal in a space's folder or on a window's tab
 space go <space>                # go to a space
 space go --nth <n>              # the space n places down the sidebar, home being 0
 space rename [space] <name>     # "" for its folder's name
