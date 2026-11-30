@@ -24,22 +24,6 @@ pub fn attached_dir() -> PathBuf {
         .join("omarchy-spaces/attached")
 }
 
-/// Acquires an exclusive advisory lock on `dir/<name>`, creating `dir` and the
-/// lock file if needed. Held until the returned [`File`] is dropped.
-pub fn lock_file(dir: &Path, name: &str) -> Result<File> {
-    fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
-    let path = dir.join(name);
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("can't open {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("can't lock {}", path.display()))?;
-    Ok(file)
-}
-
 /// Reads an [`AttachedState`] file for `pid` if it exists and matches `started`.
 pub fn read_attached_state(dir: &Path, pid: u32, started: &str) -> Option<AttachedState> {
     let path = dir.join(format!("{pid}.json"));
@@ -98,19 +82,28 @@ pub fn process_started(pid: u32) -> Option<String> {
 /// exited/crashed or the machine is shutting down, so open terminals survive
 /// restarts.
 pub fn should_close_on_hangup() -> bool {
-    let Some(signature) = env::var("HYPRLAND_INSTANCE_SIGNATURE")
-        .ok()
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(signature) = hyprland_signature() else {
         return true;
     };
     // Brief settle so an exiting compositor drops its socket first; the
     // terminal window is already gone on screen.
     std::thread::sleep(Duration::from_millis(50));
-    hyprland_alive(&signature) && !shutting_down()
+    hyprland_socket_alive(&signature) && !shutting_down()
 }
 
-fn hyprland_alive(signature: &str) -> bool {
+/// Whether the Hyprland instance named by `HYPRLAND_INSTANCE_SIGNATURE` is
+/// still answering IPC requests (`false` when unset or unreachable).
+pub fn hyprland_alive() -> bool {
+    hyprland_signature().is_some_and(|sig| hyprland_socket_alive(&sig))
+}
+
+fn hyprland_signature() -> Option<String> {
+    env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn hyprland_socket_alive(signature: &str) -> bool {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -167,11 +160,6 @@ pub fn is_known_shell_path(path: &str, known_shells: &[String]) -> bool {
         return true;
     }
     false
-}
-
-pub fn on_path(program: &str) -> bool {
-    env::var_os("PATH")
-        .is_some_and(|path| env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
 #[cfg(test)]

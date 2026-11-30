@@ -50,6 +50,10 @@ const SLOW: Duration = Duration::from_secs(2);
 /// How long to let a burst of events settle before reading again: opening a
 /// window sends several.
 const SETTLE: Duration = Duration::from_millis(20);
+/// How long after `space watch` starts a saved `session-previous.json` keeps
+/// `restoring` true while waiting for the plugin's `space restore --auto` to
+/// begin.
+const PENDING_RESTORE: Duration = Duration::from_secs(30);
 
 /// What wakes the watch.
 enum Message {
@@ -102,6 +106,7 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut config_seen = stamp(&paths::config_file());
     let mut focused = hypr.active_window_address()?;
     let mut read_all = true;
+    let mut restore_wait = RestoreWait::new(&state_dir, Instant::now());
     let mut was_restoring = false;
     let mut slow_at = Instant::now();
     // When to read again after a switch shown before its burst settled.
@@ -115,7 +120,8 @@ pub fn watch(sounds: bool) -> Result<()> {
 
     loop {
         let now = Instant::now();
-        let restoring = restore::running();
+        let restore_auto = config.as_ref().is_none_or(|c| c.restore.auto);
+        let restoring = restore_wait.restoring(restore::running(), restore_auto, &state_dir, now);
         let restore_ended = was_restoring && !restoring;
         was_restoring = restoring;
         if restore_ended {
@@ -395,6 +401,48 @@ fn follow(event: &str, focused: &mut Option<String>) {
     }
 }
 
+/// Tracks whether a restore is running or about to start right after login.
+///
+/// At login, `space watch` can start serving `space events` moments before the
+/// plugin runs `space restore --auto`. When `session-previous.json` is waiting
+/// and `[restore] auto` is enabled, report `restoring = true` until `space
+/// restore` starts and finishes, the saved session disappears, `auto` is
+/// disabled, or `PENDING_RESTORE` elapses.
+struct RestoreWait {
+    pending: bool,
+    started_at: Instant,
+}
+
+impl RestoreWait {
+    fn new(state_dir: &Path, now: Instant) -> Self {
+        Self {
+            pending: session::previous(state_dir).ok().flatten().is_some(),
+            started_at: now,
+        }
+    }
+
+    fn restoring(
+        &mut self,
+        running: bool,
+        restore_auto: bool,
+        state_dir: &Path,
+        now: Instant,
+    ) -> bool {
+        if running {
+            self.pending = false;
+            return true;
+        }
+        if self.pending
+            && (!restore_auto
+                || now.duration_since(self.started_at) >= PENDING_RESTORE
+                || session::previous(state_dir).ok().flatten().is_none())
+        {
+            self.pending = false;
+        }
+        self.pending
+    }
+}
+
 /// Opens the events socket unless another watch is already serving there.
 fn serve_hub() -> Option<events::Hub> {
     events::Hub::serve(&events::socket())
@@ -458,5 +506,65 @@ mod tests {
     #[test]
     fn this_binary_is_not_replaced() {
         assert!(!replaced());
+    }
+
+    fn saved_previous(dir: &Path) {
+        let saved = session::Session {
+            instance: "before".into(),
+            spaces: vec![session::Space {
+                windows: vec![session::Window {
+                    tab: 1,
+                    kind: session::WindowKind::Terminal(session::Terminal::default()),
+                    address: String::new(),
+                    floating: None,
+                    fullscreen: 0,
+                }],
+                ..Default::default()
+            }],
+        };
+        session::set_previous(dir, &saved).unwrap();
+    }
+
+    #[test]
+    fn restore_wait_holds_until_auto_restore_runs_expires_or_disables() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+
+        // Without a saved previous session, nothing is pending.
+        let mut idle = RestoreWait::new(dir.path(), t0);
+        assert!(!idle.restoring(false, true, dir.path(), t0));
+        assert!(idle.restoring(true, true, dir.path(), t0));
+        assert!(!idle.restoring(false, true, dir.path(), t0));
+
+        // With a saved previous session and auto-restore enabled, pending holds
+        // `restoring = true` before `space restore` starts, transitions cleanly
+        // once it runs, and clears immediately when it finishes (even if a file
+        // remained).
+        saved_previous(dir.path());
+        let mut wait = RestoreWait::new(dir.path(), t0);
+        assert!(wait.restoring(false, true, dir.path(), t0));
+        assert!(wait.restoring(true, true, dir.path(), t0 + Duration::from_secs(1)));
+        assert!(!wait.restoring(false, true, dir.path(), t0 + Duration::from_secs(2)));
+
+        // Disabling `restore.auto` clears pending immediately.
+        let mut disabled = RestoreWait::new(dir.path(), t0);
+        assert!(!disabled.restoring(false, false, dir.path(), t0));
+
+        // Removing `session-previous.json` clears pending without waiting.
+        let mut consumed = RestoreWait::new(dir.path(), t0);
+        assert!(consumed.restoring(false, true, dir.path(), t0));
+        session::set_previous(dir.path(), &session::Session::default()).unwrap();
+        assert!(!consumed.restoring(false, true, dir.path(), t0 + Duration::from_millis(50)));
+
+        // If `space restore` never starts, pending expires after `PENDING_RESTORE`.
+        saved_previous(dir.path());
+        let mut expired = RestoreWait::new(dir.path(), t0);
+        assert!(expired.restoring(
+            false,
+            true,
+            dir.path(),
+            t0 + PENDING_RESTORE - Duration::from_secs(1)
+        ));
+        assert!(!expired.restoring(false, true, dir.path(), t0 + PENDING_RESTORE));
     }
 }

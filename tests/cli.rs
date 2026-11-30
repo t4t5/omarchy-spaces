@@ -5680,3 +5680,83 @@ fn restore_finished_refreshes_background_space_sessions_before_firing() {
     drop(stream);
     drop(watch);
 }
+
+#[test]
+fn events_reports_restoring_at_login_before_auto_restore_starts() {
+    let env = Env::new();
+    let app = env.dir("app");
+    let state = env.home().join(".local/state/omarchy-spaces");
+    fs::create_dir_all(&state).unwrap();
+    let saved = json!({
+        "instance": "before",
+        "spaces": [{
+            "name": "Work",
+            "windows": [{ "tab": 1, "terminal": { "folder": app } }]
+        }]
+    });
+    fs::write(state.join("session.json"), saved.to_string()).unwrap();
+
+    // `space watch` starts before `space restore --auto` has launched: its
+    // initial `space events` snapshot already reports `restoring: true`.
+    let watch = Watch::start(&env);
+    let stream = Watch::run(env.command(&["events"]));
+    let snap = stream.next_state(Duration::from_secs(3));
+    assert_eq!(snap["type"], "snapshot");
+    assert_eq!(snap["restoring"], true);
+
+    // Once `space restore --auto` runs and finishes, the restored space appears
+    // and `restore.finished` fires without any premature gap.
+    env.ok(&["restore", "--auto"]);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_work = false;
+    loop {
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .expect("never saw restore.finished after auto-restore");
+        let ev = stream.next_state(left);
+        assert_ne!(
+            ev["type"], "restore.started",
+            "should stay restoring continuously from startup until restore.finished"
+        );
+        if (ev["type"] == "space.created" || ev["type"] == "space.changed")
+            && ev["space"]["label"] == "Work"
+        {
+            saw_work = true;
+        } else if ev["type"] == "restore.finished" {
+            assert!(
+                saw_work,
+                "restored space should arrive before restore.finished"
+            );
+            break;
+        }
+    }
+    drop(stream);
+    drop(watch);
+
+    // With `[restore] auto = false`, a waiting session does not hold `restoring`.
+    let env_off = Env::new();
+    let app_off = env_off.dir("app");
+    let state_off = env_off.home().join(".local/state/omarchy-spaces");
+    fs::create_dir_all(&state_off).unwrap();
+    fs::write(
+        state_off.join("session.json"),
+        json!({
+            "instance": "before",
+            "spaces": [{
+                "name": "Work",
+                "windows": [{ "tab": 1, "terminal": { "folder": app_off } }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env_off.write_config("[restore]\nauto = false\n");
+
+    let watch_off = Watch::start(&env_off);
+    let stream_off = Watch::run(env_off.command(&["events"]));
+    let snap_off = stream_off.next_state(Duration::from_secs(3));
+    assert_eq!(snap_off["type"], "snapshot");
+    assert_eq!(snap_off["restoring"], false);
+    drop(stream_off);
+    drop(watch_off);
+}

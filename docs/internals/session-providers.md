@@ -63,7 +63,7 @@ Spaces no longer closes companion sessions itself: whether closing a window ends
 
 1. On `SIGHUP` (the window closed), the attach client always detaches, leaving the remote pane running.
 2. The long-running companion, which follows `space ls --json` or `space events`, notices that no window shows the pane's `session` any more.
-3. After a few seconds, if Hyprland is still running, the machine isn't shutting down (`space_session::shutting_down()`), and still no window shows the pane, the companion closes it on the server.
+3. After a few seconds, if Hyprland is still running (`space_session::hyprland_alive()`), the machine isn't shutting down (`space_session::shutting_down()`), and still no window shows the pane, the companion closes it on the server.
 
 On a logout or a Hyprland restart, either the companion stops with the graphical session or Hyprland is gone by the time the delay is up, so the panes survive. `space_session::should_close_on_hangup()` is a quicker check an attach client can make by itself (it waits 50 ms, then asks whether Hyprland still answers), but it's a guess made while the session may be ending, so use it only for panes that are cheap to lose.
 
@@ -72,8 +72,9 @@ On a logout or a Hyprland restart, either the companion stops with the graphical
 Companions subscribe to `space events` to observe live state over a single persistent stream:
 
 - `space.changed` includes `"terminals"` in `changed` whenever a space's terminals appear, disappear, change `session`, or move—even when the total window count stays the same.
+- Track splits and tabs by membership rather than tab slot number: `space renumber` shifts tab ids (`s1:2` → `s1:1`) whenever an earlier tab closes, so group `space.terminals` that share the same `tab` value in a snapshot instead of keying remote tabs by slot.
 - Combined with `space.created`, `space.removed`, `space.changed` (`label`, `meta`), and `tab.changed`, a companion can reconcile remote sessions, mirror renames, or adopt panes created on another device using `space tab new --silent --exec` and `space terminal --beside <addr> --silent --exec`.
-- Wait for a restore before adopting panes. While `space restore` runs, the panes its saved `restore` commands are reattaching aren't on screen yet, so a companion that adopts them then opens each a second time. When the `space events` snapshot says `"restoring": true`, hold off until `restore.finished`. Write `attached/<pid>.json` at attach startup before connecting to your server, so `space watch`'s final refresh before `restore.finished` already sees each restored terminal's `session`. This only covers a restore that has started: a companion started at login, before the plugin runs `space restore --auto`, sees `false`.
+- Wait for a restore before adopting panes. While `space restore` runs, the panes its saved `restore` commands are reattaching aren't on screen yet, so a companion that adopts them then opens each a second time. When the `space events` snapshot says `"restoring": true`, hold off until `restore.finished`. At login, `space watch` also reports `"restoring": true` right from startup whenever a saved session is waiting and `[restore] auto` is enabled, so companions that connect before the plugin launches `space restore --auto` wait too (clearing automatically if no restore starts within 30 seconds). Write `attached/<pid>.json` at attach startup before connecting to your server, so `space watch`'s final refresh before `restore.finished` already sees each restored terminal's `session`.
 - Store companion-specific links (such as a remote session id) on a space with `space meta set <key> <value>`; Spaces persists `meta` across restarts and exposes it in `space ls --json`, `space events`, and sidebar QML widgets.
 
 ## Rust helper crate (`sessions/sdk`)
@@ -82,5 +83,5 @@ Rust companions can depend on the `space-session` crate in `sessions/sdk/`, whic
 
 - `Handle` and `AttachedState` types with `ATTACHED_STATE_VERSION`
 - `attached_dir()`, `write_attached_state()`, `read_attached_state()`, `StateGuard`, and `process_started()`
-- `should_close_on_hangup()` and `shutting_down()`, to tell a `Super+W` window close from a Hyprland restart or a shutdown (see [Closing a session when its window closes](#closing-a-session-when-its-window-closes))
+- `hyprland_alive()`, `shutting_down()`, and `should_close_on_hangup()`, to tell a `Super+W` window close from a Hyprland restart or a shutdown (see [Closing a session when its window closes](#closing-a-session-when-its-window-closes))
 - `RawGuard`, `WinchPipe`, `HupPipe`, `ExitReason`, `get_winsize()`, and `write_all_fd()` for raw-TTY attach loops

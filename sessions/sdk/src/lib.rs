@@ -7,7 +7,7 @@ pub mod tty;
 
 pub use protocol::{ATTACHED_STATE_VERSION, AttachedState, Handle};
 pub use runtime::{
-    StateGuard, attached_dir, is_known_shell_path, lock_file, on_path, parse_etc_shells,
+    StateGuard, attached_dir, hyprland_alive, is_known_shell_path, parse_etc_shells,
     process_started, read_attached_state, should_close_on_hangup, shutting_down,
     write_attached_state,
 };
