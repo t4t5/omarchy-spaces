@@ -154,13 +154,12 @@ struct Reconciler {
     first_seen: HashMap<String, Instant>,
 
     /// Blocks we adopted recently whose windows haven't shown up in
-    /// `space events` yet (`block_id -> deadline`).
+    /// `space events` yet (`block_id -> deadline`). Sibling blocks in the same
+    /// Rex window wait for them, so they tile beside a window `space events`
+    /// has reported rather than an address remembered from the adoption.
     adopting: HashMap<String, Instant>,
     /// Session -> space mapping cached immediately after adopting a new space.
     adopted_sessions: HashMap<String, String>,
-    /// `(session_id, window_id)` -> Hyprland window address cached immediately
-    /// after adopting the first block of a multi-pane Rex window.
-    adopted_windows: HashMap<(String, String), String>,
 
     /// Blocks that disappeared from Spaces and are waiting out `close_debounce`.
     closing: HashMap<String, Instant>,
@@ -204,7 +203,6 @@ impl Reconciler {
             first_seen: HashMap::new(),
             adopting: HashMap::new(),
             adopted_sessions: HashMap::new(),
-            adopted_windows: HashMap::new(),
             closing: HashMap::new(),
             closed_in_flight: HashMap::new(),
             mismatch_since: HashMap::new(),
@@ -679,6 +677,7 @@ impl Reconciler {
                         && !self.first_seen.get(&b.block_id).is_some_and(|&seen| {
                             now.saturating_duration_since(seen) < self.new_block_grace
                         })
+                        && !self.sibling_adopting(b)
                         && (self.adopt_new_spaces
                             || self.space_for_rex_session(&b.session_id).is_some())
                 })
@@ -692,9 +691,10 @@ impl Reconciler {
                 ))
             });
             if let Some(block) = candidates.into_iter().next() {
-                // Adopt one block per plan step so the created space/window
-                // address is fed back into `note_adopted` before sibling blocks
-                // in the same Rex session or window are planned.
+                // Adopt one block per plan step so the created space is fed
+                // back into `note_adopted` before other blocks in the same Rex
+                // session are planned. Blocks in the same Rex window wait for
+                // its window instead (see `sibling_adopting`).
                 self.adopting
                     .insert(block.block_id.clone(), now + ADOPT_IN_FLIGHT_TTL);
                 let action = self.plan_adoption(block);
@@ -705,21 +705,26 @@ impl Reconciler {
         actions
     }
 
+    /// Whether another block of `block`'s Rex window is being adopted and its
+    /// window hasn't shown up in `space events` yet. `block` waits for it, so
+    /// it can tile beside it rather than open a tab of its own.
+    fn sibling_adopting(&self, block: &LiveBlock) -> bool {
+        let Some(win_id) = block.window_id.as_deref() else {
+            return false;
+        };
+        self.adopting.keys().any(|other| {
+            other != &block.block_id
+                && self.rex_blocks.get(other).is_some_and(|o| {
+                    o.session_id == block.session_id && o.window_id.as_deref() == Some(win_id)
+                })
+        })
+    }
+
     fn plan_adoption(&self, block: LiveBlock) -> Action {
         // Check if another block from the same Rex window is already open so we
-        // can tile beside it on the same Spaces tab.
+        // can tile beside it on the same Spaces tab. Only live `space events`
+        // state is used, so the address always belongs to an open window.
         if let Some(ref win_id) = block.window_id {
-            if let Some(addr) = self
-                .adopted_windows
-                .get(&(block.session_id.clone(), win_id.clone()))
-                && let Some(space_id) = self.space_for_rex_session(&block.session_id)
-            {
-                return Action::AdoptBeside {
-                    space_id,
-                    beside_window: addr.clone(),
-                    block,
-                };
-            }
             for (other_bid, other_rex) in &self.rex_blocks {
                 if other_rex.session_id == block.session_id
                     && other_rex.window_id.as_deref() == Some(win_id.as_str())
@@ -759,23 +764,11 @@ impl Reconciler {
         self.adopted_sessions.get(session_id).cloned()
     }
 
-    fn note_adopted(
-        &mut self,
-        session_id: &str,
-        window_id: Option<&str>,
-        space_id: &str,
-        window_addr: Option<&str>,
-    ) {
+    fn note_adopted(&mut self, session_id: &str, space_id: &str) {
         self.adopted_sessions
             .insert(session_id.to_string(), space_id.to_string());
         self.meta_pushed
             .insert(space_id.to_string(), session_id.to_string());
-        if let (Some(win_id), Some(addr)) = (window_id, window_addr) {
-            self.adopted_windows.insert(
-                (session_id.to_string(), win_id.to_string()),
-                addr.to_string(),
-            );
-        }
     }
 
     fn note_transferred(&mut self, block_id: &str, dest_space_id: &str, dest_session_id: &str) {
@@ -1120,12 +1113,7 @@ fn execute_action(
             ) {
                 Ok(created) => {
                     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &block.session_id);
-                    reconciler.note_adopted(
-                        &block.session_id,
-                        block.window_id.as_deref(),
-                        &created.id,
-                        created.window.as_deref(),
-                    );
+                    reconciler.note_adopted(&block.session_id, &created.id);
                     true
                 }
                 Err(err) => {
@@ -1144,12 +1132,7 @@ fn execute_action(
                 &attach,
             ) {
                 Ok(created) => {
-                    reconciler.note_adopted(
-                        &block.session_id,
-                        block.window_id.as_deref(),
-                        &created.space,
-                        created.window.as_deref(),
-                    );
+                    reconciler.note_adopted(&block.session_id, &created.space);
                     true
                 }
                 Err(err) => {
@@ -1168,13 +1151,8 @@ fn execute_action(
         } => {
             let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
             match spaces::open_terminal(None, Some(&beside_window), true, &attach) {
-                Ok(created) => {
-                    reconciler.note_adopted(
-                        &block.session_id,
-                        block.window_id.as_deref(),
-                        &space_id,
-                        created.window.as_deref(),
-                    );
+                Ok(_) => {
+                    reconciler.note_adopted(&block.session_id, &space_id);
                     true
                 }
                 Err(err) => {
@@ -1427,9 +1405,31 @@ mod tests {
             rec.plan(after_grace, &live, true),
             vec![Action::AdoptNewSpace { block: b1 }]
         );
-        rec.note_adopted("session:r1", Some("win:1"), "s1", Some("0x10"));
+        rec.note_adopted("session:r1", "s1");
 
-        // Second block shares win:1 -> adopts beside 0x10 on the same tab.
+        // Second block shares win:1, whose window `space events` hasn't
+        // reported yet, so it waits. Third block is in win:2 of the same
+        // session -> adopts as a new tab in s1 meanwhile.
+        assert_eq!(
+            rec.plan(after_grace, &live, true),
+            vec![Action::AdoptNewTab {
+                space_id: "s1".into(),
+                block: b3,
+            }]
+        );
+        rec.note_adopted("session:r1", "s1");
+        assert!(rec.plan(after_grace, &live, true).is_empty());
+
+        // Once b1's window shows up, b2 adopts beside it on the same tab.
+        rec.on_space_event(
+            SpaceEvent::SpaceCreated(space_with(
+                "s1",
+                "demo",
+                Some("session:r1"),
+                &[("0x10", "block:b1"), ("0x20", "block:b3")],
+            )),
+            after_grace,
+        );
         assert_eq!(
             rec.plan(after_grace, &live, true),
             vec![Action::AdoptBeside {
@@ -1438,14 +1438,142 @@ mod tests {
                 block: b2,
             }]
         );
-        rec.note_adopted("session:r1", Some("win:1"), "s1", Some("0x11"));
+    }
 
-        // Third block is in win:2 of the same session -> adopts as a new tab in s1.
+    #[test]
+    fn sibling_waits_for_in_flight_window_then_falls_back_to_new_tab() {
+        let live = HashSet::new();
+        let t0 = Instant::now();
+        let after_grace = t0 + NEW_BLOCK_GRACE + Duration::from_millis(10);
+
+        let b1 = rex_block("block:b1", "session:r1", Some("win:1"), Some("demo"));
+        let b2 = rex_block("block:b2", "session:r1", Some("win:1"), Some("demo"));
+
+        let mut rec = Reconciler::new(true, false, true, Duration::from_secs(5));
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![space_with("s1", "demo", Some("session:r1"), &[])],
+            },
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Up(b1.clone()), t0);
+        rec.on_rex_event(RexEvent::Up(b2.clone()), t0);
+        rec.on_rex_event(RexEvent::Ready, t0);
+
         assert_eq!(
             rec.plan(after_grace, &live, true),
             vec![Action::AdoptNewTab {
                 space_id: "s1".into(),
-                block: b3,
+                block: b1.clone(),
+            }]
+        );
+        rec.note_adopted("session:r1", "s1");
+        assert!(rec.plan(after_grace, &live, true).is_empty());
+
+        // b1's window never shows up (the adoption failed or its window
+        // closed at once). After the in-flight TTL both are candidates
+        // again, and b1 goes first, on a tab of its own.
+        let expired = after_grace + ADOPT_IN_FLIGHT_TTL + Duration::from_millis(10);
+        assert_eq!(
+            rec.plan(expired, &live, true),
+            vec![Action::AdoptNewTab {
+                space_id: "s1".into(),
+                block: b1,
+            }]
+        );
+    }
+
+    #[test]
+    fn adopts_beside_a_live_window_after_an_adopted_sibling_closes() {
+        // Regression: a block adopted beside a local terminal used to have its
+        // window address remembered per Rex window. Once that window closed,
+        // later blocks in the same Rex window were planned beside the dead
+        // address forever (`space: no window '0x…'`), though another window
+        // of that Rex window was still open.
+        let live = HashSet::new();
+        let t0 = Instant::now();
+        let grace = NEW_BLOCK_GRACE + Duration::from_millis(10);
+
+        let local = rex_block("block:local", "session:r1", Some("win:1"), Some("owly"));
+        let phone1 = rex_block("block:phone1", "session:r1", Some("win:1"), Some("owly"));
+        let phone2 = rex_block("block:phone2", "session:r1", Some("win:1"), Some("owly"));
+
+        let mut rec = Reconciler::new(true, false, true, Duration::from_millis(150));
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![space_with(
+                    "s1",
+                    "owly",
+                    Some("session:r1"),
+                    &[("0x1", "block:local")],
+                )],
+            },
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Up(local), t0);
+        rec.on_rex_event(RexEvent::Ready, t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
+
+        // A block opened on the phone adopts beside the local terminal...
+        rec.on_rex_event(RexEvent::Up(phone1.clone()), t0);
+        assert_eq!(
+            rec.plan(t0 + grace, &live, true),
+            vec![Action::AdoptBeside {
+                space_id: "s1".into(),
+                beside_window: "0x1".into(),
+                block: phone1,
+            }]
+        );
+        rec.note_adopted("session:r1", "s1");
+        let t1 = t0 + grace;
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with(
+                    "s1",
+                    "owly",
+                    Some("session:r1"),
+                    &[("0x1", "block:local"), ("0x2", "block:phone1")],
+                ),
+                changed: vec!["terminals".into()],
+            },
+            t1,
+        );
+        assert!(rec.plan(t1, &live, true).is_empty());
+
+        // ...and its window is closed, so its block closes on Rex.
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "owly", Some("session:r1"), &[("0x1", "block:local")]),
+                changed: vec!["terminals".into()],
+            },
+            t1,
+        );
+        assert_eq!(
+            rec.plan(t1 + Duration::from_millis(200), &live, true),
+            vec![Action::CloseBlock {
+                block_id: "block:phone1".into(),
+                session_hint: Some("session:r1".into()),
+            }]
+        );
+        rec.on_rex_event(
+            RexEvent::Down {
+                session_id: "session:r1".into(),
+                block_id: "block:phone1".into(),
+            },
+            t1 + Duration::from_millis(200),
+        );
+
+        // The next phone block goes beside the window that's still open.
+        let t2 = t1 + Duration::from_secs(1);
+        rec.on_rex_event(RexEvent::Up(phone2.clone()), t2);
+        assert_eq!(
+            rec.plan(t2 + grace, &live, true),
+            vec![Action::AdoptBeside {
+                space_id: "s1".into(),
+                beside_window: "0x1".into(),
+                block: phone2,
             }]
         );
     }
