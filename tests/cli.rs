@@ -98,6 +98,19 @@ fn safe_path(home: &Path) -> String {
     format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap())
 }
 
+/// `space`, with none of the environment it's run from but `PATH`, and at home
+/// in `home`: so the `shell` hook in your own `config.toml`, or Rex's
+/// variables, can't reach a test that runs `space shell`.
+fn isolated_space(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_space"));
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"));
+    command
+}
+
 fn write_stubs(home: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let stubs = home.join("stubs");
@@ -5124,11 +5137,10 @@ exit 0
     }
     let dup = |fd| unsafe { OwnedFd::from_raw_fd(libc::dup(fd)) };
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_space"))
+    let mut child = isolated_space(tmp.path())
         .arg("shell")
         .env("SHELL", &fake_shell)
         .env("XDG_RUNTIME_DIR", &run_dir)
-        .env_remove("SPACES_PTY")
         .stdin(Stdio::from(dup(slave.as_raw_fd())))
         .stdout(Stdio::from(dup(slave.as_raw_fd())))
         .stderr(Stdio::from(dup(slave.as_raw_fd())))
@@ -5239,13 +5251,12 @@ exit 7
     let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
     let dup = |fd| unsafe { OwnedFd::from_raw_fd(libc::dup(fd)) };
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_space"))
+    let mut child = isolated_space(tmp.path())
         .args(["shell", "--"])
         .arg(&cmd_script)
         .env("SHELL", &poison_shell)
         .env("XDG_RUNTIME_DIR", &run_dir)
         .env("SPACES_RESTORE", "999-s1-0")
-        .env_remove("SPACES_PTY")
         .stdin(Stdio::from(dup(slave.as_raw_fd())))
         .stdout(Stdio::from(dup(slave.as_raw_fd())))
         .stderr(Stdio::from(dup(slave.as_raw_fd())))
@@ -5905,7 +5916,7 @@ fn space_shell_pty_tracks_osc_7577_and_local_osc7_and_ignores_spoofed_output() {
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::fs::PermissionsExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let tmp = tempfile::tempdir().unwrap();
     let run_dir = tmp.path().join("run");
@@ -5981,11 +5992,10 @@ sh -c '
     let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
     let dup = |fd| unsafe { OwnedFd::from_raw_fd(libc::dup(fd)) };
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_space"))
+    let mut child = isolated_space(tmp.path())
         .args(["shell", "--"])
         .arg(&script)
         .env("XDG_RUNTIME_DIR", &run_dir)
-        .env_remove("SPACES_PTY")
         .stdin(Stdio::from(dup(slave.as_raw_fd())))
         .stdout(Stdio::from(dup(slave.as_raw_fd())))
         .stderr(Stdio::from(dup(slave.as_raw_fd())))
