@@ -2,19 +2,25 @@
 //! `space terminal`, `space meta`, `space ls --json`, `space current --json`,
 //! and `space events`).
 
-use std::collections::BTreeMap;
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
-use serde_json::Value;
-use space_session::Handle;
+#[cfg(test)]
+pub use space_session::TerminalInfo;
+pub use space_session::{
+    CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, SpaceEvent, SpaceInfo, SpaceList,
+};
 
 /// Space metadata key linking a Spaces space to its Rex session ID.
 pub const REX_SESSION_META_KEY: &str = "rex.session";
+
+/// Returns the Rex session ID linked to `space`, if any.
+pub fn rex_session(space: &SpaceInfo) -> Option<&str> {
+    space.meta_str(REX_SESSION_META_KEY)
+}
 
 /// Returns the `space` executable path:
 /// 1. `SPACES_BIN` env override (used by tests)
@@ -42,136 +48,14 @@ fn is_executable_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SpaceList {
-    pub spaces: Vec<SpaceInfo>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SpaceInfo {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub named: bool,
-    #[serde(default)]
-    pub meta: BTreeMap<String, Value>,
-    #[serde(default)]
-    pub terminals: Vec<TerminalInfo>,
-}
-
-impl SpaceInfo {
-    pub fn rex_session(&self) -> Option<&str> {
-        self.meta
-            .get(REX_SESSION_META_KEY)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct TerminalInfo {
-    pub address: String,
-    #[serde(default)]
-    pub session: Option<Handle>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct CreatedSpace {
-    pub id: String,
-    pub tab: String,
-    #[serde(default)]
-    pub window: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct CreatedTab {
-    pub id: String,
-    pub space: String,
-    #[serde(default)]
-    pub window: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct CreatedTerminal {
-    pub space: String,
-    #[serde(default)]
-    pub tab: Option<String>,
-    #[serde(default)]
-    pub window: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpaceEvent {
-    Snapshot {
-        restoring: bool,
-        spaces: Vec<SpaceInfo>,
-    },
-    SpaceCreated(SpaceInfo),
-    SpaceRemoved {
-        id: String,
-    },
-    SpaceChanged {
-        space: SpaceInfo,
-        changed: Vec<String>,
-    },
-    RestoreStarted,
-    RestoreFinished,
-    Other,
-}
-
-impl SpaceEvent {
-    pub fn parse_line(line: &str) -> Result<Self> {
-        let value: Value = serde_json::from_str(line).context("invalid space event JSON")?;
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "snapshot" => {
-                let restoring = value
-                    .get("restoring")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let spaces: Vec<SpaceInfo> =
-                    serde_json::from_value(value.get("spaces").cloned().unwrap_or(Value::Null))
-                        .unwrap_or_default();
-                Ok(Self::Snapshot { restoring, spaces })
-            }
-            "space.created" => {
-                let space: SpaceInfo =
-                    serde_json::from_value(value.get("space").cloned().unwrap_or(Value::Null))?;
-                Ok(Self::SpaceCreated(space))
-            }
-            "space.removed" => {
-                let id = value
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .context("space.removed missing id")?
-                    .to_string();
-                Ok(Self::SpaceRemoved { id })
-            }
-            "space.changed" => {
-                let space: SpaceInfo =
-                    serde_json::from_value(value.get("space").cloned().unwrap_or(Value::Null))?;
-                let changed: Vec<String> = value
-                    .get("changed")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Ok(Self::SpaceChanged { space, changed })
-            }
-            "restore.started" => Ok(Self::RestoreStarted),
-            "restore.finished" => Ok(Self::RestoreFinished),
-            _ => Ok(Self::Other),
-        }
-    }
-}
-
 pub fn ls() -> Result<SpaceList> {
     let out = run_space(&["ls", "--json"])?;
     serde_json::from_str(&out).context("parsing `space ls --json`")
+}
+
+pub fn current() -> Result<CurrentPlace> {
+    let out = run_space(&["current", "--json"])?;
+    serde_json::from_str(&out).context("parsing `space current --json`")
 }
 
 pub fn new_space(
@@ -305,43 +189,4 @@ fn run_space_owned(args: &[String]) -> Result<String> {
         bail!("`space {}` failed: {msg}", args.join(" "));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_space_events_lines() {
-        let snap = SpaceEvent::parse_line(
-            r#"{"version":1,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":true,"spaces":[{"id":"s1","label":"app","named":false,"meta":{"rex.session":"session:r1"},"active":true,"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]}]}"#,
-        )
-        .unwrap();
-        let SpaceEvent::Snapshot { restoring, spaces } = snap else {
-            panic!("expected snapshot");
-        };
-        assert!(restoring);
-        assert_eq!(spaces.len(), 1);
-        assert_eq!(spaces[0].rex_session(), Some("session:r1"));
-        assert_eq!(
-            spaces[0].terminals[0]
-                .session
-                .as_ref()
-                .map(|s| s.token.as_str()),
-            Some("block:b1")
-        );
-
-        assert_eq!(
-            SpaceEvent::parse_line(r#"{"version":1,"seq":1,"type":"restore.started"}"#).unwrap(),
-            SpaceEvent::RestoreStarted
-        );
-        assert_eq!(
-            SpaceEvent::parse_line(r#"{"version":1,"seq":2,"type":"restore.finished"}"#).unwrap(),
-            SpaceEvent::RestoreFinished
-        );
-        assert_eq!(
-            SpaceEvent::parse_line(r#"{"version":1,"seq":3,"type":"space.removed","id":"s1","space":{"id":"s1","label":"app"}}"#).unwrap(),
-            SpaceEvent::SpaceRemoved { id: "s1".into() }
-        );
-    }
 }

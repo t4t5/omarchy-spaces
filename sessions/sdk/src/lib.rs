@@ -1,14 +1,21 @@
-//! Shared attached-state types and TTY/runtime helpers for Omarchy Spaces
-//! companions (`space-rex`, `space-herdr`, `space-tmux`, and SSH wrappers).
+//! Shared window-report, OSC 7577, Spaces JSON, and TTY/runtime helpers for
+//! Omarchy Spaces and its companions (`space-rex`, `space-herdr`, `space-tmux`,
+//! and SSH wrappers).
 
+pub mod osc7577;
 pub mod protocol;
 pub mod runtime;
+pub mod spaces;
 pub mod tty;
 
-pub use protocol::{ATTACHED_STATE_VERSION, AttachedState, Handle};
+pub use protocol::{Handle, WINDOW_REPORT_VERSION, WindowReport};
 pub use runtime::{
-    StateGuard, attached_dir, hyprland_alive, is_known_shell_path, parse_etc_shells,
-    process_started, read_attached_state, should_close_on_hangup, shutting_down,
-    write_attached_state,
+    ReportGuard, build_interactive_argv, build_resume_interactive_argv, hyprland_alive,
+    is_known_shell_path, list_live_reports, parse_etc_shells, process_started, read_window_report,
+    should_close_on_hangup, shutting_down, user_shell, windows_dir, write_window_report,
+};
+pub use spaces::{
+    CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, SpaceEvent, SpaceInfo, SpaceList,
+    TerminalInfo, WindowInfo,
 };
 pub use tty::{ExitReason, HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};

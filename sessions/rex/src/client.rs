@@ -278,12 +278,32 @@ pub fn list_sessions_with_blocks(socket: &Path) -> Result<Vec<(RexSession, Vec<V
 }
 
 /// Connects to Rex and resolves `target` (a `block:...`, `session:...`, label,
-/// suffix, or `None` for the first live session).
-pub fn connect_for_attach(socket: &Path, target: Option<&str>) -> AttachLookup {
+/// suffix, or `None` for the first live session). When `session_hint` is given
+/// for a `block:...` target, attaches to that session directly without listing
+/// every session first.
+pub fn connect_for_attach(
+    socket: &Path,
+    target: Option<&str>,
+    session_hint: Option<&str>,
+) -> AttachLookup {
     let mut ctrl = match RexControl::connect(socket, Some(CONTROL_TIMEOUT)) {
         Ok(ctrl) => ctrl,
         Err(err) => return AttachLookup::Unreachable(err),
     };
+
+    if let Some(tok) = target
+        && tok.starts_with("block:")
+        && let Some(hint) = session_hint.filter(|s| !s.is_empty())
+        && let Ok(view) = ctrl.call("session.attach", json!({ "session_id": hint }))
+        && view_contains_block(&view, tok)
+    {
+        return AttachLookup::Found {
+            ctrl,
+            session_id: hint.to_string(),
+            block_id: tok.to_string(),
+        };
+    }
+
     let resp = match ctrl.call("session.list", json!({})) {
         Ok(resp) => resp,
         Err(err) => return AttachLookup::Unreachable(err),
@@ -435,6 +455,43 @@ pub fn new_window(
         .and_then(Value::as_str)
         .map(String::from)
         .context("Rex session.new_window returned no block_id")
+}
+
+/// Opens a new split beside `anchor_id` in an existing Rex session/window and
+/// returns its `block_id`.
+pub fn new_split(
+    socket: &Path,
+    session_id: &str,
+    anchor_id: &str,
+    dir: Option<&Path>,
+    command: &[String],
+    env: &[(&str, &str)],
+) -> Result<String> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
+    let options = build_shell_options(dir, command, env);
+    let resp = ctrl.call(
+        "session.new_split",
+        json!({
+            "session_id": session_id,
+            "anchor_id": anchor_id,
+            "direction": "horizontal",
+            "side": "after",
+            "focus": true,
+            "layout": {
+                "block": {
+                    "flavor": SHELL_FLAVOR,
+                    "options": options,
+                }
+            }
+        }),
+    )?;
+    resp.get("block_ids")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .map(String::from)
+        .context("Rex session.new_split returned no block_id")
 }
 
 /// Sets or clears a Rex session's display label.
@@ -1042,40 +1099,14 @@ fn build_shell_options(dir: Option<&Path>, command: &[String], env: &[(&str, &st
         opts.insert("env".into(), Value::Object(env_map));
     }
     if !command.is_empty() {
-        opts.insert("command".into(), json!(build_interactive_argv(command)));
+        let shell = space_session::user_shell();
+        opts.insert(
+            "command".into(),
+            json!(space_session::build_interactive_argv(&shell, command)),
+        );
         opts.insert("interactive".into(), json!(true));
     }
     Value::Object(opts)
-}
-
-/// Wraps `command` in the user's interactive login shell so PATH/aliases load
-/// and the shell remains open after `command` exits.
-fn build_interactive_argv(command: &[String]) -> Vec<String> {
-    let shell = env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
-    let shell_name = shell.rsplit('/').next().unwrap_or("sh");
-    let mut argv = Vec::with_capacity(command.len() + 5);
-    argv.push(shell.clone());
-    if shell_name == "fish" {
-        argv.extend([
-            "-i".into(),
-            "-c".into(),
-            "$argv[2..]; exec $argv[1]".into(),
-            "--".into(),
-            shell,
-        ]);
-    } else {
-        argv.extend([
-            "-i".into(),
-            "-c".into(),
-            "\"$@\"; exec \"$0\"".into(),
-            shell,
-        ]);
-    }
-    argv.extend(command.iter().cloned());
-    argv
 }
 
 fn first_created_block(resp: &Value) -> Option<String> {
@@ -1492,7 +1523,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.sock");
         assert!(matches!(
-            connect_for_attach(&missing, Some("block:b1")),
+            connect_for_attach(&missing, Some("block:b1"), None),
             AttachLookup::Unreachable(_)
         ));
 
@@ -1519,7 +1550,7 @@ mod tests {
         });
 
         assert!(matches!(
-            connect_for_attach(&sock, Some("block:gone")),
+            connect_for_attach(&sock, Some("block:gone"), None),
             AttachLookup::NotFound(_)
         ));
         server.join().unwrap();

@@ -641,6 +641,7 @@ fn diff_statuses(space: &str, prev: &Space, next: &Space, out: &mut Vec<Payload>
 mod tests {
     use super::*;
     use crate::folder::Folder;
+    use crate::list::Window;
 
     fn tab(id: &str, slot: u8, label: &str, shown: bool, status: Option<Status>) -> Tab {
         Tab {
@@ -676,7 +677,13 @@ mod tests {
             meta: BTreeMap::new(),
             folder: Some(Folder::here("/p/app")),
             active,
-            windows: Some(1),
+            windows: Some(vec![Window {
+                address: "0x1".into(),
+                tab: Some(format!("{id}:1")),
+                class: "terminal".into(),
+                title: "app".into(),
+                session: None,
+            }]),
             status: None,
             left_at: None,
             tabs: Some(vec![tab(&format!("{id}:1"), 1, "app", true, None)]),

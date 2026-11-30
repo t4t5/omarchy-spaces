@@ -18,14 +18,15 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
+use space_session::osc7577;
 use space_session::{
-    ATTACHED_STATE_VERSION, AttachedState, ExitReason, Handle, HupPipe, RawGuard, StateGuard,
-    WinchPipe, get_winsize, is_known_shell_path, parse_etc_shells, process_started,
-    should_close_on_hangup, write_all_fd, write_attached_state,
+    ExitReason, Handle, HupPipe, RawGuard, ReportGuard, WINDOW_REPORT_VERSION, WinchPipe,
+    WindowReport, get_winsize, is_known_shell_path, parse_etc_shells, process_started,
+    should_close_on_hangup, write_all_fd, write_window_report,
 };
 
 use crate::client::{
@@ -48,6 +49,8 @@ pub struct AttachOptions {
     pub explicit_socket: Option<PathBuf>,
     pub state_dir: PathBuf,
     pub target: Option<String>,
+    /// Known Rex session ID (from `space-rex shell`) to skip scanning sessions.
+    pub session_hint: Option<String>,
     pub close_on_hangup: bool,
     pub reconnect: bool,
 }
@@ -101,38 +104,38 @@ pub fn run(opts: AttachOptions) -> Result<()> {
     let pid = std::process::id();
     let started = process_started(pid).unwrap_or_default();
     let state_path = opts.state_dir.join(format!("{pid}.json"));
-    let _state_guard = StateGuard {
+    let _state_guard = ReportGuard {
         path: state_path.clone(),
     };
 
     let is_tty =
         unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
 
-    // If we already know the block ID, write `attached/<pid>.json` BEFORE
-    // connecting so `space watch` sees this window's session immediately (e.g.
-    // before `restore.finished` fires or while the server is still coming up).
+    let osc7577_token = env::var(osc7577::TOKEN_ENV).ok().filter(|t| !t.is_empty());
+
+    // If we already know the block ID, write `windows/<pid>.json` and report
+    // OSC 7577 BEFORE connecting so `space watch` sees this window's session
+    // and resume command immediately (e.g. before `restore.finished` fires or
+    // while the server is still coming up).
     let explicit_block = opts
         .target
         .as_deref()
         .filter(|t| t.starts_with("block:"))
         .map(String::from);
+    let mut osc7577_reported = false;
     if let Some(ref block_id) = explicit_block {
-        let initial = AttachedState {
-            version: ATTACHED_STATE_VERSION,
-            pid,
-            started: started.clone(),
-            session: Some(Handle {
-                provider: "rex".into(),
-                token: block_id.clone(),
-            }),
-            child_pid: None,
-            foreground_pid: None,
-            folder: None,
-            checkout: None,
-            program: None,
-            restore: Some(restore_argv(block_id, opts.explicit_socket.as_deref())),
-        };
-        let _ = write_attached_state(&state_path, &initial);
+        let argv = restore_argv(block_id, opts.explicit_socket.as_deref());
+        let mut initial = WindowReport::new(pid, started.clone());
+        initial.session = Some(Handle {
+            provider: "rex".into(),
+            token: block_id.clone(),
+        });
+        initial.restore = Some(argv.clone());
+        let _ = write_window_report(&state_path, &initial);
+        if let Some(ref token) = osc7577_token {
+            emit_osc_7577_report(pid, &argv, token);
+            osc7577_reported = true;
+        }
     }
 
     let _raw_guard = if is_tty {
@@ -151,6 +154,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
     let (mut ctrl, mut session_id, block_id) = match initial_connect(
         &opts.socket,
         opts.target.as_deref(),
+        opts.session_hint.as_deref(),
         opts.reconnect && explicit_block.is_some(),
         is_tty,
         opts.close_on_hangup,
@@ -162,6 +166,10 @@ pub fn run(opts: AttachOptions) -> Result<()> {
 
     let known_shells = fs::read_to_string("/etc/shells").unwrap_or_default();
     let restore = restore_argv(&block_id, opts.explicit_socket.as_deref());
+    if !osc7577_reported && let Some(ref token) = osc7577_token {
+        emit_osc_7577_report(pid, &restore, token);
+        osc7577_reported = true;
+    }
     let mut tracker = BlockTracker::new(&session_id, &block_id, restore, &known_shells);
 
     let mut stdin_open = true;
@@ -181,7 +189,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
             .ok()
             .map(|resp| osc_7501_from_snapshot(&resp))
             .unwrap_or_default();
-        let _ = write_attached_state(&state_path, &tracker.snapshot(pid, &started));
+        let _ = write_window_report(&state_path, &tracker.snapshot(pid, &started));
 
         if is_tty {
             let (cols, rows) = get_winsize();
@@ -276,7 +284,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
             }
         }
         if state_dirty {
-            let _ = write_attached_state(&state_path, &tracker.snapshot(pid, &started));
+            let _ = write_window_report(&state_path, &tracker.snapshot(pid, &started));
         }
 
         if outcome.is_none() {
@@ -450,11 +458,14 @@ pub fn run(opts: AttachOptions) -> Result<()> {
                 {
                     session_id = new_session_id;
                     tracker.session_id = session_id.clone();
-                    let _ = write_attached_state(&state_path, &tracker.snapshot(pid, &started));
+                    let _ = write_window_report(&state_path, &tracker.snapshot(pid, &started));
                     continue 'reconnect;
                 }
                 if matches!(outcome, Some(LoopOutcome::BlockClosed)) {
                     destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                }
+                if osc7577_reported && let Some(ref token) = osc7577_token {
+                    emit_osc_7577_clear(pid, token);
                 }
                 ctrl.ws.close();
                 return Ok(());
@@ -490,13 +501,21 @@ pub fn run(opts: AttachOptions) -> Result<()> {
                         );
                         destroy_if_empty(&mut ctrl, &session_id, &block_id);
                     }
-                    ExitReason::ProcessEnded
-                        if !destroy_if_empty(&mut ctrl, &session_id, &block_id) =>
-                    {
-                        let _ = ctrl.call(
-                            "block.close",
-                            json!({ "session_id": session_id, "block_id": block_id }),
-                        );
+                    ExitReason::ProcessEnded => {
+                        if !destroy_if_empty(&mut ctrl, &session_id, &block_id) {
+                            let _ = ctrl.call(
+                                "block.close",
+                                json!({ "session_id": session_id, "block_id": block_id }),
+                            );
+                        }
+                        if osc7577_reported && let Some(ref token) = osc7577_token {
+                            emit_osc_7577_clear(pid, token);
+                        }
+                    }
+                    ExitReason::Detach => {
+                        if osc7577_reported && let Some(ref token) = osc7577_token {
+                            emit_osc_7577_clear(pid, token);
+                        }
                     }
                     _ => {}
                 }
@@ -514,6 +533,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
 fn initial_connect(
     socket: &Path,
     target: Option<&str>,
+    session_hint: Option<&str>,
     wait_when_offline: bool,
     is_tty: bool,
     close_on_hangup: bool,
@@ -522,7 +542,7 @@ fn initial_connect(
     let mut attempt = 0usize;
     let mut announced = false;
     loop {
-        match connect_for_attach(socket, target) {
+        match connect_for_attach(socket, target, session_hint) {
             AttachLookup::Found {
                 ctrl,
                 session_id,
@@ -598,7 +618,7 @@ fn reconnect_loop(
                 {
                     *session_id = new_session_id;
                     tracker.session_id = session_id.clone();
-                    let _ = write_attached_state(state_path, &tracker.snapshot(pid, started));
+                    let _ = write_window_report(state_path, &tracker.snapshot(pid, started));
                     return ReconnectResult::Connected(next_ctrl);
                 }
                 next_ctrl.ws.close();
@@ -610,7 +630,7 @@ fn reconnect_loop(
                 {
                     *session_id = new_session_id;
                     tracker.session_id = session_id.clone();
-                    let _ = write_attached_state(state_path, &tracker.snapshot(pid, started));
+                    let _ = write_window_report(state_path, &tracker.snapshot(pid, started));
                     return ReconnectResult::Connected(next_ctrl);
                 }
                 let gone =
@@ -744,12 +764,32 @@ fn handle_control_frame(
         let _ = write_all_fd(libc::STDOUT_FILENO, &outcome.osc_7501);
     }
     if outcome.changed {
-        let _ = write_attached_state(state_path, &tracker.snapshot(pid, started));
+        let _ = write_window_report(state_path, &tracker.snapshot(pid, started));
     }
     outcome.exit
 }
 
-/// Formats an OSC 7501 sequence for `space shell --exec`'s PTY proxy.
+/// Emits an OSC 7577 resume report without `cwd` (attach's own cwd is `$HOME`,
+/// and a remote folder would make `space restore` drop the window).
+fn emit_osc_7577_report(pid: u32, argv: &[String], token: &str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    if let Some(seq) = osc7577::format_report(pid, now, argv, None, token) {
+        let _ = write_all_fd(libc::STDOUT_FILENO, seq.as_bytes());
+    }
+}
+
+/// Emits an OSC 7577 `clear=1` sequence on intentional exit/detach.
+fn emit_osc_7577_clear(pid: u32, token: &str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let seq = osc7577::format_clear(pid, now, token);
+    let _ = write_all_fd(libc::STDOUT_FILENO, seq.as_bytes());
+}
+
+/// Formats an OSC 7501 sequence for `space shell`'s PTY proxy.
 fn append_osc_7501(out: &mut Vec<u8>, state: &str, id: &str) {
     if !is_safe_osc_value(state) || !is_safe_osc_value(id) {
         return;
@@ -846,9 +886,9 @@ impl BlockTracker {
         }
     }
 
-    fn snapshot(&self, pid: u32, started: &str) -> AttachedState {
-        AttachedState {
-            version: ATTACHED_STATE_VERSION,
+    fn snapshot(&self, pid: u32, started: &str) -> WindowReport {
+        WindowReport {
+            version: WINDOW_REPORT_VERSION,
             pid,
             started: started.to_string(),
             session: Some(Handle {
@@ -861,6 +901,8 @@ impl BlockTracker {
             checkout: None,
             program: self.program.clone(),
             restore: Some(self.restore.clone()),
+            restore_in_shell: false,
+            restore_cwd: None,
         }
     }
 

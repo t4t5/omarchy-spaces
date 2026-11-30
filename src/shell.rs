@@ -1,10 +1,16 @@
-//! `space shell`: what a terminal runs when `space` opens it with a command
-//! (`space new -- <cmd>`, `space tab new -- <cmd>`, `space terminal -- <cmd>`)
-//! or when `space restore` picks up a saved agent conversation or self-declared
-//! restore command. By default it runs inside your interactive shell and hands
-//! back to it when the command exits; with `--exec` it runs the command
-//! directly inside the transparent PTY proxy and exits when the command
-//! finishes.
+//! `space shell [--in-shell] [-- argv...]`: the terminal adapter.
+//!
+//! Runs a command inside a transparent PTY proxy (`src/pty.rs`) so standard
+//! terminal protocols (OSC 7501 status, OSC 7577 program resume, and local
+//! OSC 7 working directory) work in every terminal emulator:
+//!
+//! - With no `argv`, runs the user's shell (the config `shell` hook if set,
+//!   else `$SHELL`).
+//! - With `argv` (and no `--in-shell`), runs `argv` directly as the terminal's
+//!   first process, closing the window when it finishes (bypassing the hook).
+//! - With `--in-shell` and `argv`, runs `argv` as the foreground job of the
+//!   user's shell (passing `<hook...> -- <argv...>` to the config hook if set)
+//!   and leaves the shell behind when it ends.
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -12,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+use space_session::{build_interactive_argv, build_resume_interactive_argv, user_shell};
 
 use crate::agent;
 use crate::config::Config;
@@ -19,15 +26,16 @@ use crate::paths;
 use crate::pty;
 use crate::terminal::shell_quote;
 
-/// The conversation to pick up before the shell, as `claude <id>`.
-pub const RESUME: &str = "SPACES_RESUME";
+/// Internal fallback for agent conversation resume (`claude <id>`).
+pub(crate) const RESUME: &str = "SPACES_RESUME";
 /// Names the window to the `space restore` that opened it.
 pub const RESTORE: &str = "SPACES_RESTORE";
-/// An explicit command argv to run before the shell (or directly with `--exec`),
-/// as a JSON string array.
+/// Internal transport for passing command argv through `hyprctl dispatch exec`
+/// and terminal `-e` flags without shell-quoting hazards. Never exposed to
+/// children or config hooks.
 pub const RUN: &str = "SPACES_RUN";
 
-/// Encodes a command argv for `SPACES_RUN`.
+/// Encodes a command argv for internal `SPACES_RUN` transport.
 pub fn encode_run(argv: &[String]) -> Result<String> {
     if argv.first().is_none_or(|arg| arg.is_empty()) {
         bail!("command can't be empty");
@@ -35,7 +43,7 @@ pub fn encode_run(argv: &[String]) -> Result<String> {
     Ok(serde_json::to_string(argv)?)
 }
 
-/// Decodes a `SPACES_RUN` JSON argv, returning `None` if malformed or empty.
+/// Decodes an internal `SPACES_RUN` JSON argv, returning `None` if malformed or empty.
 pub fn parse_run(value: &str) -> Option<Vec<String>> {
     let argv: Vec<String> = serde_json::from_str(value).ok()?;
     if argv.first().is_none_or(|arg| arg.is_empty()) {
@@ -58,8 +66,8 @@ pub fn restore_waiting_path(token: &str) -> Option<PathBuf> {
     Some(paths::restore_dir().join(token))
 }
 
-/// Builds the direct `Command` that `space shell --exec` runs without dropping
-/// into `$SHELL` on exit.
+/// Builds the direct `Command` that `space shell -- <argv...>` runs without
+/// dropping into `$SHELL` on exit.
 fn build_exec_command(argv: Vec<String>) -> Command {
     let mut command = Command::new(&argv[0]);
     command
@@ -96,34 +104,38 @@ impl Drop for RestoreExitGuard {
     }
 }
 
-/// Builds the interactive shell `Command` that `space shell` execs.
-fn build_command(shell: &str, run: Option<Vec<String>>, resume: Option<String>) -> Command {
-    let mut command = Command::new(shell);
+/// Builds the interactive shell `Command` that `space shell` runs.
+fn build_shell_command(
+    shell: &str,
+    run: Option<Vec<String>>,
+    resume_command: bool,
+    legacy_resume: Option<String>,
+) -> Command {
+    let shell_name = shell.rsplit('/').next().unwrap_or("sh");
+    let mut command = if let Some(argv) = run {
+        let full = if resume_command {
+            build_resume_interactive_argv(shell, &argv)
+        } else {
+            build_interactive_argv(shell, &argv)
+        };
+        let mut cmd = Command::new(&full[0]);
+        cmd.args(&full[1..]);
+        cmd
+    } else if let Some(resume) = legacy_resume {
+        let mut cmd = Command::new(shell);
+        // Interactive, so with your aliases, and then being itself.
+        cmd.args(["-i", "-c"])
+            .arg(format!("{resume}; exec {}", shell_quote(shell)));
+        cmd
+    } else {
+        let mut cmd = Command::new(shell);
+        cmd.arg0(format!("-{shell_name}"));
+        cmd
+    };
     command
         .env_remove(RUN)
         .env_remove(RESUME)
         .env_remove(RESTORE);
-    let shell_name = shell.rsplit('/').next().unwrap_or("sh");
-    if let Some(argv) = run {
-        // Interactive, so your PATH/aliases load; argv is passed as positional
-        // parameters so no argument is ever parsed or expanded by the shell.
-        if shell_name == "fish" {
-            command
-                .args(["-i", "-c", "$argv[2..]; exec $argv[1]", "--", shell])
-                .args(&argv);
-        } else {
-            command
-                .args(["-i", "-c", "\"$@\"; exec \"$0\"", shell])
-                .args(&argv);
-        }
-    } else if let Some(resume) = resume {
-        // Interactive, so with your aliases, and then being itself.
-        command
-            .args(["-i", "-c"])
-            .arg(format!("{resume}; exec {}", shell_quote(shell)));
-    } else {
-        command.arg0(format!("-{shell_name}"));
-    }
     command
 }
 
@@ -160,45 +172,56 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 /// Builds a `Command` for a custom `config.toml` `shell = [...]` hook.
-/// Preserves `SPACES_RUN` when `has_run` is true so companion wrappers can run
-/// commands passed via `space new -- <cmd>` inside their session.
-fn build_configured_shell_command(program: &Path, args: &[String], has_run: bool) -> Command {
+/// When a command was given (`--in-shell`), passes it as `<hook...> -- <argv...>`.
+/// Never leaks internal `SPACES_*` transport environment variables to the hook.
+fn build_configured_shell_command(
+    program: &Path,
+    hook_args: &[String],
+    run: Option<&[String]>,
+) -> Command {
     let mut command = Command::new(program);
-    command.args(args).env_remove(RESUME).env_remove(RESTORE);
-    if !has_run {
-        command.env_remove(RUN);
+    command
+        .args(hook_args)
+        .env_remove(RUN)
+        .env_remove(RESUME)
+        .env_remove(RESTORE);
+    if let Some(argv) = run {
+        command.arg("--").args(argv);
     }
     command
 }
 
-/// Your login shell (or first what `RUN` or `RESUME` says, or directly `RUN`
-/// when `exec` is set, or `config.toml`'s `shell` hook when configured),
-/// wrapped in a transparent PTY proxy when attached to a terminal so OSC 7501
-/// works in every terminal emulator.
-pub fn shell(exec: bool) -> Result<()> {
+/// Runs the terminal adapter: `space shell [--in-shell] [-- argv...]`.
+pub fn shell(in_shell: bool, resume_flag: bool, cli_command: Vec<String>) -> Result<()> {
     let mut exit_guard = RestoreExitGuard::from_env();
-    let run = std::env::var(RUN).ok().and_then(|raw| parse_run(&raw));
-    let mut command = if exec {
-        let Some(argv) = run else {
-            bail!("`space shell --exec` requires `{RUN}`");
-        };
-        build_exec_command(argv)
+    let run = if !cli_command.is_empty() {
+        if cli_command[0].is_empty() {
+            bail!("command can't be empty");
+        }
+        Some(cli_command)
     } else {
-        let resume = if run.is_none() {
+        std::env::var(RUN).ok().and_then(|raw| parse_run(&raw))
+    };
+
+    let direct_exec = !in_shell && run.is_some();
+    let mut command = if direct_exec {
+        build_exec_command(run.expect("direct_exec implies run is Some"))
+    } else {
+        let legacy_resume = if run.is_none() {
             std::env::var(RESUME)
                 .ok()
                 .and_then(|resume| agent::parse_resume(&resume))
         } else {
             None
         };
-        let configured = if resume.is_none() {
+        let configured = if !resume_flag && legacy_resume.is_none() {
             Config::load_or_default().shell.and_then(|argv| {
                 let program = &argv[0];
                 match resolve_configured_shell(program) {
                     Some(resolved) => Some(build_configured_shell_command(
                         &resolved,
                         &argv[1..],
-                        run.is_some(),
+                        run.as_deref(),
                     )),
                     None => {
                         eprintln!(
@@ -212,13 +235,11 @@ pub fn shell(exec: bool) -> Result<()> {
             None
         };
         configured.unwrap_or_else(|| {
-            let shell = std::env::var("SHELL")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "/bin/sh".into());
-            build_command(&shell, run, resume)
+            let shell = user_shell();
+            build_shell_command(&shell, run, resume_flag, legacy_resume)
         })
     };
+
     if pty::should_proxy() {
         let status = pty::run(command)?;
         exit_guard.signal();
@@ -229,7 +250,7 @@ pub fn shell(exec: bool) -> Result<()> {
         }
         return Ok(());
     }
-    if exec && exit_guard.0.is_some() {
+    if direct_exec && exit_guard.0.is_some() {
         let status = command.status().context("can't start command")?;
         exit_guard.signal();
         if let Some(code) = status.code()
@@ -239,7 +260,7 @@ pub fn shell(exec: bool) -> Result<()> {
         }
         return Ok(());
     }
-    Err(command.exec()).context(if exec {
+    Err(command.exec()).context(if direct_exec {
         "can't start command"
     } else {
         "can't start a shell"
@@ -268,9 +289,9 @@ mod tests {
     }
 
     #[test]
-    fn builds_safe_shell_invocations() {
+    fn builds_safe_shell_and_hook_invocations() {
         let argv = vec!["printf".into(), "a b".into(), "$HOME".into()];
-        let bash = build_command("/bin/bash", Some(argv.clone()), None);
+        let bash = build_shell_command("/bin/bash", Some(argv.clone()), false, None);
         let args: Vec<_> = bash.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(
             args,
@@ -285,7 +306,25 @@ mod tests {
             ]
         );
 
-        let fish = build_command("/usr/bin/fish", Some(argv.clone()), None);
+        let resume_bash = build_shell_command("/bin/bash", Some(argv.clone()), true, None);
+        let args: Vec<_> = resume_bash
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-i",
+                "-c",
+                "env -- \"$@\"; exec \"$0\"",
+                "/bin/bash",
+                "printf",
+                "a b",
+                "$HOME"
+            ]
+        );
+
+        let fish = build_shell_command("/usr/bin/fish", Some(argv.clone()), false, None);
         let args: Vec<_> = fish.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(
             args,
@@ -300,6 +339,25 @@ mod tests {
                 "$HOME"
             ]
         );
+
+        let hook_plain = build_configured_shell_command(
+            Path::new("/usr/bin/space-rex"),
+            &["shell".into()],
+            None,
+        );
+        let args: Vec<_> = hook_plain.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(args, ["shell"]);
+
+        let hook_with_cmd = build_configured_shell_command(
+            Path::new("/usr/bin/space-rex"),
+            &["shell".into()],
+            Some(&argv),
+        );
+        let args: Vec<_> = hook_with_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy())
+            .collect();
+        assert_eq!(args, ["shell", "--", "printf", "a b", "$HOME"]);
 
         let direct = build_exec_command(argv);
         assert_eq!(direct.get_program(), "printf");

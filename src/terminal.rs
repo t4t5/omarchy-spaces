@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result};
-use space_session::Handle;
+use space_session::{Handle, WindowReport};
 
 use crate::agent::{self, Conversation};
 use crate::folder::Folder;
@@ -55,9 +55,15 @@ pub struct Shell {
     pub agent: Option<Agent>,
     /// The conversation the agent it's running is in, to pick up again.
     pub conversation: Option<Conversation>,
-    /// Self-declared command argv to restore this window under
-    /// `space shell --exec` on `space restore`.
+    /// Command argv to restore this window under `space shell` on
+    /// `space restore`.
     pub restore: Option<Vec<String>>,
+    /// Whether `restore` should run inside the user's interactive shell
+    /// (`space shell --in-shell`) instead of as the terminal's sole process.
+    pub restore_in_shell: bool,
+    /// Explicit working directory required to run `restore` (e.g. from OSC 7577
+    /// `cwd`).
+    pub restore_cwd: Option<PathBuf>,
 }
 
 /// What a terminal's agent is doing.
@@ -155,48 +161,145 @@ pub fn shell_folder(place: Place) -> Option<Folder> {
     shell.launch_folder().map(Folder::here)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShellEntry {
+    pid: u32,
+    adapter: Option<u32>,
+}
+
 /// Which of a terminal app's shells, oldest first, is in a window. Nothing
 /// says, but both were opened in the same order, so when there are as many of
 /// each, the window's place tells. Otherwise the app has several in a window
 /// (tabs or splits), or a window or a shell is only just coming or going: then
 /// it's still the one it was `before`, else the newest.
-fn in_place(shells: &[u32], place: Place, before: Option<u32>) -> Option<u32> {
+fn in_place(shells: &[ShellEntry], place: Place, before: Option<u32>) -> Option<ShellEntry> {
     if place.of > 1 {
         if shells.len() == place.of {
             return shells.get(place.nth).copied();
         }
-        if let Some(before) = before.filter(|before| shells.contains(before)) {
-            return Some(before);
+        if let Some(before) = before
+            && let Some(entry) = shells.iter().find(|entry| entry.pid == before)
+        {
+            return Some(*entry);
         }
     }
     shells.last().copied()
 }
 
+#[derive(serde::Deserialize)]
+struct FakeReport {
+    #[serde(default)]
+    session: Option<Handle>,
+    #[serde(default)]
+    child_pid: Option<u32>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    checkout: Option<String>,
+    #[serde(default)]
+    program: Option<String>,
+    #[serde(default)]
+    restore: Option<Vec<String>>,
+    #[serde(default)]
+    restore_in_shell: bool,
+    #[serde(default)]
+    restore_cwd: Option<String>,
+}
+
+/// Combined fields from a window's reports (`windows/<pid>.json`), ordered
+/// outermost -> innermost:
+/// - `restore` (with `restore_in_shell` / `restore_cwd`) comes from the
+///   outermost report that sets a non-empty `restore` (so the adapter's
+///   accepted OSC 7577 record wins over an inner companion's file).
+/// - Every other field comes from the innermost report that sets it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CombinedReport {
+    pub session: Option<Handle>,
+    pub child_pid: Option<u32>,
+    pub foreground_pid: Option<u32>,
+    pub folder: Option<String>,
+    pub checkout: Option<String>,
+    pub program: Option<String>,
+    pub restore: Option<Vec<String>>,
+    pub restore_in_shell: bool,
+    pub restore_cwd: Option<PathBuf>,
+}
+
+pub fn combine_reports(reports: &[WindowReport]) -> CombinedReport {
+    let mut combined = CombinedReport::default();
+    if let Some(outer) = reports.iter().find(|r| {
+        r.restore
+            .as_ref()
+            .is_some_and(|a| a.first().is_some_and(|s| !s.is_empty()))
+    }) {
+        combined.restore = outer.restore.clone();
+        combined.restore_in_shell = outer.restore_in_shell;
+        combined.restore_cwd = outer
+            .restore_cwd
+            .as_deref()
+            .filter(|c| !c.is_empty())
+            .map(PathBuf::from);
+    }
+    for report in reports {
+        if let Some(session) = &report.session {
+            combined.session = Some(session.clone());
+        }
+        if let Some(child_pid) = report.child_pid {
+            combined.child_pid = Some(child_pid);
+        }
+        if let Some(foreground_pid) = report.foreground_pid {
+            combined.foreground_pid = Some(foreground_pid);
+        }
+        if let Some(folder) = report.folder.as_deref().filter(|f| !f.is_empty()) {
+            combined.folder = Some(folder.to_string());
+        }
+        if let Some(checkout) = report.checkout.as_deref().filter(|c| !c.is_empty()) {
+            combined.checkout = Some(checkout.to_string());
+        }
+        if let Some(program) = report.program.as_deref().filter(|p| !p.is_empty()) {
+            combined.program = Some(program.to_string());
+        }
+    }
+    combined
+}
+
+/// Reads the report written by a window's own process (`windows/<pid>.json`)
+/// for a single-window process (`place.of == 1`). Used for non-terminal windows
+/// as well as the outermost layer of terminal windows.
+pub fn window_report(place: Place) -> Option<WindowReport> {
+    if let Some(fake) = fakes() {
+        let text = std::fs::read_to_string(fake.join(format!("{}.window", place.pid))).ok()?;
+        let parsed: FakeReport = serde_json::from_str(&text).ok()?;
+        let mut report = WindowReport::new(place.pid, "0");
+        report.session = parsed.session;
+        report.child_pid = parsed.child_pid;
+        report.folder = parsed.folder;
+        report.checkout = parsed.checkout;
+        report.program = parsed.program;
+        report.restore = parsed.restore;
+        report.restore_in_shell = parsed.restore_in_shell;
+        report.restore_cwd = parsed.restore_cwd;
+        return Some(report);
+    }
+    if place.of != 1 {
+        return None;
+    }
+    let stat = Stat::read(place.pid)?;
+    space_session::read_window_report(&paths::windows_dir(), place.pid, &stat.started.to_string())
+}
+
 /// A window's shell, or `None` when the window isn't a terminal. `before` is
 /// its process, when it was last read.
 pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
-    let shell = in_place(&shells(place.pid), place, before)?;
+    let entry = in_place(&shells(place.pid), place, before)?;
+    let shell = entry.pid;
     if let Some(fake) = fakes() {
-        #[derive(serde::Deserialize)]
-        struct FakeAttached {
-            #[serde(default)]
-            session: Option<Handle>,
-            #[serde(default)]
-            child_pid: Option<u32>,
-            #[serde(default)]
-            folder: Option<String>,
-            #[serde(default)]
-            checkout: Option<String>,
-            #[serde(default)]
-            program: Option<String>,
-            #[serde(default)]
-            restore: Option<Vec<String>>,
-        }
-        let fake_attached: Option<FakeAttached> =
-            std::fs::read_to_string(fake.join(format!("{shell}.attached")))
+        let fake_report: Option<FakeReport> =
+            std::fs::read_to_string(fake.join(format!("{shell}.window")))
+                .or_else(|_| std::fs::read_to_string(fake.join(format!("{shell}.attached"))))
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok());
-        let reported_folder = fake_attached
+        let reported_folder = fake_report
             .as_ref()
             .and_then(|a| a.folder.as_deref())
             .filter(|f| !f.is_empty())
@@ -206,36 +309,42 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty())
             .or_else(|| {
-                fake_attached
+                fake_report
                     .as_ref()
                     .and_then(|a| a.program.clone())
                     .filter(|p| !p.is_empty())
             });
-        let checkout = fake_attached
+        let checkout = fake_report
             .as_ref()
             .and_then(|a| a.checkout.as_deref())
             .filter(|c| !c.is_empty())
             .map(Folder::here);
-        let folder_source = match &fake_attached {
-            Some(_) => attached_folder_source(reported_folder.as_deref(), checkout.as_ref()),
+        let folder_source = match &fake_report {
+            Some(_) => report_folder_source(reported_folder.as_deref(), checkout.as_ref()),
             None => FolderSource::Local,
         };
         let cwd = reported_folder
             .or_else(|| checkout.as_ref().map(|c| c.path().to_path_buf()))
             .or_else(|| std::fs::read_link(fake.join(shell.to_string())).ok())?;
-        let inner_pid = fake_attached
-            .as_ref()
-            .and_then(|a| a.child_pid)
-            .or_else(|| {
-                std::fs::read_to_string(fake.join(format!("{shell}.inner_pid")))
-                    .ok()
-                    .and_then(|p| p.trim().parse().ok())
-            });
-        let restore = fake_attached
+        let inner_pid = fake_report.as_ref().and_then(|a| a.child_pid).or_else(|| {
+            std::fs::read_to_string(fake.join(format!("{shell}.inner_pid")))
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+        });
+        let restore = fake_report
             .as_ref()
             .and_then(|a| a.restore.clone())
             .filter(|argv| argv.first().is_some_and(|arg| !arg.is_empty()));
-        let session = fake_attached.and_then(|a| a.session);
+        let restore_in_shell =
+            restore.is_some() && fake_report.as_ref().is_some_and(|a| a.restore_in_shell);
+        let restore_cwd = restore.as_ref().and_then(|_| {
+            fake_report
+                .as_ref()
+                .and_then(|a| a.restore_cwd.as_deref())
+                .filter(|c| !c.is_empty())
+                .map(PathBuf::from)
+        });
+        let session = fake_report.and_then(|a| a.session);
         return Some(Shell {
             pid: shell,
             inner_pid,
@@ -251,12 +360,40 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok()),
             restore,
+            restore_in_shell,
+            restore_cwd,
         });
     }
     let stat = Stat::read(shell)?;
-    let attached_dir = paths::attached_dir();
-    if let Some(attached) = attached_shell(shell, shell, stat.started, &attached_dir) {
-        return Some(attached);
+    let windows_dir = paths::windows_dir();
+    let mut reports: Vec<WindowReport> = Vec::new();
+    if place.of == 1
+        && place.pid != shell
+        && Some(place.pid) != entry.adapter
+        && let Some(win_stat) = Stat::read(place.pid)
+        && let Some(rep) = space_session::read_window_report(
+            &windows_dir,
+            place.pid,
+            &win_stat.started.to_string(),
+        )
+    {
+        reports.push(rep);
+    }
+    if let Some(adapter) = entry.adapter
+        && let Some(adapter_stat) = Stat::read(adapter)
+        && let Some(rep) = space_session::read_window_report(
+            &windows_dir,
+            adapter,
+            &adapter_stat.started.to_string(),
+        )
+    {
+        reports.push(rep);
+    }
+    let shell_report =
+        space_session::read_window_report(&windows_dir, shell, &stat.started.to_string());
+    if let Some(rep) = shell_report {
+        reports.push(rep);
+        return Some(reported_shell(shell, shell, &reports));
     }
     let known = space_session::parse_etc_shells(
         &std::fs::read_to_string("/etc/shells").unwrap_or_default(),
@@ -265,40 +402,58 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     let program = if is_shell {
         foreground(&stat, &known)
     } else {
-        // Direct-exec terminal (`space shell --exec`, `omarchy agent`, etc.):
+        // Direct-exec terminal (`space shell -- <cmd>`, `omarchy agent`, etc.):
         // the session leader itself is the running program.
         Some(shell)
     };
     if let Some(fg) = program.filter(|&fg| fg != shell)
         && let Some(fg_stat) = Stat::read(fg)
-        && let Some(attached) = attached_shell(shell, fg, fg_stat.started, &attached_dir)
+        && let Some(rep) =
+            space_session::read_window_report(&windows_dir, fg, &fg_stat.started.to_string())
     {
-        return Some(attached);
+        reports.push(rep);
+        return Some(reported_shell(shell, fg, &reports));
     }
-    let cwd = std::fs::canonicalize(format!("/proc/{shell}/cwd")).ok()?;
-    let noted = program.and_then(agent::noted);
-    let folder_source = if is_shell || noted.is_some() {
+
+    let combined = combine_reports(&reports);
+    let osc7_folder = combined
+        .folder
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir());
+    let cwd = match osc7_folder {
+        Some(dir) => dir,
+        None => std::fs::canonicalize(format!("/proc/{shell}/cwd")).ok()?,
+    };
+    let noted = combined.foreground_pid.or(program).and_then(agent::noted);
+    let folder_source = if is_shell || noted.is_some() || combined.folder.is_some() {
         FolderSource::Local
     } else {
         FolderSource::Fallback
     };
     Some(Shell {
         pid: shell,
-        inner_pid: None,
-        session: None,
+        inner_pid: combined.child_pid,
+        session: combined.session,
         folder: Folder::here(cwd),
         folder_source,
-        checkout: None,
-        program: program.and_then(program_name),
+        checkout: combined.checkout.map(Folder::here),
+        program: combined.program.or_else(|| program.and_then(program_name)),
         agent: noted
             .as_ref()
             .map(|(process, noted)| Agent::new(&process.key(), noted.word)),
-        conversation: noted.and_then(|(_, noted)| noted.conversation),
-        restore: None,
+        conversation: if combined.restore.is_some() {
+            None
+        } else {
+            noted.and_then(|(_, noted)| noted.conversation)
+        },
+        restore: combined.restore,
+        restore_in_shell: combined.restore_in_shell,
+        restore_cwd: combined.restore_cwd,
     })
 }
 
-fn attached_folder_source(folder: Option<&Path>, checkout: Option<&Folder>) -> FolderSource {
+fn report_folder_source(folder: Option<&Path>, checkout: Option<&Folder>) -> FolderSource {
     match (folder, checkout) {
         (Some(dir), _) if dir.is_dir() => FolderSource::Local,
         (None, Some(c)) if c.path().is_dir() => FolderSource::Local,
@@ -307,54 +462,42 @@ fn attached_folder_source(folder: Option<&Path>, checkout: Option<&Folder>) -> F
     }
 }
 
-/// Builds a `Shell` for a live self-reporting process from its ephemeral
-/// runtime state file (`$XDG_RUNTIME_DIR/omarchy-spaces/attached/<pid>.json`).
-/// Returns `None` if no matching state file exists (including stale files from
-/// a recycled PID whose `started` doesn't match).
-fn attached_shell(
-    shell_pid: u32,
-    state_pid: u32,
-    started: u64,
-    attached_dir: &Path,
-) -> Option<Shell> {
-    let state = space_session::read_attached_state(attached_dir, state_pid, &started.to_string())?;
-    let reported_folder = state
-        .folder
-        .as_deref()
-        .filter(|f| !f.is_empty())
-        .map(Folder::here);
-    let checkout = state
-        .checkout
-        .as_deref()
-        .filter(|c| !c.is_empty())
-        .map(Folder::here);
-    let folder_source = attached_folder_source(
+/// Builds a `Shell` from combined outer/inner [`WindowReport`]s when an inner
+/// process (`shell_pid` or its foreground process) wrote a report file
+/// (`$XDG_RUNTIME_DIR/omarchy-spaces/windows/<pid>.json`).
+fn reported_shell(shell_pid: u32, inner_pid: u32, reports: &[WindowReport]) -> Shell {
+    let combined = combine_reports(reports);
+    let reported_folder = combined.folder.as_deref().map(Folder::here);
+    let checkout = combined.checkout.as_deref().map(Folder::here);
+    let folder_source = report_folder_source(
         reported_folder.as_ref().map(Folder::path),
         checkout.as_ref(),
     );
     let folder = reported_folder
         .or_else(|| checkout.clone())
-        .unwrap_or_else(|| proc_cwd_or_home(state_pid));
-    let program = state.program.filter(|p| !p.is_empty());
-    let restore = state
-        .restore
-        .filter(|argv| argv.first().is_some_and(|arg| !arg.is_empty()));
-    let noted = state.foreground_pid.and_then(agent::noted);
+        .unwrap_or_else(|| proc_cwd_or_home(inner_pid));
+    let noted = combined.foreground_pid.and_then(agent::noted);
     let agent = noted
         .as_ref()
         .map(|(process, noted)| Agent::new(&process.key(), noted.word));
-    Some(Shell {
+    Shell {
         pid: shell_pid,
-        inner_pid: state.child_pid,
-        session: state.session,
+        inner_pid: combined.child_pid,
+        session: combined.session,
         folder,
         folder_source,
         checkout,
-        program,
+        program: combined.program,
         agent,
-        conversation: noted.and_then(|(_, noted)| noted.conversation),
-        restore,
-    })
+        conversation: if combined.restore.is_some() {
+            None
+        } else {
+            noted.and_then(|(_, noted)| noted.conversation)
+        },
+        restore: combined.restore,
+        restore_in_shell: combined.restore_in_shell,
+        restore_cwd: combined.restore_cwd,
+    }
 }
 
 fn proc_cwd_or_home(pid: u32) -> Folder {
@@ -379,49 +522,68 @@ fn fakes() -> Option<std::path::PathBuf> {
 /// `/etc/shells`). Terminals launched directly into a known agent (such as
 /// `omarchy agent` running `foot -e claude`) also qualify via `agent::noted`.
 /// Other apps' children, such as kitty's `kitten` helpers or a browser's, don't.
-fn shells(pid: u32) -> Vec<u32> {
+fn shells(pid: u32) -> Vec<ShellEntry> {
     if let Some(fake) = fakes() {
         let shells = std::fs::read_to_string(fake.join(format!("{pid}.shells")));
         return match shells {
             Ok(text) => text
                 .split_whitespace()
                 .filter_map(|shell| shell.parse().ok())
+                .map(|pid| ShellEntry { pid, adapter: None })
                 .collect(),
-            Err(_) => vec![pid],
+            Err(_) => vec![ShellEntry { pid, adapter: None }],
         };
     }
     let known = space_session::parse_etc_shells(
         &std::fs::read_to_string("/etc/shells").unwrap_or_default(),
     );
-    let attached_dir = paths::attached_dir();
-    let mut shells: Vec<(u64, u32)> = Vec::new();
+    let windows_dir = paths::windows_dir();
+    let mut shells: Vec<(u64, ShellEntry)> = Vec::new();
     for child in child_pids(pid) {
         if let Some(stat) = Stat::read(child)
             && is_shell(child, &stat, &known)
         {
-            shells.push((stat.started, child));
+            shells.push((
+                stat.started,
+                ShellEntry {
+                    pid: child,
+                    adapter: None,
+                },
+            ));
         } else if is_space_shell(child) {
-            // `space shell` wraps the user's shell or `--exec` command in a
-            // transparent PTY proxy so OSC 7501 works in every terminal; any
-            // session-leading TTY grandchild counts (shells, `attached/<pid>.json`
-            // clients, or bare `--exec` commands like `ssh`).
+            // `space shell` wraps the user's shell or direct command in a
+            // transparent PTY proxy so OSC 7501, OSC 7577, and local OSC 7
+            // work in every terminal; any session-leading TTY grandchild counts
+            // (shells, `windows/<pid>.json` clients, or bare `--exec` commands).
             for grandchild in child_pids(child) {
                 if let Some(stat) = Stat::read(grandchild)
                     && is_session_tty(grandchild, &stat)
                 {
-                    shells.push((stat.started, grandchild));
+                    shells.push((
+                        stat.started,
+                        ShellEntry {
+                            pid: grandchild,
+                            adapter: Some(child),
+                        },
+                    ));
                 }
             }
         } else if let Some(stat) = Stat::read(child)
             && is_session_tty(child, &stat)
-            && space_session::read_attached_state(&attached_dir, child, &stat.started.to_string())
+            && space_session::read_window_report(&windows_dir, child, &stat.started.to_string())
                 .is_some()
         {
-            shells.push((stat.started, child));
+            shells.push((
+                stat.started,
+                ShellEntry {
+                    pid: child,
+                    adapter: None,
+                },
+            ));
         }
     }
-    shells.sort_unstable();
-    shells.into_iter().map(|(_, shell)| shell).collect()
+    shells.sort_unstable_by_key(|(started, entry)| (*started, entry.pid));
+    shells.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn child_pids(pid: u32) -> Vec<u32> {
@@ -663,16 +825,32 @@ mod tests {
     #[test]
     fn tells_which_shell_is_in_a_window_of_several() {
         let of = |nth, of| Place { pid: 1, nth, of };
-        assert_eq!(in_place(&[10, 20], of(0, 1), None), Some(20), "the newest");
-        assert_eq!(in_place(&[10, 20], of(0, 1), Some(10)), Some(20));
-        assert_eq!(in_place(&[10, 20], of(0, 2), None), Some(10));
-        assert_eq!(in_place(&[10, 20], of(1, 2), Some(10)), Some(20));
+        let e = |pid| ShellEntry { pid, adapter: None };
+        let pid = |opt: Option<ShellEntry>| opt.map(|entry| entry.pid);
+        assert_eq!(
+            pid(in_place(&[e(10), e(20)], of(0, 1), None)),
+            Some(20),
+            "the newest"
+        );
+        assert_eq!(pid(in_place(&[e(10), e(20)], of(0, 1), Some(10))), Some(20));
+        assert_eq!(pid(in_place(&[e(10), e(20)], of(0, 2), None)), Some(10));
+        assert_eq!(pid(in_place(&[e(10), e(20)], of(1, 2), Some(10))), Some(20));
         // A tab more than there are windows, or a window yet without one.
-        assert_eq!(in_place(&[10, 20, 30], of(0, 2), Some(10)), Some(10));
-        assert_eq!(in_place(&[10, 20], of(0, 3), Some(10)), Some(10));
-        assert_eq!(in_place(&[10, 20, 30], of(0, 2), Some(5)), Some(30), "gone");
-        assert_eq!(in_place(&[10, 20, 30], of(0, 2), None), Some(30));
-        assert_eq!(in_place(&[], of(0, 2), Some(10)), None);
+        assert_eq!(
+            pid(in_place(&[e(10), e(20), e(30)], of(0, 2), Some(10))),
+            Some(10)
+        );
+        assert_eq!(pid(in_place(&[e(10), e(20)], of(0, 3), Some(10))), Some(10));
+        assert_eq!(
+            pid(in_place(&[e(10), e(20), e(30)], of(0, 2), Some(5))),
+            Some(30),
+            "gone"
+        );
+        assert_eq!(
+            pid(in_place(&[e(10), e(20), e(30)], of(0, 2), None)),
+            Some(30)
+        );
+        assert_eq!(pid(in_place(&[], of(0, 2), Some(10))), None);
     }
 
     #[test]
@@ -710,6 +888,8 @@ mod tests {
             agent: None,
             conversation: None,
             restore: None,
+            restore_in_shell: false,
+            restore_cwd: None,
         };
         assert_eq!(at(Path::new("/p/ren"), Some("claude")).label(), "claude");
         assert_eq!(at(Path::new("/p/ren/src"), None).label(), "src");
@@ -717,26 +897,30 @@ mod tests {
     }
 
     #[test]
-    fn reads_attached_state_into_shell() {
+    fn combines_outer_restore_and_inner_fields_from_window_reports() {
         let dir = tempfile::tempdir().unwrap();
-        let state = space_session::AttachedState {
-            version: space_session::ATTACHED_STATE_VERSION,
-            pid: 42,
-            started: "12345".into(),
-            session: Some(Handle {
-                provider: "rex".into(),
-                token: "t7".into(),
-            }),
-            child_pid: Some(9001),
-            foreground_pid: None,
-            folder: Some("/srv/app/src".into()),
-            checkout: Some("/srv/app".into()),
-            program: Some("pi".into()),
-            restore: Some(vec!["space-rex".into(), "attach".into(), "t7".into()]),
-        };
-        space_session::write_attached_state(&dir.path().join("42.json"), &state).unwrap();
+        let mut outer = WindowReport::new(9, "100");
+        outer.folder = Some("/local/home".into());
+        outer.restore = Some(vec![
+            "/usr/bin/space-rex".into(),
+            "attach".into(),
+            "osc".into(),
+        ]);
+        outer.restore_in_shell = false;
 
-        let shell = attached_shell(10, 42, 12345, dir.path()).unwrap();
+        let mut inner = WindowReport::new(42, "12345");
+        inner.session = Some(Handle {
+            provider: "rex".into(),
+            token: "t7".into(),
+        });
+        inner.child_pid = Some(9001);
+        inner.folder = Some("/srv/app/src".into());
+        inner.checkout = Some("/srv/app".into());
+        inner.program = Some("pi".into());
+        inner.restore = Some(vec!["space-rex".into(), "attach".into(), "file".into()]);
+
+        // Outermost restore wins; innermost wins for every other field.
+        let shell = reported_shell(10, 42, &[outer.clone(), inner.clone()]);
         assert_eq!(shell.pid, 10);
         assert_eq!(shell.inner_pid, Some(9001));
         assert_eq!(
@@ -752,41 +936,45 @@ mod tests {
         assert_eq!(shell.program.as_deref(), Some("pi"));
         assert_eq!(
             shell.restore,
-            Some(vec!["space-rex".into(), "attach".into(), "t7".into()])
+            Some(vec![
+                "/usr/bin/space-rex".into(),
+                "attach".into(),
+                "osc".into()
+            ])
         );
 
-        // Recycled PID (mismatched `started`) returns `None`.
-        assert_eq!(attached_shell(10, 42, 99999, dir.path()), None);
+        // When outer has no restore, inner's restore counts.
+        let mut outer_no_restore = outer;
+        outer_no_restore.restore = None;
+        let shell = reported_shell(10, 42, &[outer_no_restore, inner.clone()]);
+        assert_eq!(
+            shell.restore,
+            Some(vec!["space-rex".into(), "attach".into(), "file".into()])
+        );
 
         // Startup state without `folder`/`checkout` falls back to launch cwd,
         // marked `Fallback` so it doesn't masquerade as a local folder.
-        let mut connecting = state.clone();
+        let mut connecting = inner.clone();
         connecting.folder = None;
         connecting.checkout = None;
-        space_session::write_attached_state(&dir.path().join("42.json"), &connecting).unwrap();
-        let shell = attached_shell(10, 42, 12345, dir.path()).unwrap();
+        let shell = reported_shell(10, 42, &[connecting]);
         assert_eq!(shell.folder_source, FolderSource::Fallback);
         assert_eq!(shell.launch_folder(), None);
 
         // An existing local folder (e.g. local multiplexer) is marked `Local`.
         let local_dir = dir.path().join("local-proj");
         std::fs::create_dir_all(&local_dir).unwrap();
-        let mut local_state = state.clone();
+        let mut local_state = inner.clone();
         local_state.folder = Some(local_dir.to_string_lossy().into_owned());
         local_state.checkout = None;
-        space_session::write_attached_state(&dir.path().join("42.json"), &local_state).unwrap();
-        let shell = attached_shell(10, 42, 12345, dir.path()).unwrap();
+        let shell = reported_shell(10, 42, &[local_state]);
         assert_eq!(shell.folder_source, FolderSource::Local);
         assert_eq!(shell.launch_folder(), Some(local_dir.as_path()));
 
         // Empty or blank restore argv is ignored.
-        let mut empty_restore = state;
+        let mut empty_restore = inner;
         empty_restore.restore = Some(vec!["".into()]);
-        space_session::write_attached_state(&dir.path().join("42.json"), &empty_restore).unwrap();
-        assert_eq!(
-            attached_shell(10, 42, 12345, dir.path()).unwrap().restore,
-            None
-        );
+        assert_eq!(reported_shell(10, 42, &[empty_restore]).restore, None);
     }
 
     #[test]

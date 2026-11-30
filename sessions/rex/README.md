@@ -2,7 +2,7 @@
 
 Rex personal server companion for [Omarchy Spaces](../../README.md).
 
-`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `shell` hook, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space meta`, `space events`, and `attached/<pid>.json`). It connects to a local Rex personal server over Unix WebSockets (`rex.control.v1` + `rex.data.terminal.v1`) with zero native or async runtime dependencies.
+`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `shell` hook, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space current --json`, `space meta`, `space events`, OSC 7577, and `windows/<pid>.json`). It connects to a local Rex personal server over Unix WebSockets (`rex.control.v1` + `rex.data.terminal.v1`) with zero native or async runtime dependencies.
 
 ## Install
 
@@ -12,7 +12,7 @@ Install `space-rex` and enable its background `systemd --user` daemon (`space-re
 just rex-install
 ```
 
-`just rex-install` installs the binary, sets up and starts `space-rex.service`, checks whether your Rex server is reachable, and leaves your config and Hyprland keybindings untouched. The daemon subscribes to `space events` and Rex so panes opened on another device (such as Rex for iOS) adopt silently into Spaces, space renames and cross-space moves stay in sync, and closing a window with `Super+W` hides its Rex block immediately via Rex's `undoable` close while rolling it back automatically if Hyprland exits or the session stops within 8 seconds.
+`just rex-install` installs the binary, sets up and starts `space-rex.service`, checks whether your Rex server is reachable, and leaves your config and Hyprland keybindings untouched. The daemon subscribes to `space events` and Rex so new blocks in spaces linked with `rex.session` adopt silently into Spaces (pass `--adopt-new-spaces` to also open new Spaces for unlinked Rex sessions from other devices), space renames and cross-space moves stay in sync, and closing a window with `Super+W` hides its Rex block immediately via Rex's `undoable` close while rolling it back automatically if Hyprland exits or the session stops within 8 seconds. Moving a window to Hyprland's scratchpad keeps its Rex block open because the daemon checks live `windows/*.json` reports before closing or adopting.
 
 To uninstall `space-rex` and its user service:
 
@@ -28,13 +28,13 @@ Keep all your normal `space` keybindings (`Super+Enter`, `Super+N`, `Super+T`) a
 shell = ["space-rex", "shell"]
 ```
 
-Every terminal Spaces opens then runs in a Rex block in its space's Rex session, falling back to your `$SHELL` if Rex is offline. For a plain local terminal anyway, run `space terminal --exec -- "$SHELL"`.
+Every terminal Spaces opens then runs in a Rex block in its space's Rex session (mapping splits on the same Spaces tab to `session.new_split` in the same Rex window, and running commands passed via `space new/tab/terminal -- <cmd...>` inside the block), falling back to your `$SHELL` if Rex is offline. For a plain local terminal anyway, run `space terminal --exec -- "$SHELL"`.
 
 ## Usage
 
 ```sh
-space-rex shell
+space-rex shell [-- <cmd...>]
 space-rex attach [block:...|session:...|label]
 space-rex ls [--json]
-space-rex daemon [--close-grace-ms MS] [--no-adopt] [--no-close]
+space-rex daemon [--close-grace-ms MS] [--adopt-new-spaces] [--no-adopt] [--no-close]
 ```

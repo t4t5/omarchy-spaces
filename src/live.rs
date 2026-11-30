@@ -103,6 +103,9 @@ pub(crate) struct Live {
     windows: BTreeMap<String, u32>,
     workspaces: BTreeMap<String, BTreeSet<u8>>,
     pub terminals: BTreeMap<String, Vec<Terminal>>,
+    /// Window reports read directly from a window's own PID (`windows/<pid>.json`)
+    /// for non-terminal windows, by window address.
+    pub window_reports: HashMap<String, space_session::WindowReport>,
     /// Every window's address, by space.
     addresses: BTreeMap<String, Vec<String>>,
     /// External status reports attached to non-terminal windows, by address.
@@ -290,6 +293,19 @@ impl Live {
             .chain(self.space_agents.values_mut())
     }
 
+    /// Returns the opaque companion session handle for a window address,
+    /// checking both terminal shells and non-terminal window reports.
+    pub fn session_of(&self, address: &str) -> Option<&space_session::Handle> {
+        for list in self.terminals.values() {
+            if let Some(t) = list.iter().find(|t| t.address == address) {
+                return t.shell.session.as_ref();
+            }
+        }
+        self.window_reports
+            .get(address)
+            .and_then(|r| r.session.as_ref())
+    }
+
     /// The spaces Hyprland has, `home` aside.
     pub fn spaces(&self) -> BTreeSet<String> {
         space_ids(&self.workspaces, &self.windows)
@@ -456,12 +472,15 @@ fn group_bar(hypr: &Hypr) -> i32 {
 }
 
 /// Makes the live view from a snapshot, with `shell` saying which windows
-/// are terminals, which folder each one's shell is in and what it runs.
-pub(crate) fn live_from(
+/// are terminals, which folder each one's shell is in and what it runs, and
+/// `report` reading `windows/<pid>.json` for non-terminal windows.
+pub(crate) fn live_from_with_reports(
     snapshot: &Snapshot,
     mut shell: impl FnMut(&SpaceWindow) -> Option<terminal::Shell>,
+    mut report: impl FnMut(&SpaceWindow) -> Option<space_session::WindowReport>,
 ) -> Live {
     let mut terminals: BTreeMap<String, Vec<Terminal>> = BTreeMap::new();
+    let mut window_reports: HashMap<String, space_session::WindowReport> = HashMap::new();
     let mut addresses: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for window in &snapshot.space_windows {
         addresses
@@ -478,6 +497,8 @@ pub(crate) fn live_from(
                     pid: window.place.pid,
                     shell,
                 });
+        } else if let Some(rep) = report(window) {
+            window_reports.insert(window.address.clone(), rep);
         }
     }
     // Oldest first, as far as Hyprland lets us tell: by tab, then process.
@@ -489,6 +510,7 @@ pub(crate) fn live_from(
         windows: snapshot.windows.clone(),
         workspaces: snapshot.workspaces.clone(),
         terminals,
+        window_reports,
         addresses,
         window_agents: HashMap::new(),
         space_agents: BTreeMap::new(),
@@ -502,7 +524,11 @@ pub(crate) type Seen = (Snapshot, Live);
 
 pub(crate) fn inspect(hypr: &Hypr) -> Result<Seen> {
     let snapshot = snapshot(hypr)?;
-    let mut live = live_from(&snapshot, |window| terminal::shell(window.place, None));
+    let mut live = live_from_with_reports(
+        &snapshot,
+        |window| terminal::shell(window.place, None),
+        |window| terminal::window_report(window.place),
+    );
     let mut kitty = kitty::Reader::default();
     let mut seen_pids = HashSet::new();
     for w in &snapshot.space_windows {
@@ -927,6 +953,8 @@ mod tests {
                 agent: None,
                 conversation: None,
                 restore: None,
+                restore_in_shell: false,
+                restore_cwd: None,
             },
         }
     }

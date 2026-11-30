@@ -157,14 +157,23 @@ enum Cmd {
         #[arg(long)]
         sounds: bool,
     },
-    /// Run as the program of a terminal that's restored: your own shell, in
-    /// the conversation that was in it.
+    /// Terminal adapter: runs a command inside a transparent PTY proxy and
+    /// turns standard terminal protocols (OSC 7501, OSC 7577, local OSC 7) into
+    /// window reports.
     #[command(hide = true)]
     Shell {
-        /// Run `SPACES_RUN` directly inside the PTY proxy and exit when it
-        /// finishes instead of dropping into `$SHELL`.
+        /// Run the command as the foreground job of the user's interactive
+        /// shell (or configured `shell` hook), leaving the shell behind when it
+        /// exits.
         #[arg(long)]
-        exec: bool,
+        in_shell: bool,
+        /// Internal: resume an OSC 7577 command inside `$SHELL`, bypassing the
+        /// configured `shell` hook and shell builtins.
+        #[arg(long, hide = true)]
+        resume: bool,
+        /// Command argv to run (directly unless `--in-shell` is set).
+        #[arg(last = true, value_name = "CMD")]
+        command: Vec<String>,
     },
     /// Run by Hyprland as a workspace comes or goes: number each space's tabs
     /// 1, 2, 3, ... again, closing the gap one that ended left.
@@ -517,7 +526,11 @@ fn main() -> ExitCode {
         }),
         Cmd::Events { types, no_snapshot } => events::events(types, no_snapshot),
         Cmd::Watch { sounds } => watch::watch(sounds),
-        Cmd::Shell { exec } => shell::shell(exec),
+        Cmd::Shell {
+            in_shell,
+            resume,
+            command,
+        } => shell::shell(in_shell, resume, command),
         Cmd::Renumber => commands::renumber(),
         Cmd::Tab(command) => run_tab(command),
         Cmd::Window(WindowCmd::Ls { json }) => commands::list_windows(json),

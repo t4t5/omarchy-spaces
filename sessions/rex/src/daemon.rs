@@ -33,15 +33,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use space_session::{hyprland_alive, shutting_down};
+use space_session::{hyprland_alive, list_live_reports, shutting_down, windows_dir};
 
 use crate::attach::restore_argv;
 use crate::client::{self, LiveBlock, RexEvent, UndoCloser};
-use crate::pending::{self, PENDING_TTL};
 use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
 const CLOSE_DEBOUNCE: Duration = Duration::from_millis(150);
+const NEW_BLOCK_GRACE: Duration = Duration::from_secs(2);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
 const TRANSFER_COOLDOWN: Duration = Duration::from_secs(5);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
@@ -54,6 +54,7 @@ pub struct DaemonOptions {
     pub explicit_socket: Option<PathBuf>,
     pub close_grace: Duration,
     pub adopt: bool,
+    pub adopt_new_spaces: bool,
     pub close_on_missing: bool,
 }
 
@@ -69,6 +70,7 @@ impl DaemonOptions {
             explicit_socket,
             close_grace,
             adopt: true,
+            adopt_new_spaces: false,
             close_on_missing: true,
         }
     }
@@ -124,8 +126,10 @@ enum Action {
 /// Pure reconciliation state machine driving `space-rex daemon`.
 struct Reconciler {
     adopt_enabled: bool,
+    adopt_new_spaces: bool,
     close_enabled: bool,
     close_debounce: Duration,
+    new_block_grace: Duration,
     move_settle: Duration,
 
     spaces_ready: bool,
@@ -138,6 +142,9 @@ struct Reconciler {
     attached: HashMap<String, AttachedWindow>,
     /// Live Rex blocks announced by Rex (`block_id -> LiveBlock`).
     rex_blocks: HashMap<String, LiveBlock>,
+    /// When each Rex block was first observed by the daemon (ignored for
+    /// `new_block_grace` so `space-rex shell` finishes attaching first).
+    first_seen: HashMap<String, Instant>,
 
     /// Blocks we adopted recently whose windows haven't shown up in
     /// `space events` yet (`block_id -> deadline`).
@@ -166,11 +173,18 @@ struct Reconciler {
 }
 
 impl Reconciler {
-    fn new(adopt_enabled: bool, close_enabled: bool, close_debounce: Duration) -> Self {
+    fn new(
+        adopt_enabled: bool,
+        adopt_new_spaces: bool,
+        close_enabled: bool,
+        close_debounce: Duration,
+    ) -> Self {
         Self {
             adopt_enabled,
+            adopt_new_spaces,
             close_enabled,
             close_debounce,
+            new_block_grace: NEW_BLOCK_GRACE,
             move_settle: MOVE_SETTLE,
             spaces_ready: false,
             rex_ready: false,
@@ -178,6 +192,7 @@ impl Reconciler {
             spaces: BTreeMap::new(),
             attached: HashMap::new(),
             rex_blocks: HashMap::new(),
+            first_seen: HashMap::new(),
             adopting: HashMap::new(),
             adopted_sessions: HashMap::new(),
             adopted_windows: HashMap::new(),
@@ -241,9 +256,10 @@ impl Reconciler {
         }
     }
 
-    fn on_rex_event(&mut self, event: RexEvent) {
+    fn on_rex_event(&mut self, event: RexEvent, now: Instant) {
         match event {
             RexEvent::Up(block) => {
+                self.first_seen.entry(block.block_id.clone()).or_insert(now);
                 self.rex_blocks.insert(block.block_id.clone(), block);
             }
             RexEvent::Down {
@@ -256,6 +272,7 @@ impl Reconciler {
                     .is_some_and(|b| b.session_id == session_id)
                 {
                     self.rex_blocks.remove(&block_id);
+                    self.first_seen.remove(&block_id);
                     self.adopting.remove(&block_id);
                     self.closing.remove(&block_id);
                     self.closed_in_flight.remove(&block_id);
@@ -284,6 +301,7 @@ impl Reconciler {
     fn on_rex_disconnected(&mut self) {
         self.rex_ready = false;
         self.rex_blocks.clear();
+        self.first_seen.clear();
         self.closing.clear();
         self.closed_in_flight.clear();
         self.mismatch_since.clear();
@@ -291,7 +309,7 @@ impl Reconciler {
     }
 
     fn index_space(&mut self, space: SpaceInfo) {
-        if let Some(rex_sid) = space.rex_session() {
+        if let Some(rex_sid) = spaces::rex_session(&space) {
             self.adopted_sessions
                 .insert(rex_sid.to_string(), space.id.clone());
             self.meta_pushed
@@ -304,6 +322,22 @@ impl Reconciler {
     fn rebuild_attached(&mut self) {
         self.attached.clear();
         for space in self.spaces.values() {
+            for win in &space.windows {
+                if let Some(sess) = &win.session
+                    && sess.provider == "rex"
+                {
+                    self.adopting.remove(&sess.token);
+                    self.closing.remove(&sess.token);
+                    self.closed_in_flight.remove(&sess.token);
+                    self.attached.insert(
+                        sess.token.clone(),
+                        AttachedWindow {
+                            space_id: space.id.clone(),
+                            address: win.address.clone(),
+                        },
+                    );
+                }
+            }
             for term in &space.terminals {
                 if let Some(sess) = &term.session
                     && sess.provider == "rex"
@@ -343,12 +377,20 @@ impl Reconciler {
     fn space_rex_session(&self, space_id: &str) -> Option<&str> {
         self.spaces
             .get(space_id)
-            .and_then(SpaceInfo::rex_session)
+            .and_then(spaces::rex_session)
             .or_else(|| self.meta_pushed.get(space_id).map(String::as_str))
     }
 
     /// Computes all actions ready to execute at `now`.
-    fn plan(&mut self, now: Instant, pending_dir: &Path, desktop_healthy: bool) -> Vec<Action> {
+    /// `live_reports` contains Rex block tokens currently reported by live
+    /// `windows/*.json` processes (including windows on special workspaces like
+    /// the scratchpad).
+    fn plan(
+        &mut self,
+        now: Instant,
+        live_reports: &HashSet<String>,
+        desktop_healthy: bool,
+    ) -> Vec<Action> {
         self.adopting.retain(|_, deadline| *deadline > now);
         self.closed_in_flight.retain(|_, deadline| *deadline > now);
         self.transfer_cooldown.retain(|_, (_, until)| *until > now);
@@ -395,8 +437,7 @@ impl Reconciler {
             if space.label.is_empty() {
                 continue;
             }
-            let Some(session_id) = space
-                .rex_session()
+            let Some(session_id) = spaces::rex_session(space)
                 .or_else(|| self.meta_pushed.get(&space.id).map(String::as_str))
             else {
                 continue;
@@ -486,6 +527,9 @@ impl Reconciler {
         }
 
         // 4. Debounced close for disappeared windows (Spaces -> Rex).
+        //    Check live `windows/*.json` reports too: a window moved to the
+        //    scratchpad disappears from `space events`, yet its attach process
+        //    is still alive and reporting!
         let due_closes: Vec<String> = self
             .closing
             .iter()
@@ -496,7 +540,7 @@ impl Reconciler {
             if desktop_healthy {
                 for block_id in due_closes {
                     self.closing.remove(&block_id);
-                    if self.attached.contains_key(&block_id) {
+                    if self.attached.contains_key(&block_id) || live_reports.contains(&block_id) {
                         continue;
                     }
                     if let Some(rex) = self.rex_blocks.get(&block_id) {
@@ -517,16 +561,23 @@ impl Reconciler {
         }
 
         // 5. Inbound silent adoption (Rex -> Spaces).
+        //    By default, adopt only into spaces already linked via `rex.session`;
+        //    creating new spaces for unlinked sessions is opt-in (`--adopt-new-spaces`).
         if self.adopt_enabled && desktop_healthy {
             let mut candidates: Vec<LiveBlock> = self
                 .rex_blocks
                 .values()
                 .filter(|b| {
                     !self.attached.contains_key(&b.block_id)
+                        && !live_reports.contains(&b.block_id)
                         && !self.adopting.contains_key(&b.block_id)
                         && !self.closing.contains_key(&b.block_id)
                         && !self.closed_in_flight.contains_key(&b.block_id)
-                        && !pending::is_pending(pending_dir, &b.block_id, PENDING_TTL)
+                        && !self.first_seen.get(&b.block_id).is_some_and(|&seen| {
+                            now.saturating_duration_since(seen) < self.new_block_grace
+                        })
+                        && (self.adopt_new_spaces
+                            || self.space_for_rex_session(&b.session_id).is_some())
                 })
                 .cloned()
                 .collect();
@@ -591,7 +642,7 @@ impl Reconciler {
         if let Some(space) = self
             .spaces
             .values()
-            .find(|s| s.rex_session() == Some(session_id))
+            .find(|s| spaces::rex_session(s) == Some(session_id))
         {
             return Some(space.id.clone());
         }
@@ -667,7 +718,19 @@ impl Reconciler {
         }
     }
 
-    fn next_deadline(&self) -> Option<Instant> {
+    fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        let new_block_deadlines = self
+            .first_seen
+            .iter()
+            .filter(|(bid, _)| {
+                self.adopt_enabled
+                    && !self.attached.contains_key(*bid)
+                    && !self.adopting.contains_key(*bid)
+                    && !self.closing.contains_key(*bid)
+                    && !self.closed_in_flight.contains_key(*bid)
+            })
+            .map(|(_, &seen)| seen + self.new_block_grace)
+            .filter(|&deadline| deadline > now);
         self.closing
             .values()
             .copied()
@@ -677,6 +740,7 @@ impl Reconciler {
                     .map(|&since| since + self.move_settle),
             )
             .chain(self.transfer_cooldown.values().map(|&(_, until)| until))
+            .chain(new_block_deadlines)
             .min()
     }
 
@@ -829,14 +893,19 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         }
     });
 
-    let pending_dir = pending::pending_dir();
-    let mut reconciler = Reconciler::new(opts.adopt, opts.close_on_missing, CLOSE_DEBOUNCE);
+    let reports_dir = windows_dir();
+    let mut reconciler = Reconciler::new(
+        opts.adopt,
+        opts.adopt_new_spaces,
+        opts.close_on_missing,
+        CLOSE_DEBOUNCE,
+    );
     let mut undo_closer = UndoCloser::new(opts.socket.clone());
 
     loop {
         let now = Instant::now();
         let next_deadline = [
-            reconciler.next_deadline(),
+            reconciler.next_deadline(now),
             undo_closer.next_commit_deadline(opts.close_grace),
         ]
         .into_iter()
@@ -888,7 +957,8 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
                     undo_closer.commit_expired(now, opts.close_grace);
                 }
             }
-            let actions = reconciler.plan(now, &pending_dir, healthy);
+            let live_reports = live_rex_reports(&reports_dir);
+            let actions = reconciler.plan(now, &live_reports, healthy);
             if actions.is_empty() {
                 break;
             }
@@ -905,11 +975,22 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     }
 }
 
+/// Returns the set of Rex block tokens currently reported by live
+/// `windows/*.json` processes.
+fn live_rex_reports(dir: &Path) -> HashSet<String> {
+    list_live_reports(dir)
+        .into_iter()
+        .filter_map(|rep| rep.session)
+        .filter(|h| h.provider == "rex")
+        .map(|h| h.token)
+        .collect()
+}
+
 /// Applies one daemon message. Returns `true` if shutdown was requested.
 fn apply_msg(reconciler: &mut Reconciler, msg: DaemonMsg, now: Instant) -> bool {
     match msg {
         DaemonMsg::Space(ev) => reconciler.on_space_event(ev, now),
-        DaemonMsg::Rex(ev) => reconciler.on_rex_event(ev),
+        DaemonMsg::Rex(ev) => reconciler.on_rex_event(ev, now),
         DaemonMsg::RexDisconnected => reconciler.on_rex_disconnected(),
         DaemonMsg::Shutdown => return true,
     }
@@ -1034,7 +1115,7 @@ fn execute_action(
                     if reconciler
                         .spaces
                         .get(&dest_space_id)
-                        .and_then(SpaceInfo::rex_session)
+                        .and_then(spaces::rex_session)
                         != Some(new_sid.as_str())
                     {
                         let _ = spaces::set_meta(&dest_space_id, REX_SESSION_META_KEY, &new_sid);
@@ -1088,10 +1169,12 @@ mod tests {
             label: label.into(),
             named: true,
             meta,
+            windows: vec![],
             terminals: blocks
                 .iter()
                 .map(|(addr, tok)| TerminalInfo {
                     address: (*addr).into(),
+                    tab: None,
                     session: Some(Handle {
                         provider: "rex".into(),
                         token: (*tok).into(),
@@ -1119,9 +1202,9 @@ mod tests {
 
     #[test]
     fn waits_for_restore_finished_before_adopting() {
-        let dir = tempfile::tempdir().unwrap();
+        let live = HashSet::new();
         let now = Instant::now();
-        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+        let mut rec = Reconciler::new(true, true, true, Duration::from_secs(5));
 
         rec.on_space_event(
             SpaceEvent::Snapshot {
@@ -1130,25 +1213,31 @@ mod tests {
             },
             now,
         );
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:b1",
-            "session:r1",
-            Some("win:1"),
-            Some("api"),
-        )));
-        rec.on_rex_event(RexEvent::Ready);
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:r1",
+                Some("win:1"),
+                Some("api"),
+            )),
+            now,
+        );
+        rec.on_rex_event(RexEvent::Ready, now);
 
         // Restoring is true: must not adopt.
-        assert!(rec.plan(now, dir.path(), true).is_empty());
+        assert!(
+            rec.plan(now + Duration::from_secs(3), &live, true)
+                .is_empty()
+        );
 
         // Restore finishes with block:b1 already open: no adoption needed, only
         // metadata link.
         rec.on_space_event(
             SpaceEvent::SpaceCreated(space_with("s1", "api", None, &[("0x1", "block:b1")])),
-            now,
+            now + Duration::from_secs(3),
         );
-        rec.on_space_event(SpaceEvent::RestoreFinished, now);
-        let actions = rec.plan(now, dir.path(), true);
+        rec.on_space_event(SpaceEvent::RestoreFinished, now + Duration::from_secs(3));
+        let actions = rec.plan(now + Duration::from_secs(3), &live, true);
         assert_eq!(
             actions,
             vec![Action::SetMeta {
@@ -1159,36 +1248,73 @@ mod tests {
     }
 
     #[test]
-    fn adopts_session_tabs_and_splits_beside_sibling_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let now = Instant::now();
-        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+    fn adopts_only_linked_sessions_by_default_and_new_spaces_when_opted_in() {
+        let live = HashSet::new();
+        let t0 = Instant::now();
+        let after_grace = t0 + NEW_BLOCK_GRACE + Duration::from_millis(10);
+
+        let b1 = rex_block("block:b1", "session:r1", Some("win:1"), Some("demo"));
+        let b2 = rex_block("block:b2", "session:r1", Some("win:1"), Some("demo"));
+        let b3 = rex_block("block:b3", "session:r1", Some("win:2"), Some("demo"));
+
+        // Default (`adopt_new_spaces = false`): unlinked Rex sessions are NOT adopted.
+        let mut linked_only = Reconciler::new(true, false, true, Duration::from_secs(5));
+        linked_only.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![],
+            },
+            t0,
+        );
+        linked_only.on_rex_event(RexEvent::Up(b1.clone()), t0);
+        linked_only.on_rex_event(RexEvent::Ready, t0);
+        assert!(linked_only.plan(after_grace, &live, true).is_empty());
+
+        // Once a space is linked with `rex.session`, blocks in that session adopt!
+        linked_only.on_space_event(
+            SpaceEvent::SpaceCreated(space_with("s1", "demo", Some("session:r1"), &[])),
+            after_grace,
+        );
+        assert_eq!(
+            linked_only.plan(after_grace, &live, true),
+            vec![Action::AdoptNewTab {
+                space_id: "s1".into(),
+                block: b1.clone(),
+            }]
+        );
+
+        // Opt-in (`adopt_new_spaces = true`): unlinked sessions adopt as new spaces,
+        // sibling panes in the same Rex window adopt beside each other, and new
+        // Rex windows adopt as new tabs.
+        let mut rec = Reconciler::new(true, true, true, Duration::from_secs(5));
         rec.on_space_event(
             SpaceEvent::Snapshot {
                 restoring: false,
                 spaces: vec![],
             },
-            now,
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Up(b1.clone()), t0);
+        rec.on_rex_event(RexEvent::Up(b2.clone()), t0);
+        rec.on_rex_event(RexEvent::Up(b3.clone()), t0);
+        rec.on_rex_event(RexEvent::Ready, t0);
+
+        // Within `NEW_BLOCK_GRACE`, newly seen blocks are ignored.
+        assert!(
+            rec.plan(t0 + Duration::from_secs(1), &live, true)
+                .is_empty()
         );
 
-        let b1 = rex_block("block:b1", "session:r1", Some("win:1"), Some("demo"));
-        let b2 = rex_block("block:b2", "session:r1", Some("win:1"), Some("demo"));
-        let b3 = rex_block("block:b3", "session:r1", Some("win:2"), Some("demo"));
-        rec.on_rex_event(RexEvent::Up(b1.clone()));
-        rec.on_rex_event(RexEvent::Up(b2.clone()));
-        rec.on_rex_event(RexEvent::Up(b3.clone()));
-        rec.on_rex_event(RexEvent::Ready);
-
-        // First block creates a new space.
+        // After `NEW_BLOCK_GRACE`, first block creates a new space.
         assert_eq!(
-            rec.plan(now, dir.path(), true),
+            rec.plan(after_grace, &live, true),
             vec![Action::AdoptNewSpace { block: b1 }]
         );
         rec.note_adopted("session:r1", Some("win:1"), "s1", Some("0x10"));
 
         // Second block shares win:1 -> adopts beside 0x10 on the same tab.
         assert_eq!(
-            rec.plan(now, dir.path(), true),
+            rec.plan(after_grace, &live, true),
             vec![Action::AdoptBeside {
                 space_id: "s1".into(),
                 beside_window: "0x10".into(),
@@ -1199,7 +1325,7 @@ mod tests {
 
         // Third block is in win:2 of the same session -> adopts as a new tab in s1.
         assert_eq!(
-            rec.plan(now, dir.path(), true),
+            rec.plan(after_grace, &live, true),
             vec![Action::AdoptNewTab {
                 space_id: "s1".into(),
                 block: b3,
@@ -1208,13 +1334,12 @@ mod tests {
     }
 
     #[test]
-    fn respects_pending_launch_markers_and_delayed_close_health_check() {
-        let dir = tempfile::tempdir().unwrap();
+    fn live_window_reports_protect_scratchpad_windows_and_prevent_double_adoption() {
         let t0 = Instant::now();
         let grace = Duration::from_secs(5);
-        let mut rec = Reconciler::new(true, true, grace);
+        let mut rec = Reconciler::new(true, true, true, grace);
 
-        pending::mark(dir.path(), "block:local");
+        let mut live = HashSet::from(["block:b1".to_string(), "block:local".to_string()]);
         rec.on_space_event(
             SpaceEvent::Snapshot {
                 restoring: false,
@@ -1227,39 +1352,74 @@ mod tests {
             },
             t0,
         );
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:b1",
-            "session:r1",
-            Some("win:1"),
-            Some("app"),
-        )));
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:local",
-            "session:r2",
-            Some("win:2"),
-            Some("new"),
-        )));
-        rec.on_rex_event(RexEvent::Ready);
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:r1",
+                Some("win:1"),
+                Some("app"),
+            )),
+            t0,
+        );
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:local",
+                "session:r2",
+                Some("win:2"),
+                Some("new"),
+            )),
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Ready, t0);
 
-        // `block:local` is pending so it must not be adopted.
-        assert!(rec.plan(t0, dir.path(), true).is_empty());
+        // `block:local` has a live `windows/<pid>.json` report so it is NOT adopted
+        // even after `NEW_BLOCK_GRACE`.
+        assert!(
+            rec.plan(t0 + Duration::from_secs(3), &live, true)
+                .is_empty()
+        );
 
-        // Window closes on desktop -> enters closing, must not re-adopt during grace.
+        // Move `block:b1` to the scratchpad: it disappears from `space events`,
+        // yet its attach process still has a live `windows/<pid>.json` report.
+        // Must NOT close `block:b1`!
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[]),
                 changed: vec!["terminals".into()],
             },
-            t0 + Duration::from_secs(1),
+            t0 + Duration::from_secs(4),
         );
         assert!(
-            rec.plan(t0 + Duration::from_secs(2), dir.path(), true)
-                .is_empty()
+            rec.plan(t0 + Duration::from_secs(10), &live, true)
+                .is_empty(),
+            "scratchpad window with live report must not be closed or re-adopted"
         );
 
-        // After grace passes while desktop is unhealthy (logout/shutdown): do NOT close!
+        // Window returns from scratchpad, then truly closes (report file goes away).
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "app", Some("session:r1"), &[("0x1", "block:b1")]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_secs(11),
+        );
+        live.remove("block:b1");
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "app", Some("session:r1"), &[]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_secs(12),
+        );
+
+        // During close debounce, must not close yet.
         assert!(
-            rec.plan(t0 + Duration::from_secs(7), dir.path(), false)
+            rec.plan(t0 + Duration::from_secs(13), &live, true)
+                .is_empty()
+        );
+        // After debounce while desktop is unhealthy (logout/shutdown): do NOT close!
+        assert!(
+            rec.plan(t0 + Duration::from_secs(18), &live, false)
                 .is_empty()
         );
 
@@ -1269,17 +1429,17 @@ mod tests {
                 space: space_with("s1", "app", Some("session:r1"), &[("0x1", "block:b1")]),
                 changed: vec!["terminals".into()],
             },
-            t0 + Duration::from_secs(8),
+            t0 + Duration::from_secs(19),
         );
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[]),
                 changed: vec!["terminals".into()],
             },
-            t0 + Duration::from_secs(9),
+            t0 + Duration::from_secs(20),
         );
         assert_eq!(
-            rec.plan(t0 + Duration::from_secs(15), dir.path(), true),
+            rec.plan(t0 + Duration::from_secs(26), &live, true),
             vec![Action::CloseBlock {
                 block_id: "block:b1".into(),
                 session_hint: Some("session:r1".into()),
@@ -1289,9 +1449,9 @@ mod tests {
 
     #[test]
     fn syncs_space_renames_and_cross_space_window_moves() {
-        let dir = tempfile::tempdir().unwrap();
+        let live = HashSet::new();
         let t0 = Instant::now();
-        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+        let mut rec = Reconciler::new(true, false, true, Duration::from_secs(5));
 
         rec.on_space_event(
             SpaceEvent::Snapshot {
@@ -1303,14 +1463,17 @@ mod tests {
             },
             t0,
         );
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:b1",
-            "session:r1",
-            Some("win:1"),
-            Some("old"),
-        )));
-        rec.on_rex_event(RexEvent::Ready);
-        assert!(rec.plan(t0, dir.path(), true).is_empty());
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:r1",
+                Some("win:1"),
+                Some("old"),
+            )),
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Ready, t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
 
         // Rename s1 -> pushes SyncLabel.
         rec.on_space_event(
@@ -1321,7 +1484,7 @@ mod tests {
             t0 + Duration::from_millis(10),
         );
         assert_eq!(
-            rec.plan(t0 + Duration::from_millis(10), dir.path(), true),
+            rec.plan(t0 + Duration::from_millis(10), &live, true),
             vec![Action::SyncLabel {
                 session_id: "session:r1".into(),
                 label: "renamed".into(),
@@ -1346,15 +1509,15 @@ mod tests {
         );
         // First plan records mismatch_since and waits out MOVE_SETTLE.
         assert!(
-            rec.plan(t0 + Duration::from_millis(25), dir.path(), true)
+            rec.plan(t0 + Duration::from_millis(25), &live, true)
                 .is_empty()
         );
         assert!(
-            rec.plan(t0 + Duration::from_millis(100), dir.path(), true)
+            rec.plan(t0 + Duration::from_millis(100), &live, true)
                 .is_empty()
         );
         assert_eq!(
-            rec.plan(t0 + Duration::from_millis(300), dir.path(), true),
+            rec.plan(t0 + Duration::from_millis(300), &live, true),
             vec![Action::TransferBlock {
                 block_id: "block:b1".into(),
                 dest_space_id: "s2".into(),
@@ -1365,10 +1528,13 @@ mod tests {
         rec.note_transferred("block:b1", "s2", "session:r2");
 
         // A late RexEvent::Down from the old session must not erase the moved block.
-        rec.on_rex_event(RexEvent::Down {
-            session_id: "session:r1".into(),
-            block_id: "block:b1".into(),
-        });
+        rec.on_rex_event(
+            RexEvent::Down {
+                session_id: "session:r1".into(),
+                block_id: "block:b1".into(),
+            },
+            t0 + Duration::from_millis(320),
+        );
         assert_eq!(
             rec.rex_blocks
                 .get("block:b1")
@@ -1376,16 +1542,16 @@ mod tests {
             Some("session:r2")
         );
         assert!(
-            rec.plan(t0 + Duration::from_millis(350), dir.path(), true)
+            rec.plan(t0 + Duration::from_millis(350), &live, true)
                 .is_empty()
         );
     }
 
     #[test]
     fn transfers_when_source_space_is_removed_and_when_dest_has_no_session() {
-        let dir = tempfile::tempdir().unwrap();
+        let live = HashSet::new();
         let t0 = Instant::now();
-        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+        let mut rec = Reconciler::new(true, false, true, Duration::from_secs(5));
 
         rec.on_space_event(
             SpaceEvent::Snapshot {
@@ -1402,20 +1568,26 @@ mod tests {
             },
             t0,
         );
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:b1",
-            "session:r1",
-            Some("win:1"),
-            Some("api"),
-        )));
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:b2",
-            "session:r1",
-            Some("win:2"),
-            Some("api"),
-        )));
-        rec.on_rex_event(RexEvent::Ready);
-        assert!(rec.plan(t0, dir.path(), true).is_empty());
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:r1",
+                Some("win:1"),
+                Some("api"),
+            )),
+            t0,
+        );
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b2",
+                "session:r1",
+                Some("win:2"),
+                Some("api"),
+            )),
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Ready, t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
 
         // Move both windows from s1 (keeping s1 alive) into unlinked space s2.
         // Transfers plan sequentially so the second reuses the session created
@@ -1440,11 +1612,11 @@ mod tests {
             t0 + Duration::from_millis(15),
         );
         assert!(
-            rec.plan(t0 + Duration::from_millis(20), dir.path(), true)
+            rec.plan(t0 + Duration::from_millis(20), &live, true)
                 .is_empty()
         );
         assert_eq!(
-            rec.plan(t0 + Duration::from_millis(300), dir.path(), true),
+            rec.plan(t0 + Duration::from_millis(300), &live, true),
             vec![Action::TransferBlock {
                 block_id: "block:b1".into(),
                 dest_space_id: "s2".into(),
@@ -1456,7 +1628,7 @@ mod tests {
 
         // Second block now sees session:r_web and transfers into the same session.
         assert_eq!(
-            rec.plan(t0 + Duration::from_millis(300), dir.path(), true),
+            rec.plan(t0 + Duration::from_millis(300), &live, true),
             vec![Action::TransferBlock {
                 block_id: "block:b2".into(),
                 dest_space_id: "s2".into(),
@@ -1466,7 +1638,7 @@ mod tests {
         );
         rec.note_transferred("block:b2", "s2", "session:r_web");
         assert!(
-            rec.plan(t0 + Duration::from_millis(300), dir.path(), true)
+            rec.plan(t0 + Duration::from_millis(300), &live, true)
                 .is_empty()
         );
 
@@ -1481,14 +1653,17 @@ mod tests {
             )),
             t0 + Duration::from_millis(400),
         );
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:b3",
-            "session:r3",
-            Some("win:3"),
-            Some("solo"),
-        )));
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b3",
+                "session:r3",
+                Some("win:3"),
+                Some("solo"),
+            )),
+            t0 + Duration::from_millis(400),
+        );
         assert!(
-            rec.plan(t0 + Duration::from_millis(400), dir.path(), true)
+            rec.plan(t0 + Duration::from_millis(400), &live, true)
                 .is_empty()
         );
 
@@ -1513,11 +1688,11 @@ mod tests {
             t0 + Duration::from_millis(455),
         );
         assert!(
-            rec.plan(t0 + Duration::from_millis(460), dir.path(), true)
+            rec.plan(t0 + Duration::from_millis(460), &live, true)
                 .is_empty()
         );
         assert_eq!(
-            rec.plan(t0 + Duration::from_millis(750), dir.path(), true),
+            rec.plan(t0 + Duration::from_millis(750), &live, true),
             vec![Action::TransferBlock {
                 block_id: "block:b3".into(),
                 dest_space_id: "s2".into(),
@@ -1529,9 +1704,9 @@ mod tests {
 
     #[test]
     fn moving_sole_window_into_unlinked_home_relinks_and_syncs_label() {
-        let dir = tempfile::tempdir().unwrap();
+        let live = HashSet::new();
         let t0 = Instant::now();
-        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+        let mut rec = Reconciler::new(true, false, true, Duration::from_secs(5));
 
         rec.on_space_event(
             SpaceEvent::Snapshot {
@@ -1543,14 +1718,17 @@ mod tests {
             },
             t0,
         );
-        rec.on_rex_event(RexEvent::Up(rex_block(
-            "block:b1",
-            "session:r1",
-            Some("win:1"),
-            Some("api"),
-        )));
-        rec.on_rex_event(RexEvent::Ready);
-        assert!(rec.plan(t0, dir.path(), true).is_empty());
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:r1",
+                Some("win:1"),
+                Some("api"),
+            )),
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Ready, t0);
+        assert!(rec.plan(t0, &live, true).is_empty());
 
         rec.on_space_event(
             SpaceEvent::SpaceRemoved { id: "s1".into() },
@@ -1565,7 +1743,7 @@ mod tests {
         );
 
         assert_eq!(
-            rec.plan(t0 + Duration::from_millis(30), dir.path(), true),
+            rec.plan(t0 + Duration::from_millis(30), &live, true),
             vec![
                 Action::SetMeta {
                     space_id: "home".into(),

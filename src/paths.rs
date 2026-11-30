@@ -59,10 +59,10 @@ pub fn status_dir() -> PathBuf {
     runtime_dir().join("status")
 }
 
-/// `$XDG_RUNTIME_DIR/omarchy-spaces/attached/`: ephemeral runtime state files
-/// written by live attached terminal processes (`<pid>.json`).
-pub fn attached_dir() -> PathBuf {
-    runtime_dir().join("attached")
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/windows/`: ephemeral runtime report files
+/// written by live window processes and the `space shell` adapter (`<pid>.json`).
+pub fn windows_dir() -> PathBuf {
+    runtime_dir().join("windows")
 }
 
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/restoring`: there while `space restore`

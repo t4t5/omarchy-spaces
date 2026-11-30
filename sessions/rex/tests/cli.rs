@@ -216,9 +216,9 @@ fn attach_exits_immediately_when_block_is_gone() {
     );
     server.join().unwrap();
 
-    // StateGuard must leave no stale file behind.
-    let attached = dir.path().join("omarchy-spaces/attached");
-    let leftovers = fs::read_dir(&attached).map(|rd| rd.count()).unwrap_or(0);
+    // ReportGuard must leave no stale file behind.
+    let windows = dir.path().join("omarchy-spaces/windows");
+    let leftovers = fs::read_dir(&windows).map(|rd| rd.count()).unwrap_or(0);
     assert_eq!(leftovers, 0);
 }
 
@@ -335,6 +335,7 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
         .arg(&sock)
         .args(["attach", "block:b1"])
         .env("XDG_RUNTIME_DIR", dir.path())
+        .env("OSC7577_TOKEN", "dummy-token-replace-me")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -350,6 +351,53 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
     assert!(
         stdout.contains("\x1b]7501;state=working\x1b\\"),
         "stdout: {stdout:?}"
+    );
+    // Verify attach emitted a valid signed OSC 7577 report (without `cwd`) and
+    // cleared it on intentional `child_exited`.
+    let osc7577_seqs: Vec<&str> = stdout
+        .split("\x1b]7577;")
+        .skip(1)
+        .filter_map(|rest| rest.split("\x1b\\").next())
+        .collect();
+    assert_eq!(
+        osc7577_seqs.len(),
+        2,
+        "expected report + clear OSC 7577 sequences, got: {osc7577_seqs:?}"
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let parsed_set = space_session::osc7577::parse_and_verify(
+        osc7577_seqs[0].as_bytes(),
+        "dummy-token-replace-me",
+        now,
+        |_| None,
+    );
+    match parsed_set {
+        space_session::osc7577::Outcome::Accept(space_session::osc7577::Report::Set {
+            argv,
+            cwd,
+            ..
+        }) => {
+            assert_eq!(cwd, None, "space-rex attach must leave out cwd");
+            assert_eq!(argv.last().map(String::as_str), Some("block:b1"));
+            assert!(argv.contains(&"attach".to_string()));
+        }
+        other => panic!("expected valid OSC 7577 Set, got {other:?}"),
+    }
+    let parsed_clear = space_session::osc7577::parse_and_verify(
+        osc7577_seqs[1].as_bytes(),
+        "dummy-token-replace-me",
+        now,
+        |_| None,
+    );
+    assert!(
+        matches!(
+            parsed_clear,
+            space_session::osc7577::Outcome::Accept(space_session::osc7577::Report::Clear { .. })
+        ),
+        "expected OSC 7577 Clear on child_exited, got {parsed_clear:?}"
     );
 }
 
@@ -611,6 +659,196 @@ esac
             .any(|l| l == "meta set -s s1 rex.session session:s9"),
         "calls:\n{calls}"
     );
+}
+
+#[test]
+fn shell_subcommand_passes_command_args_splits_on_same_tab_and_skips_session_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+
+    let fake_space = dir.path().join("fake-space-split");
+    let script = r#"#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  current)
+    cat <<'EOF'
+{"version":1,"space":"s1","tab":"s1:1","window":"0x2","source":"window","focused":{"space":"s1","tab":"s1:1","window":"0x2"}}
+EOF
+    ;;
+  ls)
+    cat <<'EOF'
+{"version":1,"monitors":[],"spaces":[
+  {"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s9"},"active":true,
+   "windows":[
+     {"address":"0x1","tab":"s1:1","class":"foot","title":"zsh","session":{"provider":"rex","token":"block:b1"}},
+     {"address":"0x2","tab":"s1:1","class":"foot","title":"space-rex"}
+   ],
+   "terminals":[
+     {"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}
+   ]}
+]}
+EOF
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#;
+    fs::write(&fake_space, script).unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        // Connection 1: `session.new_split` anchored to sibling `block:b1` with command args.
+        {
+            let (mut ctrl, _) = listener.accept().unwrap();
+            assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+            let _ = ws_recv(&mut ctrl);
+            ws_send(
+                &mut ctrl,
+                0x1,
+                br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+            );
+            let (_, raw) = ws_recv(&mut ctrl);
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["method"], "session.attach");
+            ws_send(
+                &mut ctrl,
+                0x1,
+                json!({"type": "response", "id": req["id"], "payload": {"view": {"windows": []}}})
+                    .to_string()
+                    .as_bytes(),
+            );
+
+            let (_, raw) = ws_recv(&mut ctrl);
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(req["method"], "session.new_split");
+            assert_eq!(req["payload"]["session_id"], "session:s9");
+            assert_eq!(req["payload"]["anchor_id"], "block:b1");
+            let cmd = req["payload"]["layout"]["block"]["options"]["command"]
+                .as_array()
+                .expect("command argv");
+            assert!(cmd.iter().any(|v| v == "claude"));
+            assert!(cmd.iter().any(|v| v == "--model"));
+            assert!(cmd.iter().any(|v| v == "opus"));
+            ws_send(
+                &mut ctrl,
+                0x1,
+                json!({
+                    "type": "response",
+                    "id": req["id"],
+                    "payload": { "block_ids": ["block:b2"] }
+                })
+                .to_string()
+                .as_bytes(),
+            );
+        }
+
+        // Connection 2: `attach::run` with `session_hint = "session:s9"` MUST NOT call `session.list`!
+        let (mut ctrl, _) = listener.accept().unwrap();
+        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let _ = ws_recv(&mut ctrl);
+        ws_send(
+            &mut ctrl,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        let mut data_stream: Option<UnixStream> = None;
+        loop {
+            let (op, raw) = ws_recv(&mut ctrl);
+            if op == 0x8 {
+                break;
+            }
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let payload = match method {
+                "session.list" => panic!("attach with session_hint must skip session.list"),
+                "session.attach" => {
+                    assert_eq!(req["payload"]["session_id"], "session:s9");
+                    json!({"view": {"windows": [{"window_id": "window:w1", "blocks": [
+                        {"block_id": "block:b1"},
+                        {"block_id": "block:b2"}
+                    ]}]}})
+                }
+                "block.method" => match req["payload"]["method"].as_str().unwrap() {
+                    "format" => json!({"content": "SPLIT-OK"}),
+                    _ => json!({}),
+                },
+                "data.connect" => {
+                    ws_send(
+                        &mut ctrl,
+                        0x1,
+                        json!({"type": "response", "id": id, "payload": {"ticket": "AQIDBA"}})
+                            .to_string()
+                            .as_bytes(),
+                    );
+                    let (mut data, _) = listener.accept().unwrap();
+                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let _ = ws_recv(&mut data);
+                    let mut welcome = vec![0u8; 32];
+                    welcome[0] = 0x81;
+                    welcome[24..32].copy_from_slice(&9u64.to_le_bytes());
+                    ws_send(&mut data, 0x2, &welcome);
+                    data_stream = Some(data);
+                    continue;
+                }
+                "block.close" => json!({}),
+                other => panic!("unexpected method {other}"),
+            };
+            ws_send(
+                &mut ctrl,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+            if method == "block.method" && req["payload"]["method"] == "format" {
+                ws_send(
+                    &mut ctrl,
+                    0x1,
+                    json!({
+                        "type": "event",
+                        "payload": {
+                            "type": "session_event",
+                            "payload": {
+                                "session_id": "session:s9",
+                                "event": {
+                                    "type": "block_event",
+                                    "payload": {
+                                        "block_id": "block:b2",
+                                        "name": "child_exited",
+                                        "payload": {"exit_code": 0}
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .to_string()
+                    .as_bytes(),
+                );
+            }
+        }
+        drop(data_stream);
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["shell", "--", "claude", "--model", "opus"])
+        .env("SPACES_BIN", &fake_space)
+        .env("SPACE_ID", "s1")
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("SPLIT-OK"));
 }
 
 #[test]

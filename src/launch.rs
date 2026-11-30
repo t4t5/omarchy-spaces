@@ -20,21 +20,31 @@ const GHOSTTY: &str = "ghostty --gtk-single-instance=false --quit-after-last-win
 const GHOSTTY_ENTRY: &str = "com.mitchellh.ghostty.desktop";
 
 /// The command that opens a terminal: for `sh -c`, with `SPACES_DIR` set to
-/// its folder, running `space shell` so OSC 7501 works in every terminal.
+/// its folder, running `space shell` so OSC 7501, OSC 7577, and local OSC 7
+/// work in every terminal.
 pub fn terminal() -> String {
     terminal_running(Some(&space_shell()))
 }
 
-/// The same, with the terminal picking up a conversation or command, which
-/// `space shell` does.
-pub fn resuming_terminal() -> String {
-    terminal_running(Some(&space_shell()))
+/// The same, running `space shell --in-shell` so the command passed via
+/// `SPACES_RUN` runs as the foreground job of the user's shell (or configured
+/// `shell` hook) and leaves the shell open when it exits.
+pub fn in_shell_terminal() -> String {
+    terminal_running(Some(&format!("{} --in-shell", space_shell())))
 }
 
-/// The same, running `space shell --exec` so the terminal exits cleanly when
-/// its command finishes instead of dropping into `$SHELL`.
+/// The same, running `space shell --in-shell --resume` for resuming an OSC 7577
+/// command inside `$SHELL` (bypassing any configured `shell` hook and shell
+/// builtins).
+pub fn resume_in_shell_terminal() -> String {
+    terminal_running(Some(&format!("{} --in-shell --resume", space_shell())))
+}
+
+/// The same, running `space shell` with `SPACES_RUN` (and no `--in-shell`) so
+/// the command runs directly as the terminal's first process and closes the
+/// window when it finishes.
 pub fn exec_terminal() -> String {
-    terminal_running(Some(&format!("{} --exec", space_shell())))
+    terminal_running(Some(&space_shell()))
 }
 
 fn terminal_running(program: Option<&str>) -> String {

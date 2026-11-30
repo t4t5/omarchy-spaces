@@ -79,8 +79,10 @@ pub fn watch(sounds: bool) -> Result<()> {
     // What spaces.json held before the snapshot was taken.
     let mut known = Store::load(&state_dir)?.spaces;
     let mut snapshot = live::snapshot(&hypr)?;
-    // What each window's shell was doing when last read, by address.
+    // What each window's shell (or non-terminal report) was when last read, by address.
     let mut shells: HashMap<String, (terminal::Place, Option<terminal::Shell>)> = HashMap::new();
+    let mut reports_by_window: HashMap<String, Option<space_session::WindowReport>> =
+        HashMap::new();
     let mut kitty = kitty::Reader::default();
     let mut last = Last::load(&state_dir)?;
     // Saving the session is a convenience; the watch goes on without it.
@@ -157,6 +159,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             .map(|w| w.address.clone())
             .collect();
         shells.retain(|address, _| live_addresses.contains(address));
+        reports_by_window.retain(|address, _| live_addresses.contains(address));
         let refresh_all = read_all;
         for window in &snapshot.space_windows {
             let known = shells.get(&window.address);
@@ -166,6 +169,12 @@ pub fn watch(sounds: bool) -> Result<()> {
             {
                 let before = known.and_then(|(_, shell)| Some(shell.as_ref()?.pid));
                 let shell = terminal::shell(window.place, before);
+                if shell.is_none() {
+                    let rep = terminal::window_report(window.place);
+                    reports_by_window.insert(window.address.clone(), rep);
+                } else {
+                    reports_by_window.remove(&window.address);
+                }
                 shells.insert(window.address.clone(), (window.place, shell));
             }
         }
@@ -201,7 +210,11 @@ pub fn watch(sounds: bool) -> Result<()> {
             config_seen = configured;
         }
 
-        let mut live = live::live_from(&snapshot, |window| shells.get(&window.address)?.1.clone());
+        let mut live = live::live_from_with_reports(
+            &snapshot,
+            |window| shells.get(&window.address)?.1.clone(),
+            |window| reports_by_window.get(&window.address)?.clone(),
+        );
         live.apply_kitty(&snapshot, &kitty);
         let reports = status::read_reports(&status_dir, true);
         live.apply_reports(&snapshot, &reports, true);

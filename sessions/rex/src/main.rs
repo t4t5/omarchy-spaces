@@ -1,13 +1,12 @@
 //! `space-rex`: Rex personal server companion for Omarchy Spaces.
 //!
 //! Composes purely on Spaces' public primitives (`space new/tab/terminal --exec`,
-//! `--beside`, `space meta`, `space events`, and `attached/<pid>.json`).
+//! `--beside`, `space meta`, `space events`, OSC 7577, and `windows/<pid>.json`).
 
 mod attach;
 mod client;
 mod commands;
 mod daemon;
-mod pending;
 mod queries;
 mod spaces;
 mod ws;
@@ -17,7 +16,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use space_session::attached_dir;
+use space_session::windows_dir;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,7 +37,12 @@ struct Cli {
 enum Cmd {
     /// Run inside `space shell` (via `shell = ["space-rex", "shell"]` in config.toml):
     /// creates or joins the space's Rex session and attaches in-place, falling back to `$SHELL`.
-    Shell,
+    /// Optional `-- <CMD...>` runs a command inside the Rex block and leaves a shell behind.
+    Shell {
+        /// Optional command to run inside the new Rex block before handing back to the shell.
+        #[arg(last = true, value_name = "CMD")]
+        command: Vec<String>,
+    },
     /// Attach interactively to a Rex block or session (run inside `space ... --exec`).
     Attach {
         /// Rex `block:...` ID, `session:...` ID, or session label (defaults to first session).
@@ -56,11 +60,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Run the background companion daemon (adopt remote sessions, sync labels/moves/closes).
+    /// Run the background companion daemon (adopt blocks into linked spaces, sync labels/moves/closes).
     Daemon {
         /// Hold undoable closes eligible for rollback for this many milliseconds on logout or crash.
         #[arg(long, value_name = "MS")]
         close_grace_ms: Option<u64>,
+        /// Also adopt unlinked Rex sessions (such as new sessions from another device) as new Spaces.
+        #[arg(long)]
+        adopt_new_spaces: bool,
         /// Don't auto-adopt unattached Rex blocks into Spaces.
         #[arg(long)]
         no_adopt: bool,
@@ -76,9 +83,10 @@ fn main() -> ExitCode {
     let socket = client::discover_socket(explicit_socket.as_deref());
 
     let result = match cli.command {
-        Cmd::Shell => commands::shell(commands::ShellArgs {
+        Cmd::Shell { command } => commands::shell(commands::ShellArgs {
             socket,
             explicit_socket,
+            command,
         }),
         Cmd::Attach {
             target,
@@ -87,14 +95,16 @@ fn main() -> ExitCode {
         } => attach::run(attach::AttachOptions {
             socket,
             explicit_socket,
-            state_dir: attached_dir(),
+            state_dir: windows_dir(),
             target,
+            session_hint: None,
             close_on_hangup,
             reconnect: !no_reconnect,
         }),
         Cmd::Ls { json } => commands::ls(&socket, json),
         Cmd::Daemon {
             close_grace_ms,
+            adopt_new_spaces,
             no_adopt,
             no_close,
         } => {
@@ -103,6 +113,7 @@ fn main() -> ExitCode {
                 opts.close_grace = Duration::from_millis(ms);
             }
             opts.adopt = !no_adopt;
+            opts.adopt_new_spaces = adopt_new_spaces;
             opts.close_on_missing = !no_close;
             daemon::run(opts)
         }

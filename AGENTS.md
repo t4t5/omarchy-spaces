@@ -13,7 +13,7 @@ Don't add a command, flag or feature for something people can already do by comb
 
 A space is a visual group of windows, not a mirror of a session server, a multiplexer or a single folder. One space can freely hold browsers, local terminals and sessions from one or more remote servers side by side.
 
-- Keep session daemons, multiplexers and remote workflows outside Spaces. Don't add a built-in server, an RPC protocol, a global provider switch or a two-way reconciler for tmux, Rex, Herdr, SSH or similar tools—those belong in independent companions built on Spaces' public primitives (`space events`, `space ls --json`, `space meta`, `--exec`, `--beside` and `attached/<pid>.json`; see `docs/internals/session-providers.md`).
+- Keep session daemons, multiplexers and remote workflows outside Spaces. Don't add a built-in server, an RPC protocol, a global provider switch or a two-way reconciler for tmux, Rex, Herdr, SSH or similar tools—those belong in independent companions built on Spaces' public primitives (`space events`, `space ls --json`, `space meta`, `--exec`, `--beside` and `windows/<pid>.json`; see `docs/internals/session-providers.md`).
 - Each system owns its own lifecycle. Spaces manages desktop windows, tabs and layouts; companions and remote servers own remote sessions, paths, reconnection and close behavior. A window can report what it is and how to reopen it (`restore`) without Spaces knowing what runs behind it.
 - When a companion workflow is missing something, add the smallest general primitive on windows, spaces or events rather than teaching Spaces to supervise external processes or mirror remote state.
 

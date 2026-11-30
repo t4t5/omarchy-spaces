@@ -128,17 +128,26 @@ pub enum WindowKind {
 }
 
 /// A terminal window's folder, any agent conversation in it, and any
-/// self-declared restore command.
+/// self-declared or OSC 7577 restore command.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Terminal {
     #[serde(flatten)]
     pub folder: Option<Folder>,
-    /// The agent's conversation in it.
+    /// The agent's conversation in it (fallback when no `restore` command is
+    /// reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
-    /// Self-declared argv to run under `space shell --exec` on `space restore`.
+    /// Command argv to run under `space shell` on `space restore`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<Vec<String>>,
+    /// Whether `restore` should run inside the user's interactive shell
+    /// (`space shell --in-shell`) instead of as the terminal's sole process.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_in_shell: bool,
+    /// Explicit working directory required to run `restore` (e.g. from OSC 7577
+    /// `cwd`). When set and missing on restore, the command is not resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_cwd: Option<PathBuf>,
 }
 
 impl Window {
@@ -536,8 +545,7 @@ mod tests {
                         tab: 1,
                         kind: WindowKind::Terminal(Terminal {
                             folder: Some(Folder::here(folder)),
-                            conversation: None,
-                            restore: None,
+                            ..Default::default()
                         }),
                         address: format!("0x{folder}"),
                         floating: None,
@@ -601,8 +609,7 @@ mod tests {
             let mut now = session("a", &["/x"]);
             now.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
                 folder: Some(Folder::here(format!("/x/{}", secs / 2))),
-                conversation: None,
-                restore: None,
+                ..Default::default()
             });
             saver.update(now, at(secs)).unwrap();
         }
@@ -625,7 +632,7 @@ mod tests {
                 id: "id".into(),
                 folder: "/x".into(),
             }),
-            restore: None,
+            ..Default::default()
         });
         saver.update(talking.clone(), at(0)).unwrap();
         saver.update(talking.clone(), at(1)).unwrap();
@@ -686,8 +693,8 @@ mod tests {
         let mut with_restore = session("a", &["/srv/app"]);
         with_restore.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
             folder: Some(Folder::here("/srv/app")),
-            conversation: None,
             restore: Some(vec!["space-rex".into(), "attach".into(), "tok-1".into()]),
+            ..Default::default()
         });
         write(&path, &with_restore).unwrap();
         assert_eq!(read(&path).unwrap(), Some(with_restore));

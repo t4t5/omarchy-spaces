@@ -118,7 +118,7 @@ pub fn open_terminal(opts: TerminalOptions) -> Result<()> {
                 if opts.exec {
                     launch::exec_terminal()
                 } else {
-                    launch::resuming_terminal()
+                    launch::in_shell_terminal()
                 }
             }
             None => launch::terminal(),
@@ -338,7 +338,7 @@ pub(super) fn open_terminal_then(
             if exec {
                 launch::exec_terminal()
             } else {
-                launch::resuming_terminal()
+                launch::in_shell_terminal()
             }
         }
         None => launch::terminal(),

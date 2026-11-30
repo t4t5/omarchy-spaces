@@ -54,8 +54,8 @@ pub(crate) struct Space {
     pub folder: Option<Folder>,
     /// Whether it's the one you are in.
     pub active: bool,
-    /// `null` when Hyprland can't be reached.
-    pub windows: Option<u32>,
+    /// Its windows, by tab and then address. `null` when Hyprland can't be reached.
+    pub windows: Option<Vec<Window>>,
     /// What most needs you among the agents in its windows, if any is
     /// working, done or waiting.
     pub status: Option<Status>,
@@ -66,6 +66,21 @@ pub(crate) struct Space {
     pub tabs: Option<Vec<Tab>>,
     /// Its terminal windows, oldest first.
     pub terminals: Vec<Terminal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Window {
+    /// Hyprland's address for the window: `0x55a4...`.
+    pub address: String,
+    /// The tab it's on, by its id. `null` on a workspace without a number.
+    pub tab: Option<String>,
+    /// The window's app class.
+    pub class: String,
+    /// The window's title.
+    pub title: String,
+    /// The opaque session handle reported by this window, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<Handle>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -140,12 +155,26 @@ fn space(row: &Row, hyprland: Option<(&Snapshot, &Live)>) -> Space {
         meta: row.meta.clone(),
         folder: row.folder.clone(),
         active: row.active,
-        windows: row.windows,
+        windows: hyprland.map(|(snapshot, live)| windows_of(&row.id, snapshot, live)),
         status: row.status,
         left_at: (row.left_at > 0).then_some(row.left_at),
         tabs: hyprland.map(|(snapshot, live)| tabs_of(row, snapshot, live)),
         terminals: row.terminals.iter().map(|t| terminal(&row.id, t)).collect(),
     }
+}
+
+fn windows_of(space: &str, snapshot: &Snapshot, live: &Live) -> Vec<Window> {
+    snapshot
+        .windows_of(space)
+        .into_iter()
+        .map(|w| Window {
+            address: w.address.clone(),
+            tab: w.tab.map(|key| name::tab_id(space, key)),
+            class: w.class.clone(),
+            title: w.title.clone(),
+            session: live.session_of(&w.address).cloned(),
+        })
+        .collect()
 }
 
 fn tabs_of(row: &Row, snapshot: &Snapshot, live: &Live) -> Vec<Tab> {
