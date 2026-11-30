@@ -16,13 +16,30 @@ use space_session::Handle;
 /// Space metadata key linking a Spaces space to its Rex session ID.
 pub const REX_SESSION_META_KEY: &str = "rex.session";
 
-/// Returns the `space` executable path (`SPACES_BIN` env override for tests,
-/// else `"space"` on `PATH`).
+/// Returns the `space` executable path:
+/// 1. `SPACES_BIN` env override (used by tests)
+/// 2. Sibling `space` next to the running `space-rex` binary (so `systemd --user`
+///    works even if `~/.cargo/bin` or `~/.local/bin` isn't on its `PATH`)
+/// 3. `"space"` on `PATH`
 pub fn space_bin() -> PathBuf {
-    env::var_os("SPACES_BIN")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("space"))
+    if let Some(path) = env::var_os("SPACES_BIN").filter(|s| !s.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("space");
+        if is_executable_file(&sibling) {
+            return sibling;
+        }
+    }
+    PathBuf::from("space")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -54,6 +71,15 @@ impl SpaceInfo {
             .get(REX_SESSION_META_KEY)
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_rex(&self) -> bool {
+        self.rex_session().is_some()
+            || self.terminals.iter().any(|t| {
+                t.session
+                    .as_ref()
+                    .is_some_and(|handle| handle.provider == "rex")
+            })
     }
 }
 
@@ -278,6 +304,62 @@ pub fn open_terminal(
     }
     let out = run_space_owned(&args)?;
     serde_json::from_str(&out).context("parsing `space terminal --json`")
+}
+
+pub fn open_local_terminal(
+    space: Option<&str>,
+    beside: Option<&str>,
+    silent: bool,
+    command: &[String],
+) -> Result<()> {
+    let mut args: Vec<String> = vec!["terminal".into()];
+    if let Some(beside) = beside {
+        args.push("--beside".into());
+        args.push(beside.to_string());
+    } else if let Some(space) = space {
+        args.push("-s".into());
+        args.push(space.to_string());
+    }
+    if silent {
+        args.push("--silent".into());
+    }
+    if !command.is_empty() {
+        args.push("--".into());
+        args.extend(command.iter().cloned());
+    }
+    let _ = run_space_owned(&args)?;
+    Ok(())
+}
+
+pub fn open_local_tab(
+    space: Option<&str>,
+    dir: Option<&Path>,
+    name: Option<&str>,
+    silent: bool,
+    command: &[String],
+) -> Result<()> {
+    let mut args: Vec<String> = vec!["tab".into(), "new".into()];
+    if let Some(space) = space {
+        args.push("-s".into());
+        args.push(space.to_string());
+    }
+    if silent {
+        args.push("--silent".into());
+    }
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        args.push("--name".into());
+        args.push(name.to_string());
+    }
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        args.push("--dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if !command.is_empty() {
+        args.push("--".into());
+        args.extend(command.iter().cloned());
+    }
+    let _ = run_space_owned(&args)?;
+    Ok(())
 }
 
 pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {

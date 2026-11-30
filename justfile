@@ -6,8 +6,46 @@ default:
 install:
     cargo install --path .
 
-install-rex:
+# Install space-rex and enable its background daemon (leaves your keybindings untouched)
+rex-install:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo install --path sessions/rex
+    bin=$(command -v space-rex || echo "$HOME/.cargo/bin/space-rex")
+    unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+    mkdir -p "$unit_dir"
+    sed "s|^ExecStart=.*$|ExecStart=$bin daemon|" sessions/rex/systemd/space-rex.service > "$unit_dir/space-rex.service"
+    systemctl --user daemon-reload
+    systemctl --user enable --now space-rex.service
+    echo "space-rex.service: $(systemctl --user is-active space-rex.service || true)"
+    if "$bin" ls >/dev/null 2>&1; then
+      echo "Rex server: connected"
+    else
+      echo "Rex server: not running yet (space-rex daemon will connect automatically once Rex starts)"
+    fi
+    cat <<'EOF'
+
+    To open Rex terminals from your keys, add one of these inside your
+    omarchy-spaces block in ~/.config/hypr/bindings.lua (then run `hyprctl reload`):
+
+      -- Option 1: Rex everywhere (falls back to local if Rex is down)
+      o.rebind("SUPER + RETURN", "Terminal", "space-rex terminal --fallback-local")
+      o.rebind("SUPER + N", "New space", "space-rex new --fallback-local")
+
+      -- Option 2: Rex inside Rex spaces, local elsewhere
+      o.rebind("SUPER + RETURN", "Terminal", "space-rex terminal --auto")
+      o.rebind("SUPER + SHIFT + N", "New Rex space", "space-rex new --fallback-local")
+    EOF
+
+# Stop and remove space-rex and its user service
+rex-uninstall:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    systemctl --user disable --now space-rex.service 2>/dev/null || true
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
+    systemctl --user daemon-reload 2>/dev/null || true
+    cargo uninstall space-rex 2>/dev/null || true
+    echo "Removed space-rex and space-rex.service. Remove any space-rex bindings you added in ~/.config/hypr/bindings.lua."
 
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:

@@ -73,6 +73,9 @@ enum Cmd {
         /// Print the created tab and Rex IDs as JSON.
         #[arg(long)]
         json: bool,
+        /// Use Rex only when the target space is already Rex-backed; otherwise open a local tab (implies `--fallback-local`).
+        #[arg(long)]
+        auto: bool,
         /// Open a normal local tab if the Rex server can't be reached.
         #[arg(long)]
         fallback_local: bool,
@@ -94,6 +97,9 @@ enum Cmd {
         /// Print the created terminal and Rex IDs as JSON.
         #[arg(long)]
         json: bool,
+        /// Use Rex only when the target space is already Rex-backed; otherwise open a local terminal (implies `--fallback-local`).
+        #[arg(long)]
+        auto: bool,
         /// Open a normal local terminal if the Rex server can't be reached.
         #[arg(long)]
         fallback_local: bool,
@@ -161,6 +167,7 @@ fn main() -> ExitCode {
             name,
             silent,
             json,
+            auto,
             fallback_local,
             command,
         } => commands::new_tab(commands::NewTabArgs {
@@ -171,6 +178,7 @@ fn main() -> ExitCode {
             name,
             silent,
             json,
+            auto,
             fallback_local,
             command,
         }),
@@ -179,6 +187,7 @@ fn main() -> ExitCode {
             beside,
             silent,
             json,
+            auto,
             fallback_local,
             command,
         } => commands::open_terminal(commands::TerminalArgs {
@@ -188,6 +197,7 @@ fn main() -> ExitCode {
             beside,
             silent,
             json,
+            auto,
             fallback_local,
             command,
         }),

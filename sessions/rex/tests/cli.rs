@@ -527,3 +527,122 @@ fn ls_prints_sessions_and_blocks_as_json() {
     assert_eq!(parsed[0]["blocks"][0]["block_id"], "block:b1");
     assert_eq!(parsed[0]["blocks"][0]["window_label"], "server");
 }
+
+#[test]
+fn terminal_auto_uses_local_for_unlinked_space_and_rex_for_linked_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let log = dir.path().join("space.log");
+    let fake_space = dir.path().join("fake-space-auto");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> {}
+case "${{1:-}}" in
+  ls)
+    cat <<'EOF'
+{{"version":1,"monitors":[],"spaces":[
+  {{"id":"s1","label":"local","named":true,"meta":{{}},"active":true,"terminals":[]}},
+  {{"id":"s2","label":"remote","named":true,"meta":{{"rex.session":"session:r2"}},"active":false,"terminals":[]}}
+]}}
+EOF
+    ;;
+  current)
+    echo '{{"version":1,"space":"s1","tab":"s1:1","window":null,"source":"focused"}}'
+    ;;
+  terminal)
+    echo '{{"version":1,"space":"s2","tab":"s2:1","dir":"/tmp","window":"0x222"}}'
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log.display()
+    );
+    fs::write(&fake_space, script).unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Unlinked space s1 -> opens a plain local terminal without touching Rex.
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["terminal", "--auto"])
+        .env("SPACES_BIN", &fake_space)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.lines().any(|l| l == "terminal"),
+        "expected plain `space terminal`, got:\n{calls}"
+    );
+    assert!(!calls.contains("--exec"), "unexpected --exec:\n{calls}");
+
+    // 2. Linked space s2 -> creates a Rex window in session:r2 and launches via --exec.
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        ws_handshake(&mut stream);
+        let _ = ws_recv(&mut stream);
+        ws_send(
+            &mut stream,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        for _ in 0..2 {
+            let (_, raw) = ws_recv(&mut stream);
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let payload = match req["method"].as_str().unwrap() {
+                "session.attach" => {
+                    assert_eq!(req["payload"]["session_id"], "session:r2");
+                    json!({"view": {}})
+                }
+                "session.new_window" => {
+                    assert_eq!(req["payload"]["session_id"], "session:r2");
+                    json!({"window_id": "window:w2", "block_ids": ["block:b2"]})
+                }
+                other => panic!("unexpected method {other}"),
+            };
+            ws_send(
+                &mut stream,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+    });
+
+    fs::write(&log, "").unwrap();
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["terminal", "--auto", "-s", "s2", "--json"])
+        .env("SPACES_BIN", &fake_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["rex_session"], "session:r2");
+    assert_eq!(parsed["rex_block"], "block:b2");
+
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("--exec --") && calls.contains("attach block:b2"),
+        "calls:\n{calls}"
+    );
+}

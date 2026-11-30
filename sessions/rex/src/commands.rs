@@ -36,6 +36,7 @@ pub struct NewTabArgs {
     pub name: Option<String>,
     pub silent: bool,
     pub json: bool,
+    pub auto: bool,
     pub fallback_local: bool,
     pub command: Vec<String>,
 }
@@ -47,6 +48,7 @@ pub struct TerminalArgs {
     pub beside: Option<String>,
     pub silent: bool,
     pub json: bool,
+    pub auto: bool,
     pub fallback_local: bool,
     pub command: Vec<String>,
 }
@@ -129,6 +131,18 @@ pub fn new_tab(args: NewTabArgs) -> Result<()> {
         None => space_dir_or_cwd(target_space),
     };
 
+    if args.auto && !target_space.has_rex() {
+        return open_local_tab_output(
+            Some(&target_space.id),
+            args.dir.as_deref().map(|_| dir.as_path()),
+            args.name.as_deref(),
+            args.silent,
+            args.json,
+            &args.command,
+        );
+    }
+
+    let fallback_local = args.fallback_local || args.auto;
     let opened = open_block_in_space(
         &args.socket,
         target_space,
@@ -138,7 +152,7 @@ pub fn new_tab(args: NewTabArgs) -> Result<()> {
     );
     let created = match opened {
         Ok(ids) => Some(ids),
-        Err(err) if args.fallback_local => {
+        Err(err) if fallback_local => {
             eprintln!("space-rex: warning: {err:#}; opening a local tab instead");
             None
         }
@@ -146,22 +160,13 @@ pub fn new_tab(args: NewTabArgs) -> Result<()> {
     };
 
     let Some((session_id, block_id, created_session)) = created else {
-        let tab = spaces::new_tab(
-            &target_space.id,
+        return open_local_tab_output(
+            Some(&target_space.id),
             Some(&dir),
             args.name.as_deref(),
             args.silent,
-            &args.command,
-        )?;
-        return print_opened(
             args.json,
-            &OpenedOutput {
-                space: tab.space,
-                tab: Some(tab.id),
-                window: tab.window,
-                rex_session: None,
-                rex_block: None,
-            },
+            &args.command,
         );
     };
 
@@ -216,9 +221,20 @@ pub fn open_terminal(args: TerminalArgs) -> Result<()> {
     };
     let dir = space_dir_or_cwd(target_space);
 
+    if args.auto && !target_space.has_rex() {
+        return open_local_terminal_output(
+            args.space.as_deref(),
+            args.beside.as_deref(),
+            args.silent,
+            args.json,
+            &args.command,
+        );
+    }
+
+    let fallback_local = args.fallback_local || args.auto;
     let created = match open_block_in_space(&args.socket, target_space, None, &dir, &args.command) {
         Ok(ids) => Some(ids),
-        Err(err) if args.fallback_local => {
+        Err(err) if fallback_local => {
             eprintln!("space-rex: warning: {err:#}; opening a local terminal instead");
             None
         }
@@ -226,21 +242,12 @@ pub fn open_terminal(args: TerminalArgs) -> Result<()> {
     };
 
     let Some((session_id, block_id, created_session)) = created else {
-        let term = spaces::open_terminal(
+        return open_local_terminal_output(
             args.space.as_deref(),
             args.beside.as_deref(),
             args.silent,
-            &args.command,
-        )?;
-        return print_opened(
             args.json,
-            &OpenedOutput {
-                space: term.space,
-                tab: term.tab,
-                window: term.window,
-                rex_session: None,
-                rex_block: None,
-            },
+            &args.command,
         );
     };
 
@@ -386,6 +393,54 @@ fn resolve_launch_dir(explicit: Option<&Path>) -> Result<PathBuf> {
             })
             .unwrap_or_else(|_| PathBuf::from("/"))),
     }
+}
+
+fn open_local_tab_output(
+    space: Option<&str>,
+    dir: Option<&Path>,
+    name: Option<&str>,
+    silent: bool,
+    json: bool,
+    command: &[String],
+) -> Result<()> {
+    if !json {
+        return spaces::open_local_tab(space, dir, name, silent, command);
+    }
+    let space_id = space.unwrap_or("home");
+    let tab = spaces::new_tab(space_id, dir, name, silent, command)?;
+    print_opened(
+        true,
+        &OpenedOutput {
+            space: tab.space,
+            tab: Some(tab.id),
+            window: tab.window,
+            rex_session: None,
+            rex_block: None,
+        },
+    )
+}
+
+fn open_local_terminal_output(
+    space: Option<&str>,
+    beside: Option<&str>,
+    silent: bool,
+    json: bool,
+    command: &[String],
+) -> Result<()> {
+    if !json {
+        return spaces::open_local_terminal(space, beside, silent, command);
+    }
+    let term = spaces::open_terminal(space, beside, silent, command)?;
+    print_opened(
+        true,
+        &OpenedOutput {
+            space: term.space,
+            tab: term.tab,
+            window: term.window,
+            rex_session: None,
+            rex_block: None,
+        },
+    )
 }
 
 fn print_opened(json_output: bool, out: &OpenedOutput) -> Result<()> {

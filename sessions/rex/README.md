@@ -6,42 +6,45 @@ Rex personal server companion for [Omarchy Spaces](../../README.md).
 
 ## Install
 
+Install `space-rex` and enable its background `systemd --user` daemon (`space-rex.service`):
+
 ```sh
-just install-rex
-# or: cargo install --path sessions/rex
+just rex-install
 ```
 
-## Run the companion daemon
+`just rex-install` installs the binary, sets up and starts `space-rex.service`, checks whether your Rex server is reachable, and leaves your Hyprland keybindings untouched. The daemon subscribes to `space events` and Rex so panes opened on another device (such as Rex for iOS) adopt silently into Spaces, space renames and cross-space moves stay in sync, and closing a window with `Super+W` closes its Rex block after an 8-second grace period while preserving sessions across logouts and Hyprland restarts.
 
-The daemon subscribes to `space events` and your Rex server so panes created on another device (such as Rex for iOS) are silently adopted into Spaces, space renames and cross-space window moves stay in sync, and closing a desktop window closes its Rex block after a short grace period while preserving sessions across logouts and Hyprland restarts.
+To uninstall `space-rex` and its user service:
 
 ```sh
-mkdir -p ~/.config/systemd/user
-cp sessions/rex/systemd/space-rex.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now space-rex.service
+just rex-uninstall
+```
+
+## Keybindings
+
+Like Spaces itself, `space-rex` binds no keys automatically. Pick whichever workflow fits you in `~/.config/hypr/bindings.lua` (inside your `omarchy-spaces` block), then run `hyprctl reload`:
+
+**Option 1 — Rex everywhere** (falls back to a plain local terminal if Rex isn't running):
+
+```lua
+o.rebind("SUPER + RETURN", "Terminal", "space-rex terminal --fallback-local")
+o.rebind("SUPER + N", "New space", "space-rex new --fallback-local")
+```
+
+**Option 2 — Rex inside Rex spaces, local elsewhere** (`--auto` opens a Rex pane whenever the space is linked to Rex, and a plain local terminal otherwise):
+
+```lua
+o.rebind("SUPER + RETURN", "Terminal", "space-rex terminal --auto")
+o.rebind("SUPER + SHIFT + N", "New Rex space", "space-rex new --fallback-local")
 ```
 
 ## Usage
 
 ```sh
 space-rex new [dir] [--name NAME] [--fallback-local] [-- <cmd...>]
-space-rex tab [-s SPACE] [--dir DIR] [--name NAME] [--fallback-local] [-- <cmd...>]
-space-rex terminal [-s SPACE | --beside WINDOW] [--fallback-local] [-- <cmd...>]
+space-rex tab [-s SPACE] [--dir DIR] [--name NAME] [--auto] [--fallback-local] [-- <cmd...>]
+space-rex terminal [-s SPACE | --beside WINDOW] [--auto] [--fallback-local] [-- <cmd...>]
 space-rex attach [block:...|session:...|label]
 space-rex ls [--json]
 space-rex daemon [--close-grace-ms MS] [--no-adopt] [--no-close]
-```
-
-## Per-space keybinding wrapper
-
-`space-rex` stores the linked Rex session ID on each space as `rex.session` in `space meta`. You can bind `Super+Enter` to a short wrapper so Rex spaces open Rex panes while local spaces keep opening plain local shells:
-
-```sh
-#!/usr/bin/env bash
-if space meta get rex.session >/dev/null 2>&1; then
-  exec space-rex terminal --fallback-local "$@"
-else
-  exec space terminal "$@"
-fi
 ```
