@@ -59,7 +59,7 @@ Write the program as an absolute path, such as `std::env::current_exe()` in Rust
 
 ## Closing a session when its window closes
 
-Spaces no longer closes companion sessions itself: whether closing a window ends its remote pane is the companion's decision. Get it wrong during a logout or a Hyprland restart and a remote agent is killed with nothing to undo it, so prefer this pattern:
+Spaces never closes companion sessions itself: whether closing a window ends its remote pane is the companion's decision. Get it wrong during a logout or a Hyprland restart and a remote agent is killed with nothing to undo it, so prefer this pattern:
 
 1. On `SIGHUP` (the window closed), the attach client always detaches, leaving the remote pane running.
 2. The long-running companion, which follows `space ls --json` or `space events`, notices that no window shows the pane's `session` any more.
@@ -71,7 +71,7 @@ On a logout or a Hyprland restart, either the companion stops with the graphical
 
 Companions subscribe to `space events` to observe live state over a single persistent stream:
 
-- `space.changed` includes `"terminals"` in `changed` whenever a space's terminals appear, disappear, change `session`, or move—even when the total window count stays the same.
+- `space.changed` includes `"terminals"` in `changed` whenever any of a space's terminals changes: one appears, disappears or moves to another tab, or its `session`, folder, program or status changes—even when the total window count stays the same.
 - Track splits and tabs by membership rather than tab slot number: `space renumber` shifts tab ids (`s1:2` → `s1:1`) whenever an earlier tab closes, so group `space.terminals` that share the same `tab` value in a snapshot instead of keying remote tabs by slot.
 - Combined with `space.created`, `space.removed`, `space.changed` (`label`, `meta`), and `tab.changed`, a companion can reconcile remote sessions, mirror renames, or adopt panes created on another device using `space tab new --silent --exec` and `space terminal --beside <addr> --silent --exec`.
 - Wait for a restore before adopting panes. While `space restore` runs, the panes its saved `restore` commands are reattaching aren't on screen yet, so a companion that adopts them then opens each a second time. When the `space events` snapshot says `"restoring": true`, hold off until `restore.finished`. At login, `space watch` also reports `"restoring": true` right from startup whenever a saved session is waiting and `[restore] auto` is enabled, so companions that connect before the plugin launches `space restore --auto` wait too (clearing automatically if no restore starts within 30 seconds). Write `attached/<pid>.json` at attach startup before connecting to your server, so `space watch`'s final refresh before `restore.finished` already sees each restored terminal's `session`.
