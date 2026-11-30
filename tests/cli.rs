@@ -5531,3 +5531,81 @@ fn restore_fast_exit_returns_immediately_instead_of_timing_out() {
         "reservation should be released on early exit"
     );
 }
+
+#[test]
+fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() {
+    let env = Env::new();
+    let local_app = env.dir("local-app");
+    env.add_terminal("s1:1", &local_app);
+    env.set_active("s1:1");
+
+    // A background companion opens a remote space while `s1` (`local-app`) is focused.
+    let created: Value = serde_json::from_str(&env.ok(&[
+        "new",
+        "--silent",
+        "--json",
+        "--exec",
+        "--",
+        "space-rex",
+        "attach",
+        "hal-1:pane-1",
+    ]))
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    let win = created["window"].as_str().unwrap();
+    let pid = 1000 + u32::from_str_radix(win.trim_start_matches("0x"), 16).unwrap();
+
+    fs::write(
+        env.cwds().join(format!("{pid}.attached")),
+        json!({
+            "session": { "provider": "rex", "token": "hal-1:pane-1" },
+            "folder": "/nonexistent-remote/srv/api/src",
+            "checkout": "/nonexistent-remote/srv/api",
+            "program": "claude",
+            "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rows = env.ls_json();
+    let remote = rows.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(remote["label"], "api");
+    assert_eq!(remote["folder"], "/nonexistent-remote/srv/api");
+
+    // Passing an explicit local dir still keeps that local folder for the space.
+    let pinned_dir = env.dir("pinned-local");
+    let created_explicit: Value = serde_json::from_str(&env.ok(&[
+        "new",
+        pinned_dir.to_str().unwrap(),
+        "--silent",
+        "--json",
+        "--exec",
+        "--",
+        "space-rex",
+        "attach",
+        "hal-1:pane-2",
+    ]))
+    .unwrap();
+    let id2 = created_explicit["id"].as_str().unwrap();
+    let win2 = created_explicit["window"].as_str().unwrap();
+    let pid2 = 1000 + u32::from_str_radix(win2.trim_start_matches("0x"), 16).unwrap();
+
+    fs::write(
+        env.cwds().join(format!("{pid2}.attached")),
+        json!({
+            "session": { "provider": "rex", "token": "hal-1:pane-2" },
+            "folder": "/nonexistent-remote/srv/api/src",
+            "checkout": "/nonexistent-remote/srv/api",
+            "program": "claude",
+            "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-2"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rows = env.ls_json();
+    let pinned = rows.iter().find(|r| r["id"] == id2).unwrap();
+    assert_eq!(pinned["label"], "api");
+    assert_eq!(pinned["folder"], pinned_dir.to_str().unwrap());
+}

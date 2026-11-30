@@ -58,6 +58,7 @@ pub fn new(opts: NewOptions) -> Result<()> {
         crate::shell::encode_run(&opts.command)?;
     }
     let hypr = Hypr::from_env()?;
+    let explicit_dir = opts.dir.is_some();
     let dir = match opts.dir {
         Some(dir) => resolve_dir(dir)?,
         None => live::caller_folder(&hypr)?.0,
@@ -85,9 +86,15 @@ pub fn new(opts: NewOptions) -> Result<()> {
     )?;
 
     // The watcher may have seen the space by now, and made its entry.
+    // Don't pre-stamp a guessed local folder onto `--exec` spaces without an
+    // explicit `dir`, so a companion adopting a remote session isn't pinned to
+    // whatever unrelated space happened to be focused before its attach client
+    // reports in.
     let mut store = Store::lock(&paths::state_dir())?;
     let entry = store.entry(&id);
-    entry.folder.get_or_insert(Folder::here(&dir));
+    if explicit_dir || !opts.exec {
+        entry.folder.get_or_insert(Folder::here(&dir));
+    }
     if let Some(name) = custom_name {
         entry.name = Some(name);
     }
