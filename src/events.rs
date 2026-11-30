@@ -33,7 +33,7 @@ use crate::status::Status;
 
 /// Goes up only when a change would break a script. New event types or
 /// fields don't.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// How often `space events` looks for a watch to come back.
 const RETRY: Duration = Duration::from_millis(200);
@@ -681,7 +681,6 @@ mod tests {
                 address: "0x1".into(),
                 tab: Some(format!("{id}:1")),
                 class: "terminal".into(),
-                title: "app".into(),
                 session: None,
             }]),
             status: None,

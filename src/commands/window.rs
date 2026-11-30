@@ -252,7 +252,7 @@ pub fn list_windows(json: bool) -> Result<()> {
         serde_json::to_writer_pretty(
             &mut out,
             &WindowList {
-                version: list::VERSION,
+                version: 1,
                 windows,
             },
         )?;

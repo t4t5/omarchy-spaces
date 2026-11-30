@@ -478,7 +478,7 @@ printf '%s\n' "$*" >> {}
 case "${{1:-}}" in
   ls)
     cat <<'EOF'
-{{"version":1,"monitors":[],"spaces":[
+{{"version":2,"monitors":[],"spaces":[
   {{"id":"s1","label":"local","named":true,"meta":{{}},"active":true,"terminals":[]}}
 ]}}
 EOF
@@ -689,11 +689,11 @@ EOF
     ;;
   ls)
     cat <<'EOF'
-{"version":1,"monitors":[],"spaces":[
+{"version":2,"monitors":[],"spaces":[
   {"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s9"},"active":true,
    "windows":[
-     {"address":"0x1","tab":"s1:1","class":"foot","title":"zsh","session":{"provider":"rex","token":"block:b1"}},
-     {"address":"0x2","tab":"s1:1","class":"foot","title":"space-rex"}
+     {"address":"0x1","tab":"s1:1","class":"foot","session":{"provider":"rex","token":"block:b1"}},
+     {"address":"0x2","tab":"s1:1","class":"foot"}
    ],
    "terminals":[
      {"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}
@@ -1014,9 +1014,9 @@ fn daemon_closes_immediately_with_undoable_and_rolls_back_on_sigterm() {
         r#"#!/usr/bin/env bash
 set -euo pipefail
 if [ "${1:-}" = "events" ]; then
-  echo '{"version":1,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":false,"spaces":[{"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]}]}'
+  echo '{"version":2,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":false,"spaces":[{"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]}]}'
   sleep 0.1
-  echo '{"version":1,"seq":1,"type":"space.changed","changed":["terminals"],"space":{"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[]}}'
+  echo '{"version":2,"seq":1,"type":"space.changed","changed":["terminals"],"space":{"id":"s1","label":"app","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[]}}'
   sleep 30
 fi
 "#,
@@ -1165,10 +1165,10 @@ fn daemon_transfers_rex_window_on_incremental_cross_space_move_events() {
 set -euo pipefail
 case "${1:-}" in
   events)
-    echo '{"version":1,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":false,"spaces":[{"id":"s1","label":"alpha","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]},{"id":"s2","label":"beta","named":true,"meta":{"rex.session":"session:s2"},"active":false,"terminals":[{"address":"0x2","tab":"s2:1","session":{"provider":"rex","token":"block:b2"}}]}]}'
+    echo '{"version":2,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":false,"spaces":[{"id":"s1","label":"alpha","named":true,"meta":{"rex.session":"session:s1"},"active":true,"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]},{"id":"s2","label":"beta","named":true,"meta":{"rex.session":"session:s2"},"active":false,"terminals":[{"address":"0x2","tab":"s2:1","session":{"provider":"rex","token":"block:b2"}}]}]}'
     sleep 0.1
-    echo '{"version":1,"seq":1,"type":"space.removed","id":"s1","space":{"id":"s1","label":"alpha","named":true,"meta":{"rex.session":"session:s1"},"active":false,"terminals":[]}}'
-    echo '{"version":1,"seq":2,"type":"space.changed","changed":["terminals"],"space":{"id":"s2","label":"beta","named":true,"meta":{"rex.session":"session:s2"},"active":true,"terminals":[{"address":"0x2","tab":"s2:1","session":{"provider":"rex","token":"block:b2"}},{"address":"0x1","tab":"s2:1","session":{"provider":"rex","token":"block:b1"}}]}}'
+    echo '{"version":2,"seq":1,"type":"space.removed","id":"s1","space":{"id":"s1","label":"alpha","named":true,"meta":{"rex.session":"session:s1"},"active":false,"terminals":[]}}'
+    echo '{"version":2,"seq":2,"type":"space.changed","changed":["terminals"],"space":{"id":"s2","label":"beta","named":true,"meta":{"rex.session":"session:s2"},"active":true,"terminals":[{"address":"0x2","tab":"s2:1","session":{"provider":"rex","token":"block:b2"}},{"address":"0x1","tab":"s2:1","session":{"provider":"rex","token":"block:b1"}}]}}'
     sleep 30
     ;;
   meta)

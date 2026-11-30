@@ -15,7 +15,7 @@ use crate::tabs;
 
 /// Goes up when it changes in a way that breaks a script made for the last
 /// one; a new field doesn't.
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct List {
@@ -76,8 +76,6 @@ pub(crate) struct Window {
     pub tab: Option<String>,
     /// The window's app class.
     pub class: String,
-    /// The window's title.
-    pub title: String,
     /// The opaque session handle reported by this window, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session: Option<Handle>,
@@ -171,7 +169,6 @@ fn windows_of(space: &str, snapshot: &Snapshot, live: &Live) -> Vec<Window> {
             address: w.address.clone(),
             tab: w.tab.map(|key| name::tab_id(space, key)),
             class: w.class.clone(),
-            title: w.title.clone(),
             session: live.session_of(&w.address).cloned(),
         })
         .collect()

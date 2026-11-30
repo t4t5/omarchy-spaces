@@ -744,7 +744,7 @@ impl Env {
 
     fn ls_json(&self) -> Vec<Value> {
         let mut list: Value = serde_json::from_str(&self.ok(&["ls", "--json"])).unwrap();
-        assert_eq!(list["version"], 1);
+        assert_eq!(list["version"], 2);
         match list["spaces"].take() {
             Value::Array(rows) => rows,
             other => panic!("{other}"),
@@ -4255,7 +4255,7 @@ fn events_come_from_the_watch_and_agree_with_it() {
     );
     let watch = Watch::start(&env);
     let first = stream.next_state(Duration::from_secs(3));
-    assert_eq!(first["version"], 1);
+    assert_eq!(first["version"], 2);
     assert_eq!(first["type"], "snapshot");
     assert_eq!(first["focused"]["space"], "home");
     assert_eq!(first["spaces"].as_array().unwrap().len(), 1);
@@ -6143,6 +6143,10 @@ fn non_terminal_windows_appear_in_ls_events_and_window_ls_with_session() {
         .expect("browser window in s1.windows");
     assert_eq!(browser_item["tab"], "s1:2");
     assert_eq!(browser_item["class"], "chromium");
+    assert!(
+        browser_item.get("title").is_none(),
+        "space.windows omits volatile window titles"
+    );
     assert_eq!(
         browser_item["session"],
         json!({ "provider": "rex", "token": "block:browser-1" })
@@ -6161,12 +6165,26 @@ fn non_terminal_windows_appear_in_ls_events_and_window_ls_with_session() {
         json!({ "provider": "rex", "token": "block:browser-1" })
     );
 
-    // 3. Updating the non-terminal window's session emits `space.changed` with `"windows"` in `changed`.
+    // 3. Updating a window's title does not emit `space.changed`; updating its
+    //    session emits `space.changed` with `"windows"` in `changed`.
     let watch = Watch::run(env.command(&["watch"]));
     let _ = watch.next_state(Duration::from_secs(3));
     let stream = Watch::run(env.command(&["events"]));
     let snap = stream.next_state(Duration::from_secs(3));
+    assert_eq!(snap["version"], 2);
     assert_eq!(snap["type"], "snapshot");
+
+    // Rename the terminal window's title (tab 1's label comes from its shell,
+    // not its title, so a title change must not trigger `space.changed`).
+    env.title_window(&term_addr, "terminal", "spinner 42%");
+    env.event("windowtitlev2>>1,spinner 42%");
+    assert!(
+        stream
+            .lines
+            .recv_timeout(Duration::from_millis(350))
+            .is_err(),
+        "title-only window change should not emit space.changed"
+    );
 
     fs::write(
         env.cwds().join(format!("{browser_pid}.window")),

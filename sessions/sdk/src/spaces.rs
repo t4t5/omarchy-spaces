@@ -80,8 +80,6 @@ pub struct WindowInfo {
     #[serde(default)]
     pub class: String,
     #[serde(default)]
-    pub title: String,
-    #[serde(default)]
     pub session: Option<Handle>,
 }
 
@@ -244,7 +242,7 @@ mod tests {
     #[test]
     fn parses_space_events_and_windows_lines() {
         let snap = SpaceEvent::parse_line(
-            r#"{"version":1,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":true,"spaces":[{"id":"s1","label":"app","named":false,"meta":{"rex.session":"session:r1"},"active":true,"windows":[{"address":"0x1","tab":"s1:1","class":"foot","title":"zsh","session":{"provider":"rex","token":"block:b1"}}],"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]}]}"#,
+            r#"{"version":2,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":true,"spaces":[{"id":"s1","label":"app","named":false,"meta":{"rex.session":"session:r1"},"active":true,"windows":[{"address":"0x1","tab":"s1:1","class":"foot","session":{"provider":"rex","token":"block:b1"}}],"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]}]}"#,
         )
         .unwrap();
         let SpaceEvent::Snapshot { restoring, spaces } = snap else {
@@ -279,7 +277,7 @@ mod tests {
 
         assert_eq!(
             SpaceEvent::parse_line(
-                r#"{"version":1,"seq":4,"type":"tab.changed","space":"s1","tab":{"id":"s1:3","slot":3,"label":"hej","named":true},"changed":["label"]}"#
+                r#"{"version":2,"seq":4,"type":"tab.changed","space":"s1","tab":{"id":"s1:3","slot":3,"label":"hej","named":true},"changed":["label"]}"#
             )
             .unwrap(),
             SpaceEvent::TabChanged {
@@ -293,7 +291,7 @@ mod tests {
         );
         assert_eq!(
             SpaceEvent::parse_line(
-                r#"{"version":1,"seq":5,"type":"tab.removed","space":"s1","id":"s1:3","tab":{"id":"s1:3","label":"hej","named":true}}"#
+                r#"{"version":2,"seq":5,"type":"tab.removed","space":"s1","id":"s1:3","tab":{"id":"s1:3","label":"hej","named":true}}"#
             )
             .unwrap(),
             SpaceEvent::TabRemoved {
@@ -302,16 +300,16 @@ mod tests {
             }
         );
         assert_eq!(
-            SpaceEvent::parse_line(r#"{"version":1,"seq":1,"type":"restore.started"}"#).unwrap(),
+            SpaceEvent::parse_line(r#"{"version":2,"seq":1,"type":"restore.started"}"#).unwrap(),
             SpaceEvent::RestoreStarted
         );
         assert_eq!(
-            SpaceEvent::parse_line(r#"{"version":1,"seq":2,"type":"restore.finished"}"#).unwrap(),
+            SpaceEvent::parse_line(r#"{"version":2,"seq":2,"type":"restore.finished"}"#).unwrap(),
             SpaceEvent::RestoreFinished
         );
         assert_eq!(
             SpaceEvent::parse_line(
-                r#"{"version":1,"seq":3,"type":"space.removed","id":"s1","space":{"id":"s1","label":"app"}}"#
+                r#"{"version":2,"seq":3,"type":"space.removed","id":"s1","space":{"id":"s1","label":"app"}}"#
             )
             .unwrap(),
             SpaceEvent::SpaceRemoved { id: "s1".into() }

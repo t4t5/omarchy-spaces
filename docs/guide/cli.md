@@ -108,7 +108,7 @@ A terminal that Spaces opens has `SPACE_ID` set to its space, for when there's n
 `space ls --json` prints `{ version, monitors, spaces }`:
 
 - `monitors` lists each monitor and the space it shows (`{ name, space }`), or `null` when Hyprland can't be reached.
-- A space has its `tabs`, each with its `id`, for commands, and its `slot`, the number it shows on its `monitor` (`null` for none). It has its `meta` and its `windows` (`{ address, tab, class, title, session }`, or `null` when Hyprland can't be reached) alongside `terminals`.
+- A space has its `tabs`, each with its `id`, for commands, and its `slot`, the number it shows on its `monitor` (`null` for none). It has its `meta` and its `windows` (`{ address, tab, class, session }`, or `null` when Hyprland can't be reached; use `space window ls --json` for live window titles) alongside `terminals`.
 - A terminal's `tab` is its tab's id. Windows that report a companion session also include `session` (`{ provider, token }`).
 - `status` is `working`, `waiting` or `null`. Only `space watch`, which follows agents, can tell that one is done, so `space events` says so but `space ls` can't.
 - `version` goes up only when a change would break a script. New fields can come without.
