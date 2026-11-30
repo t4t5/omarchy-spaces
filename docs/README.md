@@ -18,5 +18,6 @@ How to use Spaces.
 How Spaces is made, and how to work on it.
 
 - [Architecture](internals/architecture.md): the parts and how they fit together
+- [Session companions](internals/session-providers.md): integrating remote or multiplexed terminals via `--exec`, `--beside`, `attached/<pid>.json`, `restore` argv, and `space events`
 - [Development](internals/development.md): running, testing and changing Spaces
 - [Releasing](internals/releasing.md): how a version gets out

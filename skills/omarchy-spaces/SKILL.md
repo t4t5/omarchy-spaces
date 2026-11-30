@@ -101,9 +101,9 @@ A command given no space or tab acts on the one it's run from (the window it run
 ```bash
 space ls --json                 # spaces, tabs, data and agent status
 space current [--json]          # the space and tab a command run here acts on
-space new [dir] --silent --json [-- <cmd...>] # open a space without going there; prints its id; optionally runs a command
-space tab new --silent --json [-- <cmd...>]   # the same for a tab; -s <space> for another space
-space terminal [-s <space>] [-- <cmd...>]     # open a terminal in a space's folder, optionally running a command
+space new [dir] --silent --json [--exec] [-- <cmd...>] # open a space without going there; prints its id; optionally runs a command
+space tab new --silent --json [--exec] [-- <cmd...>]   # the same for a tab; -s <space> for another space
+space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>] # open a terminal in a space's folder or beside a window
 space go <space>                # go to a space
 space go --nth <n>              # the space n places down the sidebar, home being 0
 space rename [space] <name>     # "" for its folder's name

@@ -163,6 +163,9 @@ impl Live {
         for list in self.terminals.values() {
             for t in list {
                 by_shell_pid.insert(t.shell.pid, t.address.clone());
+                if let Some(inner) = t.shell.inner_pid {
+                    by_shell_pid.insert(inner, t.address.clone());
+                }
             }
         }
         let mut by_client_pid: HashMap<u32, String> = HashMap::new();
@@ -575,6 +578,8 @@ pub struct TerminalRow {
     pub label: String,
     /// What the agent in it is doing, if one reports it and isn't idle.
     pub status: Option<Status>,
+    /// The opaque session handle reported by this terminal, if attached.
+    pub session: Option<space_session::Handle>,
 }
 
 impl TerminalRow {
@@ -586,6 +591,7 @@ impl TerminalRow {
             program: t.shell.program.clone(),
             label: t.shell.label(),
             status: live.statuses.get(&t.address).copied(),
+            session: t.shell.session.clone(),
         }
     }
 }
@@ -604,13 +610,20 @@ fn describe(
         .as_ref()
         .and_then(|anchor| terminals.iter().find(|t| &t.address == anchor))
         .or_else(|| terminals.first());
-    if let Some(terminal) = followed {
+    let folder = if let Some(terminal) = followed {
         entry.anchor = Some(terminal.address.clone());
         entry.folder = Some(terminal.shell.folder.clone());
+        Some(
+            terminal
+                .shell
+                .checkout
+                .clone()
+                .unwrap_or_else(|| terminal.shell.folder.checkout()),
+        )
     } else {
         entry.anchor = None;
-    }
-    let folder = entry.folder.as_ref().map(Folder::checkout);
+        entry.folder.as_ref().map(Folder::checkout)
+    };
     let label = match (&entry.name, &folder) {
         (Some(name), _) => name.clone(),
         (None, Some(folder)) => folder.name(),
@@ -804,6 +817,7 @@ pub(crate) fn here_folder(hypr: &Hypr) -> Result<PathBuf> {
     if let Some(address) = hypr.active_window_address()?
         && let Some(place) = terminal::places(&hypr.clients()?).get(&address)
         && let Some(folder) = terminal::shell_folder(*place)
+        && folder.path().is_dir()
     {
         return Ok(folder.path().to_path_buf());
     }
@@ -866,10 +880,14 @@ mod tests {
             pid,
             shell: terminal::Shell {
                 pid: 1,
+                inner_pid: None,
+                session: None,
                 folder: Folder::here(cwd),
+                checkout: None,
                 program: None,
                 agent: None,
                 conversation: None,
+                restore: None,
             },
         }
     }
@@ -923,6 +941,22 @@ mod tests {
         // A name you give wins over the folder.
         entry.name = Some("Japanese".into());
         assert_eq!(describe("s1", &mut entry, &terminals).0, "Japanese");
+
+        // A self-reported checkout root names a remote space without probing local `.git`.
+        let mut remote_entry = spaces::Entry::default();
+        let mut remote = terminal("0xr", 1, 30, "/srv/remote-api/src");
+        remote.shell.session = Some(space_session::Handle {
+            provider: "rex".into(),
+            token: "hal-1:t1".into(),
+        });
+        remote.shell.checkout = Some(Folder::here("/srv/remote-api"));
+        let (label, folder) = describe("s2", &mut remote_entry, &[remote]);
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here("/srv/remote-api")));
+        assert_eq!(
+            remote_entry.folder,
+            Some(Folder::here("/srv/remote-api/src"))
+        );
     }
 
     fn row(id: &str, label: &str) -> Row {

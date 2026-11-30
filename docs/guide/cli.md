@@ -21,7 +21,7 @@ A space left out is the one the command is run from (see [Where a command acts](
 
 `space go` takes `--no-warp` to leave the pointer where it is, rather than move it to the window you land on, as Omarchy has Hyprland do. The sidebar uses it so clicking from space to space doesn't take the pointer away.
 
-`space new` takes `--name <name>` to name the space right away, `--silent` to open it without going there, `--json` to print its id, and `-- <cmd...>` to run a command in its terminal (returning to your shell when it exits).
+`space new` takes `--name <name>` to name the space right away, `--silent` to open it without going there, `--json` to print its id, and `-- <cmd...>` to run a command in its terminal (returning to your shell when it exits, or closing the terminal on exit when `--exec` is also set).
 
 ## Tabs
 
@@ -38,7 +38,7 @@ space tab send [tab] <space|next|prev>  # a tab to another space
 
 A tab left out is the one the command is run from.
 
-`space tab new` takes `-s <space>` to open it in another space, `--dir <dir>` to open its terminal there, and `--name`, `--silent`, `--json` and `-- <cmd...>` as `space new` does.
+`space tab new` takes `-s <space>` to open it in another space, `--dir <dir>` to open its terminal there, and `--name`, `--silent`, `--json`, `--exec` and `-- <cmd...>` as `space new` does.
 
 `space tab go` takes `--no-warp` as `space go` does, which the bar uses when clicking tabs.
 
@@ -51,7 +51,7 @@ space window send <space|next|prev> [--silent] [--window <address>]  # the windo
 space window tab <n> [--silent] [--window <address>]                 # the window to tab n of its space on this monitor
 ```
 
-`ls` lists every window across spaces (`home` included), ordered by space, tab and address; windows on special workspaces aren't listed. `--json` prints `{ version, windows }`, each with its `address`, `space` (the id), `space_label`, `tab` (the id, or `null` on a workspace without a number), `slot` (the tab number shown on its monitor, or `null`), `monitor` (or `null`), `class` (the app), `title` and `focused`. `go` takes you to the window at the address, on the tab it is on and not the one you last left its space on, whichever monitor that is; going back to the space then lands on that tab. The rest take the focused window. `--window` names another, by the address `hyprctl clients` shows, so a script can say which window it means when focus may move before the command runs. The window's own space and tab are then where it moves from and what "the tab you left it on" means; `next` and `prev` still count from the space you are on. If the window is gone, nothing happens.
+`ls` lists every window across spaces (`home` included), ordered by space, tab and address; windows on special workspaces aren't listed. `--json` prints `{ version, windows }`, each with its `address`, `space` (the id), `space_label`, `tab` (the id, or `null` on a workspace without a number), `slot` (the tab number shown on its monitor, or `null`), `monitor` (or `null`), `class` (the app), `title`, `focused`, and, for attached companion terminals, `session` (`{ provider, token }`). `go` takes you to the window at the address, on the tab it is on and not the one you last left its space on, whichever monitor that is; going back to the space then lands on that tab. The rest take the focused window. `--window` names another, by the address `hyprctl clients` shows, so a script can say which window it means when focus may move before the command runs. The window's own space and tab are then where it moves from and what "the tab you left it on" means; `next` and `prev` still count from the space you are on. If the window is gone, nothing happens.
 
 Together, `ls --json` and `go` make a window finder: [`examples/space-find-window`](../../examples/space-find-window) lists every window in Omarchy's menu and goes to the one you pick.
 
@@ -85,7 +85,7 @@ space ls [--json]            # list spaces with window counts; --json, for scrip
 space events                 # a line of JSON each time something changes, for scripts
 space restore                # open the spaces from before the last restart again
 space restore <file>         # or those of an earlier session
-space terminal [-s <space>] [-- <cmd...>]  # a terminal in the folder you are in, or a space's; optionally runs a command
+space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>]  # a terminal in the folder you are in, a space's, or beside a window; optionally runs a command
 space watch [--sounds]       # what the plugin runs, and for it alone; --sounds also rings for agents
 ```
 
@@ -109,7 +109,7 @@ A terminal that Spaces opens has `SPACE_ID` set to its space, for when there's n
 
 - `monitors` lists each monitor and the space it shows (`{ name, space }`), or `null` when Hyprland can't be reached.
 - A space has its `tabs`, each with its `id`, for commands, and its `slot`, the number it shows on its `monitor` (`null` for none). It has its `meta` too.
-- A terminal's `tab` is its tab's id.
+- A terminal's `tab` is its tab's id. Attached companion terminals also include `session` (`{ provider, token }`).
 - `status` is `working`, `waiting` or `null`. Only `space watch`, which follows agents, can tell that one is done, so `space events` says so but `space ls` can't.
 - `version` goes up only when a change would break a script. New fields can come without.
 
@@ -121,7 +121,7 @@ Pass a tab's id as it is rather than reading or making one up: what it's made of
 
 - `space.created`, `space.removed`
 - `space.focused`: you went to another space
-- `space.changed`, with what did, as `changed`: its `meta` or its `status`, say
+- `space.changed`, with what did, as `changed`: its `meta`, its `status`, or its `terminals`, say
 - `tab.created`, `tab.removed`, `tab.changed`
 - `status.changed`: an agent in a terminal is working, waiting or done, or no longer
 

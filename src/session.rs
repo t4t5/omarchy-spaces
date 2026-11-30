@@ -127,7 +127,8 @@ pub enum WindowKind {
     Browser(Browser),
 }
 
-/// A terminal window's folder and any agent conversation in it.
+/// A terminal window's folder, any agent conversation in it, and any
+/// self-declared restore command.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Terminal {
     #[serde(flatten)]
@@ -135,6 +136,9 @@ pub struct Terminal {
     /// The agent's conversation in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
+    /// Self-declared argv to run under `space shell --exec` on `space restore`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<Vec<String>>,
 }
 
 impl Window {
@@ -166,7 +170,8 @@ impl Session {
         })
     }
 
-    /// What can go away: its windows, and the conversations in them.
+    /// What can go away: its windows, and the conversations or restore commands
+    /// in them.
     fn parts(&self) -> HashSet<String> {
         self.spaces
             .iter()
@@ -176,7 +181,11 @@ impl Session {
                     .terminal()
                     .and_then(|t| t.conversation.as_ref())
                     .map(|c| format!("{} {}", w.address, c.agent));
-                [Some(w.address.clone()), talk]
+                let restore = w
+                    .terminal()
+                    .and_then(|t| t.restore.as_ref())
+                    .map(|_| format!("{} restore", w.address));
+                [Some(w.address.clone()), talk, restore]
             })
             .flatten()
             .collect()
@@ -528,6 +537,7 @@ mod tests {
                         kind: WindowKind::Terminal(Terminal {
                             folder: Some(Folder::here(folder)),
                             conversation: None,
+                            restore: None,
                         }),
                         address: format!("0x{folder}"),
                         floating: None,
@@ -592,6 +602,7 @@ mod tests {
             now.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
                 folder: Some(Folder::here(format!("/x/{}", secs / 2))),
                 conversation: None,
+                restore: None,
             });
             saver.update(now, at(secs)).unwrap();
         }
@@ -614,6 +625,7 @@ mod tests {
                 id: "id".into(),
                 folder: "/x".into(),
             }),
+            restore: None,
         });
         saver.update(talking.clone(), at(0)).unwrap();
         saver.update(talking.clone(), at(1)).unwrap();
@@ -670,6 +682,15 @@ mod tests {
             {"tab":1,"terminal":{"folder":"/x"},"address":"0x/x"}]}]}"#;
         fs::write(&path, saved).unwrap();
         assert_eq!(read(&path).unwrap(), Some(session("a", &["/x"])));
+
+        let mut with_restore = session("a", &["/srv/app"]);
+        with_restore.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
+            folder: Some(Folder::here("/srv/app")),
+            conversation: None,
+            restore: Some(vec!["space-rex".into(), "attach".into(), "tok-1".into()]),
+        });
+        write(&path, &with_restore).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(with_restore));
     }
 
     #[test]

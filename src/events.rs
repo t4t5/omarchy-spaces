@@ -505,6 +505,9 @@ fn space_changed_fields(prev: &Space, next: &Space) -> Vec<&'static str> {
     if prev.left_at != next.left_at {
         changed.push("left_at");
     }
+    if prev.terminals != next.terminals {
+        changed.push("terminals");
+    }
     changed
 }
 
@@ -635,6 +638,7 @@ mod tests {
             program: Some("claude".into()),
             label: "claude".into(),
             status,
+            session: None,
         }
     }
 
@@ -716,7 +720,7 @@ mod tests {
         let Payload::SpaceChanged { changed, .. } = &events[0] else {
             panic!("expected space.changed");
         };
-        assert_eq!(changed, &["meta", "status"]);
+        assert_eq!(changed, &["meta", "status", "terminals"]);
 
         let Payload::StatusChanged {
             status, previous, ..
@@ -725,6 +729,30 @@ mod tests {
             panic!("expected status.changed");
         };
         assert_eq!((*previous, *status), (None, Some(Status::Waiting)));
+    }
+
+    #[test]
+    fn emits_terminals_changed_when_session_changes() {
+        let before = state("s1", "s1:1", vec![space("s1", "app", true)]);
+        let mut s1 = space("s1", "app", true);
+        s1.terminals[0].session = Some(space_session::Handle {
+            provider: "rex".into(),
+            token: "t1".into(),
+        });
+        let after = state("s1", "s1:1", vec![s1]);
+        let events = diff(&before, &after);
+        assert_eq!(events.len(), 1);
+        let Payload::SpaceChanged { changed, space } = &events[0] else {
+            panic!("expected space.changed");
+        };
+        assert_eq!(changed, &["terminals"]);
+        assert_eq!(
+            space.terminals[0]
+                .session
+                .as_ref()
+                .map(|h| h.token.as_str()),
+            Some("t1")
+        );
     }
 
     #[test]

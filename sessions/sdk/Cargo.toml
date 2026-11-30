@@ -1,0 +1,17 @@
+[package]
+name = "space-session"
+version = "0.3.1"
+edition = "2024"
+description = "Shared attached-state and TTY/runtime helpers for Omarchy Spaces companions"
+license = "MIT"
+repository = "https://github.com/t4t5/omarchy-spaces"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+libc = "0.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.27.0"

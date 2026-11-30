@@ -31,6 +31,12 @@ pub fn resuming_terminal() -> String {
     terminal_running(Some(&space_shell()))
 }
 
+/// The same, running `space shell --exec` so the terminal exits cleanly when
+/// its command finishes instead of dropping into `$SHELL`.
+pub fn exec_terminal() -> String {
+    terminal_running(Some(&format!("{} --exec", space_shell())))
+}
+
 fn terminal_running(program: Option<&str>) -> String {
     let ghostty = prefers_ghostty(&paths::config_dir()) && on_path("ghostty");
     omarchy_terminal(ghostty, program)

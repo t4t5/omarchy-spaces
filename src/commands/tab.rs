@@ -48,6 +48,7 @@ pub struct NewTabOptions {
     pub name: Option<String>,
     pub silent: bool,
     pub json: bool,
+    pub exec: bool,
     pub command: Vec<String>,
 }
 
@@ -72,6 +73,9 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
         Some(dir) => Some(resolve_dir(dir)?),
         None => None,
     };
+    if opts.exec && opts.command.is_empty() {
+        bail!("--exec requires a command after --");
+    }
     if !opts.command.is_empty() {
         crate::shell::encode_run(&opts.command)?;
     }
@@ -107,14 +111,21 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
                 None => live::here_folder(&hypr)?,
             };
             let env = [(context::SPACE_ID_ENV, HOME)];
-            let window =
-                open_terminal_then(&hypr, &dir, &key.to_string(), &env, &opts.command, || {
+            let window = open_terminal_then(
+                &hypr,
+                &dir,
+                &key.to_string(),
+                &env,
+                &opts.command,
+                opts.exec,
+                || {
                     if opts.silent {
                         Ok(())
                     } else {
                         focus(&hypr, HOME, key)
                     }
-                })?;
+                },
+            )?;
             (Some(dir), window)
         } else {
             if here.key() != Some(key) {
@@ -185,17 +196,25 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
     })?;
     let workspace = name::workspace_name(&space, key);
     let env = [(context::SPACE_ID_ENV, space.as_str())];
-    let window = open_terminal_then(&hypr, &dir, &workspace, &env, &opts.command, || {
-        if opts.silent {
-            return Ok(());
-        }
-        if here.space() != space
-            && let Some(left_at) = here.key()
-        {
-            remember(here.space(), left_at);
-        }
-        focus(&hypr, &space, key)
-    })?;
+    let window = open_terminal_then(
+        &hypr,
+        &dir,
+        &workspace,
+        &env,
+        &opts.command,
+        opts.exec,
+        || {
+            if opts.silent {
+                return Ok(());
+            }
+            if here.space() != space
+                && let Some(left_at) = here.key()
+            {
+                remember(here.space(), left_at);
+            }
+            focus(&hypr, &space, key)
+        },
+    )?;
     if !opts.silent {
         remember(&space, key);
     }

@@ -31,7 +31,12 @@ enum Cmd {
         /// Print the created space as JSON.
         #[arg(long)]
         json: bool,
-        /// Run a command in the new terminal (returns to your shell when it exits).
+        /// Exit the terminal when the command finishes instead of dropping
+        /// into your shell (requires `-- <CMD>`).
+        #[arg(long)]
+        exec: bool,
+        /// Run a command in the new terminal (returns to your shell when it
+        /// exits unless `--exec` is set).
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
     },
@@ -114,9 +119,24 @@ enum Cmd {
     /// Open a terminal in the folder you are in, or the target space's.
     Terminal {
         /// Open in this space's folder (defaults to caller's or active space).
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with = "beside")]
         space: Option<String>,
-        /// Run a command in the new terminal (returns to your shell when it exits).
+        /// Open beside this window (as `hyprctl clients` shows it), splitting
+        /// its tab.
+        #[arg(long, value_name = "WINDOW", value_parser = window_address, conflicts_with = "space")]
+        beside: Option<String>,
+        /// Open the terminal in the background without switching focus to it.
+        #[arg(long)]
+        silent: bool,
+        /// Print the opened terminal as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Exit the terminal when the command finishes instead of dropping
+        /// into your shell (requires `-- <CMD>`).
+        #[arg(long)]
+        exec: bool,
+        /// Run a command in the new terminal (returns to your shell when it
+        /// exits unless `--exec` is set).
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
     },
@@ -140,7 +160,12 @@ enum Cmd {
     /// Run as the program of a terminal that's restored: your own shell, in
     /// the conversation that was in it.
     #[command(hide = true)]
-    Shell,
+    Shell {
+        /// Run `SPACES_RUN` directly inside the PTY proxy and exit when it
+        /// finishes instead of dropping into `$SHELL`.
+        #[arg(long)]
+        exec: bool,
+    },
     /// Run by Hyprland as a workspace comes or goes: number each space's tabs
     /// 1, 2, 3, ... again, closing the gap one that ended left.
     #[command(hide = true)]
@@ -235,7 +260,12 @@ enum TabCmd {
         /// Print the created tab as JSON.
         #[arg(long)]
         json: bool,
-        /// Run a command in the new terminal (returns to your shell when it exits).
+        /// Exit the terminal when the command finishes instead of dropping
+        /// into your shell (requires `-- <CMD>`).
+        #[arg(long)]
+        exec: bool,
+        /// Run a command in the new terminal (returns to your shell when it
+        /// exits unless `--exec` is set).
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
     },
@@ -364,6 +394,7 @@ fn run_tab(command: TabCmd) -> anyhow::Result<()> {
             name,
             silent,
             json,
+            exec,
             command,
         } => commands::new_tab_cmd(commands::NewTabOptions {
             space,
@@ -371,6 +402,7 @@ fn run_tab(command: TabCmd) -> anyhow::Result<()> {
             name,
             silent,
             json,
+            exec,
             command,
         }),
         TabCmd::Go { tab, no_warp } => match name::parse_slot(&tab) {
@@ -408,7 +440,7 @@ fn main() -> ExitCode {
             | Cmd::Meta(MetaCmd::Get { .. })
             | Cmd::Status(..)
             | Cmd::Watch { .. }
-            | Cmd::Shell
+            | Cmd::Shell { .. }
             | Cmd::Renumber
     ) && !std::io::stderr().is_terminal();
 
@@ -418,12 +450,14 @@ fn main() -> ExitCode {
             name,
             silent,
             json,
+            exec,
             command,
         } => commands::new(commands::NewOptions {
             dir,
             name,
             silent,
             json,
+            exec,
             command,
         }),
         Cmd::Current { json } => commands::current(json),
@@ -466,10 +500,24 @@ fn main() -> ExitCode {
         Cmd::Reorder { space, position } => commands::reorder(space, position),
         Cmd::Close { space } => commands::close(space),
         Cmd::Restore { file, auto } => commands::restore(file, auto),
-        Cmd::Terminal { space, command } => commands::open_terminal(space, command),
+        Cmd::Terminal {
+            space,
+            beside,
+            silent,
+            json,
+            exec,
+            command,
+        } => commands::open_terminal(commands::TerminalOptions {
+            space,
+            beside,
+            silent,
+            json,
+            exec,
+            command,
+        }),
         Cmd::Events { types, no_snapshot } => events::events(types, no_snapshot),
         Cmd::Watch { sounds } => watch::watch(sounds),
-        Cmd::Shell => shell::shell(),
+        Cmd::Shell { exec } => shell::shell(exec),
         Cmd::Renumber => commands::renumber(),
         Cmd::Tab(command) => run_tab(command),
         Cmd::Window(WindowCmd::Ls { json }) => commands::list_windows(json),
