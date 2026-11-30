@@ -2,7 +2,7 @@
 //! saved session back up after a restart (`restore`).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
@@ -33,6 +33,49 @@ const RESTORE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a browser has to show its window: it may be starting.
 const BROWSER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Says a restore is running until dropped, by a file naming this process,
+/// for `space events`.
+struct Running(PathBuf);
+
+impl Running {
+    /// `None` when the file can't be written: the restore goes on without it.
+    fn mark(path: &Path) -> Option<Self> {
+        let pid = std::process::id();
+        let started = space_session::process_started(pid)?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).ok()?;
+        }
+        std::fs::write(path, format!("{pid} {started}\n")).ok()?;
+        Some(Self(path.to_path_buf()))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Whether a `space restore` is opening a saved session now.
+pub(crate) fn running() -> bool {
+    running_at(&paths::restoring_file())
+}
+
+/// Whether the file at `path` names a live process. One a restore that was
+/// killed left behind names a process that's gone, or a newer one with the
+/// same id, which started later.
+fn running_at(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut parts = text.split_whitespace();
+    let (Some(pid), Some(started)) = (parts.next().and_then(|p| p.parse().ok()), parts.next())
+    else {
+        return false;
+    };
+    space_session::process_started(pid).as_deref() == Some(started)
+}
 
 /// The browser's windows in sessions, latest first, by address.
 pub(crate) fn known_browsers(sessions: &[&Session]) -> HashMap<String, Browser> {
@@ -276,6 +319,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
         println!("Nothing to restore");
         return Ok(());
     };
+    let _running = Running::mark(&paths::restoring_file());
 
     let start = hypr.active_workspace()?;
     let mut opened: HashSet<String> = HashSet::new();
@@ -859,6 +903,24 @@ mod tests {
         let fallback = restored_command(&config, "s1", &empty, "tok-2");
         assert!(!fallback.contains("SPACES_RUN="), "{fallback}");
         assert!(!fallback.contains(" shell --exec"), "{fallback}");
+    }
+
+    #[test]
+    fn says_a_restore_is_running_while_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restoring");
+        assert!(!running_at(&path));
+        let running = Running::mark(&path).unwrap();
+        assert!(running_at(&path));
+        drop(running);
+        assert!(!running_at(&path), "the mark goes when the restore ends");
+
+        // One left by a restore that was killed doesn't count.
+        let pid = std::process::id();
+        std::fs::write(&path, format!("{pid} 1\n")).unwrap();
+        assert!(!running_at(&path), "same pid, other start time");
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(!running_at(&path));
     }
 
     #[test]

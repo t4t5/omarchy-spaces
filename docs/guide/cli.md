@@ -117,13 +117,14 @@ Pass a tab's id as it is rather than reading or making one up: what it's made of
 
 ## Events
 
-`space events` prints a line of JSON each time something changes. The first is a `snapshot` of it all: where you are, as `focused`, and the `spaces`, as `space ls --json` prints them. Each line after it is one change, by its `type`:
+`space events` prints a line of JSON each time something changes. The first is a `snapshot` of it all: where you are, as `focused`, whether `space restore` is opening a saved session, as `restoring` (so a script can wait for it before opening windows of its own), and the `spaces`, as `space ls --json` prints them. Each line after it is one change, by its `type`:
 
 - `space.created`, `space.removed`
 - `space.focused`: you went to another space
 - `space.changed`, with what did, as `changed`: its `meta`, its `status`, or its `terminals`, say
 - `tab.created`, `tab.removed`, `tab.changed`
 - `status.changed`: an agent in a terminal is working, waiting or done, or no longer
+- `restore.started`, `restore.finished`: `space restore` began opening a saved session, or is done, after the changes for the windows it opened
 
 `--type status.changed,space.focused` prints only those, and `--no-snapshot` leaves the snapshot out.
 

@@ -1593,6 +1593,13 @@ fn restore_opens_the_last_sessions_spaces_once() {
         env.hypr.lock().unwrap().windows,
         ["s1:1", "s2:1", "s2:2", "s3:3"]
     );
+    // Once it's done, it no longer says it's restoring.
+    assert!(
+        !env.root
+            .path()
+            .join("run/omarchy-spaces/restoring")
+            .exists()
+    );
     let mail = mail.display().to_string();
     assert_eq!(
         env.launched(3),

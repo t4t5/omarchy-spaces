@@ -73,6 +73,7 @@ Companions subscribe to `space events` to observe live state over a single persi
 
 - `space.changed` includes `"terminals"` in `changed` whenever a space's terminals appear, disappear, change `session`, or move—even when the total window count stays the same.
 - Combined with `space.created`, `space.removed`, `space.changed` (`label`, `meta`), and `tab.changed`, a companion can reconcile remote sessions, mirror renames, or adopt panes created on another device using `space tab new --silent --exec` and `space terminal --beside <addr> --silent --exec`.
+- Wait for a restore before adopting panes. While `space restore` runs, the panes its saved `restore` commands are reattaching aren't on screen yet, so a companion that adopts them then opens each a second time. When the `space events` snapshot says `"restoring": true`, hold off until `restore.finished`. This only covers a restore that has started: a companion started at login, before the plugin runs `space restore --auto`, sees `false`.
 - Store companion-specific links (such as a remote session id) on a space with `space meta set <key> <value>`; Spaces persists `meta` across restarts and exposes it in `space ls --json`, `space events`, and sidebar QML widgets.
 
 ## Rust helper crate (`sessions/sdk`)
