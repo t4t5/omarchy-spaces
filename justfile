@@ -6,6 +6,9 @@ default:
 install:
     cargo install --path .
 
+install-rex:
+    cargo install --path sessions/rex
+
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:
     # Not into one that `omarchy plugin add` put there.

@@ -1,0 +1,1139 @@
+//! `space-rex daemon`: event-driven reconciler between `space events` and a
+//! Rex server's control WebSocket.
+//!
+//! Supervised outside Spaces (e.g. `systemd --user` `space-rex.service` tied
+//! to `graphical-session.target`).
+//!
+//! Responsibilities:
+//! - **Rex -> Spaces (silent adoption):** adopts live Rex blocks created
+//!   elsewhere (such as Rex for iOS) once `space events` reports
+//!   `restoring: false`, grouping blocks of the same Rex session into one
+//!   space and blocks of the same Rex window onto one tab via `--beside`.
+//! - **Spaces -> Rex (label sync):** mirrors space label changes to the
+//!   linked Rex session (`session.set_label`).
+//! - **Spaces -> Rex (move sync):** transfers a Rex window when its Spaces
+//!   window moves to another space (`session.transfer_window`).
+//! - **Spaces -> Rex (delayed close):** when a previously attached Rex block
+//!   disappears from Spaces, waits `close_grace`, verifies Hyprland is still
+//!   running and the machine isn't shutting down, then closes the block on Rex
+//!   (and destroys the session if empty).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use space_session::{hyprland_alive, shutting_down};
+
+use crate::attach::restore_argv;
+use crate::client::{self, LiveBlock, RexEvent};
+use crate::pending::{self, PENDING_TTL};
+use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
+
+const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
+const MOVE_SETTLE: Duration = Duration::from_millis(250);
+const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
+const RECONNECT_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(15);
+const TICK_MAX: Duration = Duration::from_millis(500);
+
+pub struct DaemonOptions {
+    pub socket: PathBuf,
+    pub explicit_socket: Option<PathBuf>,
+    pub close_grace: Duration,
+    pub adopt: bool,
+    pub close_on_missing: bool,
+}
+
+impl DaemonOptions {
+    pub fn new(socket: PathBuf, explicit_socket: Option<PathBuf>) -> Self {
+        let close_grace = std::env::var("SPACE_REX_CLOSE_GRACE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(DEFAULT_CLOSE_GRACE);
+        Self {
+            socket,
+            explicit_socket,
+            close_grace,
+            adopt: true,
+            close_on_missing: true,
+        }
+    }
+}
+
+enum DaemonMsg {
+    Space(SpaceEvent),
+    Rex(RexEvent),
+    RexDisconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AttachedWindow {
+    space_id: String,
+    address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    AdoptNewSpace {
+        block: LiveBlock,
+    },
+    AdoptNewTab {
+        space_id: String,
+        block: LiveBlock,
+    },
+    AdoptBeside {
+        space_id: String,
+        beside_window: String,
+        block: LiveBlock,
+    },
+    SetMeta {
+        space_id: String,
+        session_id: String,
+    },
+    SyncLabel {
+        session_id: String,
+        label: String,
+    },
+    TransferBlock {
+        block_id: String,
+        dest_space_id: String,
+        dest_session_id: Option<String>,
+        dest_label: String,
+    },
+    CloseBlock {
+        block_id: String,
+        session_hint: Option<String>,
+    },
+}
+
+/// Pure reconciliation state machine driving `space-rex daemon`.
+struct Reconciler {
+    adopt_enabled: bool,
+    close_enabled: bool,
+    close_grace: Duration,
+    move_settle: Duration,
+
+    spaces_ready: bool,
+    rex_ready: bool,
+    restoring: bool,
+
+    /// Live Spaces snapshot by `space_id`.
+    spaces: BTreeMap<String, SpaceInfo>,
+    /// Currently attached Rex blocks in Spaces (`block_id -> AttachedWindow`).
+    attached: HashMap<String, AttachedWindow>,
+    /// Live Rex blocks announced by Rex (`block_id -> LiveBlock`).
+    rex_blocks: HashMap<String, LiveBlock>,
+
+    /// Blocks we adopted recently whose windows haven't shown up in
+    /// `space events` yet (`block_id -> deadline`).
+    adopting: HashMap<String, Instant>,
+    /// Session -> space mapping cached immediately after adopting a new space.
+    adopted_sessions: HashMap<String, String>,
+    /// `(session_id, window_id)` -> Hyprland window address cached immediately
+    /// after adopting the first block of a multi-pane Rex window.
+    adopted_windows: HashMap<(String, String), String>,
+
+    /// Blocks that disappeared from Spaces and are waiting out `close_grace`.
+    closing: HashMap<String, Instant>,
+    /// Blocks we just asked Rex to close, suppressed from re-adoption until
+    /// Rex confirms `RexEvent::Down` (or the TTL expires).
+    closed_in_flight: HashMap<String, Instant>,
+    /// Blocks that moved to a different Spaces space and are waiting out
+    /// `move_settle` (`block_id -> (dest_space_id, deadline)`).
+    pending_moves: HashMap<String, (String, Instant)>,
+    /// Last label pushed to each Rex session so we don't repeat unchanged syncs.
+    synced_labels: HashMap<String, String>,
+    /// Rex sessions whose `rex.session` meta we already asked Spaces to set.
+    meta_pushed: HashMap<String, String>,
+}
+
+impl Reconciler {
+    fn new(adopt_enabled: bool, close_enabled: bool, close_grace: Duration) -> Self {
+        Self {
+            adopt_enabled,
+            close_enabled,
+            close_grace,
+            move_settle: MOVE_SETTLE,
+            spaces_ready: false,
+            rex_ready: false,
+            restoring: false,
+            spaces: BTreeMap::new(),
+            attached: HashMap::new(),
+            rex_blocks: HashMap::new(),
+            adopting: HashMap::new(),
+            adopted_sessions: HashMap::new(),
+            adopted_windows: HashMap::new(),
+            closing: HashMap::new(),
+            closed_in_flight: HashMap::new(),
+            pending_moves: HashMap::new(),
+            synced_labels: HashMap::new(),
+            meta_pushed: HashMap::new(),
+        }
+    }
+
+    fn on_space_event(&mut self, event: SpaceEvent, now: Instant) {
+        match event {
+            SpaceEvent::Snapshot { restoring, spaces } => {
+                let prev_attached = std::mem::take(&mut self.attached);
+                self.spaces.clear();
+                for space in spaces {
+                    self.index_space(space);
+                }
+                self.restoring = restoring;
+                if self.spaces_ready {
+                    self.diff_attached(&prev_attached, now);
+                }
+                self.spaces_ready = true;
+            }
+            SpaceEvent::SpaceCreated(space) => {
+                let prev_attached = self.attached.clone();
+                self.index_space(space);
+                if self.spaces_ready {
+                    self.diff_attached(&prev_attached, now);
+                }
+            }
+            SpaceEvent::SpaceRemoved { id } => {
+                let prev_attached = self.attached.clone();
+                self.spaces.remove(&id);
+                self.rebuild_attached();
+                self.adopted_sessions.retain(|_, sid| sid != &id);
+                self.meta_pushed.remove(&id);
+                if self.spaces_ready {
+                    self.diff_attached(&prev_attached, now);
+                }
+            }
+            SpaceEvent::SpaceChanged { space, .. } => {
+                let prev_attached = self.attached.clone();
+                self.index_space(space);
+                if self.spaces_ready {
+                    self.diff_attached(&prev_attached, now);
+                }
+            }
+            SpaceEvent::RestoreStarted => {
+                self.restoring = true;
+                self.closing.clear();
+                self.pending_moves.clear();
+            }
+            SpaceEvent::RestoreFinished => {
+                self.restoring = false;
+            }
+            SpaceEvent::Other => {}
+        }
+    }
+
+    fn on_rex_event(&mut self, event: RexEvent) {
+        match event {
+            RexEvent::Up(block) => {
+                self.rex_blocks.insert(block.block_id.clone(), block);
+            }
+            RexEvent::Down { block_id } => {
+                self.rex_blocks.remove(&block_id);
+                self.adopting.remove(&block_id);
+                self.closing.remove(&block_id);
+                self.closed_in_flight.remove(&block_id);
+                self.pending_moves.remove(&block_id);
+            }
+            RexEvent::SessionLabelChanged { session_id, label } => {
+                for block in self.rex_blocks.values_mut() {
+                    if block.session_id == session_id {
+                        block.session_label = label.clone();
+                    }
+                }
+                if let Some(label) = label {
+                    self.synced_labels.insert(session_id, label);
+                } else {
+                    self.synced_labels.remove(&session_id);
+                }
+            }
+            RexEvent::Ready => {
+                self.rex_ready = true;
+            }
+        }
+    }
+
+    fn on_rex_disconnected(&mut self) {
+        self.rex_ready = false;
+        self.rex_blocks.clear();
+        self.closing.clear();
+        self.closed_in_flight.clear();
+        self.pending_moves.clear();
+    }
+
+    fn index_space(&mut self, space: SpaceInfo) {
+        if let Some(rex_sid) = space.rex_session() {
+            self.adopted_sessions
+                .insert(rex_sid.to_string(), space.id.clone());
+            self.meta_pushed
+                .insert(space.id.clone(), rex_sid.to_string());
+        }
+        self.spaces.insert(space.id.clone(), space);
+        self.rebuild_attached();
+    }
+
+    fn rebuild_attached(&mut self) {
+        self.attached.clear();
+        for space in self.spaces.values() {
+            for term in &space.terminals {
+                if let Some(sess) = &term.session
+                    && sess.provider == "rex"
+                {
+                    self.adopting.remove(&sess.token);
+                    self.closing.remove(&sess.token);
+                    self.closed_in_flight.remove(&sess.token);
+                    self.attached.insert(
+                        sess.token.clone(),
+                        AttachedWindow {
+                            space_id: space.id.clone(),
+                            address: term.address.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn diff_attached(&mut self, prev: &HashMap<String, AttachedWindow>, now: Instant) {
+        if self.restoring {
+            return;
+        }
+        for (block_id, before) in prev {
+            match self.attached.get(block_id) {
+                None => {
+                    if self.close_enabled && self.rex_blocks.contains_key(block_id) {
+                        self.closing
+                            .entry(block_id.clone())
+                            .or_insert_with(|| now + self.close_grace);
+                    }
+                    self.pending_moves.remove(block_id);
+                }
+                Some(after) if after.space_id != before.space_id => {
+                    self.pending_moves.insert(
+                        block_id.clone(),
+                        (after.space_id.clone(), now + self.move_settle),
+                    );
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Computes all actions ready to execute at `now`.
+    fn plan(&mut self, now: Instant, pending_dir: &Path, desktop_healthy: bool) -> Vec<Action> {
+        self.adopting.retain(|_, deadline| *deadline > now);
+        self.closed_in_flight.retain(|_, deadline| *deadline > now);
+        if !self.spaces_ready || !self.rex_ready || self.restoring {
+            return Vec::new();
+        }
+
+        let mut actions = Vec::new();
+
+        // 1. Heal missing `rex.session` metadata on spaces holding attached Rex
+        //    blocks (when that Rex session isn't already linked elsewhere).
+        let claimed_sessions: HashSet<&str> = self
+            .spaces
+            .values()
+            .filter_map(SpaceInfo::rex_session)
+            .collect();
+        let mut to_link: Vec<(String, String)> = Vec::new();
+        for (block_id, att) in &self.attached {
+            let Some(rex) = self.rex_blocks.get(block_id) else {
+                continue;
+            };
+            let Some(space) = self.spaces.get(&att.space_id) else {
+                continue;
+            };
+            if space.rex_session().is_none()
+                && !claimed_sessions.contains(rex.session_id.as_str())
+                && self.meta_pushed.get(&space.id).map(String::as_str)
+                    != Some(rex.session_id.as_str())
+            {
+                to_link.push((space.id.clone(), rex.session_id.clone()));
+            }
+        }
+        to_link.sort();
+        to_link.dedup_by(|a, b| a.0 == b.0);
+        for (space_id, session_id) in to_link {
+            self.meta_pushed
+                .insert(space_id.clone(), session_id.clone());
+            self.adopted_sessions
+                .insert(session_id.clone(), space_id.clone());
+            actions.push(Action::SetMeta {
+                space_id,
+                session_id,
+            });
+        }
+
+        // 2. Outbound label sync (Spaces -> Rex).
+        for space in self.spaces.values() {
+            if space.id == "home" || space.label.is_empty() {
+                continue;
+            }
+            let Some(session_id) = space
+                .rex_session()
+                .or_else(|| self.meta_pushed.get(&space.id).map(String::as_str))
+            else {
+                continue;
+            };
+            let has_live_session = self.rex_blocks.values().any(|b| b.session_id == session_id);
+            if !has_live_session {
+                continue;
+            }
+            let current_rex_label = self
+                .rex_blocks
+                .values()
+                .find(|b| b.session_id == session_id)
+                .and_then(|b| b.session_label.as_deref());
+            if current_rex_label != Some(space.label.as_str())
+                && self.synced_labels.get(session_id).map(String::as_str)
+                    != Some(space.label.as_str())
+            {
+                self.synced_labels
+                    .insert(session_id.to_string(), space.label.clone());
+                actions.push(Action::SyncLabel {
+                    session_id: session_id.to_string(),
+                    label: space.label.clone(),
+                });
+            }
+        }
+
+        // 3. Outbound cross-space moves (Spaces -> Rex `session.transfer_window`).
+        let ready_moves: Vec<(String, String)> = self
+            .pending_moves
+            .iter()
+            .filter(|(_, (_, deadline))| *deadline <= now)
+            .map(|(bid, (dest, _))| (bid.clone(), dest.clone()))
+            .collect();
+        for (block_id, dest_space_id) in ready_moves {
+            self.pending_moves.remove(&block_id);
+            let Some(att) = self.attached.get(&block_id) else {
+                continue;
+            };
+            if att.space_id != dest_space_id {
+                continue;
+            }
+            let Some(rex) = self.rex_blocks.get(&block_id) else {
+                continue;
+            };
+            let Some(dest_space) = self.spaces.get(&dest_space_id) else {
+                continue;
+            };
+            let dest_session_id = dest_space
+                .rex_session()
+                .or_else(|| self.meta_pushed.get(&dest_space_id).map(String::as_str))
+                .map(String::from);
+            if dest_session_id.as_deref() == Some(rex.session_id.as_str()) {
+                continue;
+            }
+            actions.push(Action::TransferBlock {
+                block_id,
+                dest_space_id,
+                dest_session_id,
+                dest_label: dest_space.label.clone(),
+            });
+        }
+
+        // 4. Delayed close for disappeared windows (Spaces -> Rex).
+        let due_closes: Vec<String> = self
+            .closing
+            .iter()
+            .filter(|(_, deadline)| **deadline <= now)
+            .map(|(bid, _)| bid.clone())
+            .collect();
+        if !due_closes.is_empty() {
+            if desktop_healthy {
+                for block_id in due_closes {
+                    self.closing.remove(&block_id);
+                    if self.attached.contains_key(&block_id) {
+                        continue;
+                    }
+                    if let Some(rex) = self.rex_blocks.get(&block_id) {
+                        self.closed_in_flight
+                            .insert(block_id.clone(), now + ADOPT_IN_FLIGHT_TTL);
+                        actions.push(Action::CloseBlock {
+                            block_id,
+                            session_hint: Some(rex.session_id.clone()),
+                        });
+                    }
+                }
+            } else {
+                // Hyprland exited or machine is shutting down: preserve Rex
+                // panes and don't adopt or mutate desktop state while exiting.
+                self.closing.clear();
+                return Vec::new();
+            }
+        }
+
+        // 5. Inbound silent adoption (Rex -> Spaces).
+        if self.adopt_enabled && desktop_healthy {
+            let mut candidates: Vec<LiveBlock> = self
+                .rex_blocks
+                .values()
+                .filter(|b| {
+                    !self.attached.contains_key(&b.block_id)
+                        && !self.adopting.contains_key(&b.block_id)
+                        && !self.closing.contains_key(&b.block_id)
+                        && !self.closed_in_flight.contains_key(&b.block_id)
+                        && !pending::is_pending(pending_dir, &b.block_id, PENDING_TTL)
+                })
+                .cloned()
+                .collect();
+            candidates.sort_by(|a, b| {
+                (&a.session_id, &a.window_id, &a.block_id).cmp(&(
+                    &b.session_id,
+                    &b.window_id,
+                    &b.block_id,
+                ))
+            });
+            if let Some(block) = candidates.into_iter().next() {
+                // Adopt one block per plan step so the created space/window
+                // address is fed back into `note_adopted` before sibling blocks
+                // in the same Rex session or window are planned.
+                self.adopting
+                    .insert(block.block_id.clone(), now + ADOPT_IN_FLIGHT_TTL);
+                let action = self.plan_adoption(block);
+                actions.push(action);
+            }
+        }
+
+        actions
+    }
+
+    fn plan_adoption(&self, block: LiveBlock) -> Action {
+        // Check if another block from the same Rex window is already open so we
+        // can tile beside it on the same Spaces tab.
+        if let Some(ref win_id) = block.window_id {
+            if let Some(addr) = self
+                .adopted_windows
+                .get(&(block.session_id.clone(), win_id.clone()))
+                && let Some(space_id) = self.space_for_rex_session(&block.session_id)
+            {
+                return Action::AdoptBeside {
+                    space_id,
+                    beside_window: addr.clone(),
+                    block,
+                };
+            }
+            for (other_bid, other_rex) in &self.rex_blocks {
+                if other_rex.session_id == block.session_id
+                    && other_rex.window_id.as_deref() == Some(win_id.as_str())
+                    && let Some(att) = self.attached.get(other_bid)
+                {
+                    return Action::AdoptBeside {
+                        space_id: att.space_id.clone(),
+                        beside_window: att.address.clone(),
+                        block,
+                    };
+                }
+            }
+        }
+
+        if let Some(space_id) = self.space_for_rex_session(&block.session_id) {
+            return Action::AdoptNewTab { space_id, block };
+        }
+
+        Action::AdoptNewSpace { block }
+    }
+
+    fn space_for_rex_session(&self, session_id: &str) -> Option<String> {
+        if let Some(space) = self
+            .spaces
+            .values()
+            .find(|s| s.rex_session() == Some(session_id))
+        {
+            return Some(space.id.clone());
+        }
+        for (bid, rex) in &self.rex_blocks {
+            if rex.session_id == session_id
+                && let Some(att) = self.attached.get(bid)
+            {
+                return Some(att.space_id.clone());
+            }
+        }
+        self.adopted_sessions.get(session_id).cloned()
+    }
+
+    fn note_adopted(
+        &mut self,
+        session_id: &str,
+        window_id: Option<&str>,
+        space_id: &str,
+        window_addr: Option<&str>,
+    ) {
+        self.adopted_sessions
+            .insert(session_id.to_string(), space_id.to_string());
+        self.meta_pushed
+            .insert(space_id.to_string(), session_id.to_string());
+        if let (Some(win_id), Some(addr)) = (window_id, window_addr) {
+            self.adopted_windows.insert(
+                (session_id.to_string(), win_id.to_string()),
+                addr.to_string(),
+            );
+        }
+    }
+
+    fn note_transferred(&mut self, block_id: &str, dest_space_id: &str, dest_session_id: &str) {
+        if let Some(rex) = self.rex_blocks.get_mut(block_id) {
+            rex.session_id = dest_session_id.to_string();
+        }
+        self.adopted_sessions
+            .insert(dest_session_id.to_string(), dest_space_id.to_string());
+        self.meta_pushed
+            .insert(dest_space_id.to_string(), dest_session_id.to_string());
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.closing
+            .values()
+            .chain(self.pending_moves.values().map(|(_, t)| t))
+            .copied()
+            .min()
+    }
+}
+
+/// Runs the long-lived `space-rex daemon`.
+pub fn run(opts: DaemonOptions) -> Result<()> {
+    let (tx, rx) = mpsc::channel::<DaemonMsg>();
+
+    // Thread 1: subscribe to `space events` (auto-restarts if the child exits).
+    let space_tx = tx.clone();
+    thread::spawn(move || {
+        let mut backoff = RECONNECT_MIN;
+        loop {
+            match spaces::spawn_events() {
+                Ok((mut child, events)) => {
+                    backoff = RECONNECT_MIN;
+                    for item in events {
+                        match item {
+                            Ok(ev) => {
+                                if space_tx.send(DaemonMsg::Space(ev)).is_err() {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("space-rex: space events error: {err:#}");
+                                break;
+                            }
+                        }
+                    }
+                    let _ = child.wait();
+                }
+                Err(err) => {
+                    eprintln!("space-rex: can't start `space events`: {err:#}");
+                }
+            }
+            thread::sleep(backoff);
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    });
+
+    // Thread 2: watch Rex control socket (auto-reconnects with backoff).
+    let rex_tx = tx;
+    let watch_socket = opts.socket.clone();
+    thread::spawn(move || {
+        let mut backoff = RECONNECT_MIN;
+        loop {
+            let res = client::watch_sessions(&watch_socket, &mut |ev| {
+                backoff = RECONNECT_MIN;
+                rex_tx
+                    .send(DaemonMsg::Rex(ev))
+                    .map_err(|_| anyhow::anyhow!("daemon stopped"))
+            });
+            if rex_tx.send(DaemonMsg::RexDisconnected).is_err() {
+                return;
+            }
+            if let Err(err) = res {
+                eprintln!("space-rex: Rex watch disconnected: {err:#}");
+            }
+            thread::sleep(backoff);
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    });
+
+    let pending_dir = pending::pending_dir();
+    let mut reconciler = Reconciler::new(opts.adopt, opts.close_on_missing, opts.close_grace);
+
+    loop {
+        let now = Instant::now();
+        let timeout = reconciler
+            .next_deadline()
+            .map(|d| d.saturating_duration_since(now).min(TICK_MAX))
+            .unwrap_or(TICK_MAX);
+
+        match rx.recv_timeout(timeout) {
+            Ok(msg) => {
+                apply_msg(&mut reconciler, msg, Instant::now());
+                while let Ok(more) = rx.try_recv() {
+                    apply_msg(&mut reconciler, more, Instant::now());
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+
+        // Loop while planning produces adoptions so multi-block bursts adopt
+        // sequentially with updated space/window state.
+        loop {
+            let now = Instant::now();
+            let need_health = reconciler.closing.values().any(|&d| d <= now);
+            let healthy = if need_health {
+                hyprland_alive() && !shutting_down()
+            } else {
+                true
+            };
+            let actions = reconciler.plan(now, &pending_dir, healthy);
+            if actions.is_empty() {
+                break;
+            }
+            let mut adopted_any = false;
+            for action in actions {
+                if execute_action(&opts, &mut reconciler, action) {
+                    adopted_any = true;
+                }
+            }
+            if !adopted_any {
+                break;
+            }
+        }
+    }
+}
+
+fn apply_msg(reconciler: &mut Reconciler, msg: DaemonMsg, now: Instant) {
+    match msg {
+        DaemonMsg::Space(ev) => reconciler.on_space_event(ev, now),
+        DaemonMsg::Rex(ev) => reconciler.on_rex_event(ev),
+        DaemonMsg::RexDisconnected => reconciler.on_rex_disconnected(),
+    }
+}
+
+/// Executes one planned action. Returns `true` if an adoption succeeded (so the
+/// caller immediately plans any remaining sibling blocks).
+fn execute_action(opts: &DaemonOptions, reconciler: &mut Reconciler, action: Action) -> bool {
+    match action {
+        Action::AdoptNewSpace { block } => {
+            let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
+            match spaces::new_space(
+                block.dir.as_deref(),
+                block.session_label.as_deref(),
+                true,
+                &attach,
+            ) {
+                Ok(created) => {
+                    let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &block.session_id);
+                    reconciler.note_adopted(
+                        &block.session_id,
+                        block.window_id.as_deref(),
+                        &created.id,
+                        created.window.as_deref(),
+                    );
+                    true
+                }
+                Err(err) => {
+                    eprintln!("space-rex: failed to adopt {}: {err:#}", block.block_id);
+                    false
+                }
+            }
+        }
+        Action::AdoptNewTab { space_id, block } => {
+            let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
+            match spaces::new_tab(
+                &space_id,
+                block.dir.as_deref(),
+                block.window_label.as_deref(),
+                true,
+                &attach,
+            ) {
+                Ok(created) => {
+                    reconciler.note_adopted(
+                        &block.session_id,
+                        block.window_id.as_deref(),
+                        &created.space,
+                        created.window.as_deref(),
+                    );
+                    true
+                }
+                Err(err) => {
+                    eprintln!(
+                        "space-rex: failed to adopt {} into {space_id}: {err:#}",
+                        block.block_id
+                    );
+                    false
+                }
+            }
+        }
+        Action::AdoptBeside {
+            space_id,
+            beside_window,
+            block,
+        } => {
+            let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
+            match spaces::open_terminal(None, Some(&beside_window), true, &attach) {
+                Ok(created) => {
+                    reconciler.note_adopted(
+                        &block.session_id,
+                        block.window_id.as_deref(),
+                        &space_id,
+                        created.window.as_deref(),
+                    );
+                    true
+                }
+                Err(err) => {
+                    eprintln!(
+                        "space-rex: failed to adopt {} beside {beside_window}: {err:#}",
+                        block.block_id
+                    );
+                    false
+                }
+            }
+        }
+        Action::SetMeta {
+            space_id,
+            session_id,
+        } => {
+            if let Err(err) = spaces::set_meta(&space_id, REX_SESSION_META_KEY, &session_id) {
+                eprintln!("space-rex: failed to set meta on {space_id}: {err:#}");
+            }
+            false
+        }
+        Action::SyncLabel { session_id, label } => {
+            if let Err(err) = client::set_session_label(&opts.socket, &session_id, Some(&label)) {
+                eprintln!("space-rex: failed to rename {session_id}: {err:#}");
+                reconciler.synced_labels.remove(&session_id);
+            }
+            false
+        }
+        Action::TransferBlock {
+            block_id,
+            dest_space_id,
+            dest_session_id,
+            dest_label,
+        } => {
+            match client::transfer_block(
+                &opts.socket,
+                &block_id,
+                dest_session_id.as_deref(),
+                Some(&dest_label),
+            ) {
+                Ok(Some(new_sid)) => {
+                    let _ = spaces::set_meta(&dest_space_id, REX_SESSION_META_KEY, &new_sid);
+                    reconciler.note_transferred(&block_id, &dest_space_id, &new_sid);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!("space-rex: failed to transfer {block_id}: {err:#}");
+                }
+            }
+            false
+        }
+        Action::CloseBlock {
+            block_id,
+            session_hint,
+        } => {
+            if let Err(err) = client::close_block(&opts.socket, session_hint.as_deref(), &block_id)
+            {
+                eprintln!("space-rex: failed to close {block_id}: {err:#}");
+            }
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use space_session::Handle;
+    use spaces::TerminalInfo;
+
+    fn space_with(
+        id: &str,
+        label: &str,
+        rex_session: Option<&str>,
+        blocks: &[(&str, &str)],
+    ) -> SpaceInfo {
+        let mut meta = BTreeMap::new();
+        if let Some(sid) = rex_session {
+            meta.insert(REX_SESSION_META_KEY.into(), json!(sid));
+        }
+        SpaceInfo {
+            id: id.into(),
+            label: label.into(),
+            named: true,
+            meta,
+            folder: None,
+            active: false,
+            tabs: None,
+            terminals: blocks
+                .iter()
+                .map(|(addr, tok)| TerminalInfo {
+                    address: (*addr).into(),
+                    tab: Some(format!("{id}:1")),
+                    folder: None,
+                    program: None,
+                    session: Some(Handle {
+                        provider: "rex".into(),
+                        token: (*tok).into(),
+                    }),
+                })
+                .collect(),
+        }
+    }
+
+    fn rex_block(
+        block_id: &str,
+        session_id: &str,
+        window_id: Option<&str>,
+        session_label: Option<&str>,
+    ) -> LiveBlock {
+        LiveBlock {
+            block_id: block_id.into(),
+            session_id: session_id.into(),
+            session_label: session_label.map(String::from),
+            window_id: window_id.map(String::from),
+            window_label: None,
+            dir: None,
+        }
+    }
+
+    #[test]
+    fn waits_for_restore_finished_before_adopting() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: true,
+                spaces: vec![],
+            },
+            now,
+        );
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:b1",
+            "session:r1",
+            Some("win:1"),
+            Some("api"),
+        )));
+        rec.on_rex_event(RexEvent::Ready);
+
+        // Restoring is true: must not adopt.
+        assert!(rec.plan(now, dir.path(), true).is_empty());
+
+        // Restore finishes with block:b1 already open: no adoption needed, only
+        // metadata link.
+        rec.on_space_event(
+            SpaceEvent::SpaceCreated(space_with("s1", "api", None, &[("0x1", "block:b1")])),
+            now,
+        );
+        rec.on_space_event(SpaceEvent::RestoreFinished, now);
+        let actions = rec.plan(now, dir.path(), true);
+        assert_eq!(
+            actions,
+            vec![Action::SetMeta {
+                space_id: "s1".into(),
+                session_id: "session:r1".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn adopts_session_tabs_and_splits_beside_sibling_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Instant::now();
+        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![],
+            },
+            now,
+        );
+
+        let b1 = rex_block("block:b1", "session:r1", Some("win:1"), Some("demo"));
+        let b2 = rex_block("block:b2", "session:r1", Some("win:1"), Some("demo"));
+        let b3 = rex_block("block:b3", "session:r1", Some("win:2"), Some("demo"));
+        rec.on_rex_event(RexEvent::Up(b1.clone()));
+        rec.on_rex_event(RexEvent::Up(b2.clone()));
+        rec.on_rex_event(RexEvent::Up(b3.clone()));
+        rec.on_rex_event(RexEvent::Ready);
+
+        // First block creates a new space.
+        assert_eq!(
+            rec.plan(now, dir.path(), true),
+            vec![Action::AdoptNewSpace { block: b1 }]
+        );
+        rec.note_adopted("session:r1", Some("win:1"), "s1", Some("0x10"));
+
+        // Second block shares win:1 -> adopts beside 0x10 on the same tab.
+        assert_eq!(
+            rec.plan(now, dir.path(), true),
+            vec![Action::AdoptBeside {
+                space_id: "s1".into(),
+                beside_window: "0x10".into(),
+                block: b2,
+            }]
+        );
+        rec.note_adopted("session:r1", Some("win:1"), "s1", Some("0x11"));
+
+        // Third block is in win:2 of the same session -> adopts as a new tab in s1.
+        assert_eq!(
+            rec.plan(now, dir.path(), true),
+            vec![Action::AdoptNewTab {
+                space_id: "s1".into(),
+                block: b3,
+            }]
+        );
+    }
+
+    #[test]
+    fn respects_pending_launch_markers_and_delayed_close_health_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(5);
+        let mut rec = Reconciler::new(true, true, grace);
+
+        pending::mark(dir.path(), "block:local");
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![space_with(
+                    "s1",
+                    "app",
+                    Some("session:r1"),
+                    &[("0x1", "block:b1")],
+                )],
+            },
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:b1",
+            "session:r1",
+            Some("win:1"),
+            Some("app"),
+        )));
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:local",
+            "session:r2",
+            Some("win:2"),
+            Some("new"),
+        )));
+        rec.on_rex_event(RexEvent::Ready);
+
+        // `block:local` is pending so it must not be adopted.
+        assert!(rec.plan(t0, dir.path(), true).is_empty());
+
+        // Window closes on desktop -> enters closing, must not re-adopt during grace.
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "app", Some("session:r1"), &[]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_secs(1),
+        );
+        assert!(
+            rec.plan(t0 + Duration::from_secs(2), dir.path(), true)
+                .is_empty()
+        );
+
+        // After grace passes while desktop is unhealthy (logout/shutdown): do NOT close!
+        assert!(
+            rec.plan(t0 + Duration::from_secs(7), dir.path(), false)
+                .is_empty()
+        );
+
+        // Repeat with healthy desktop -> emits CloseBlock.
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "app", Some("session:r1"), &[("0x1", "block:b1")]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_secs(8),
+        );
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "app", Some("session:r1"), &[]),
+                changed: vec!["terminals".into()],
+            },
+            t0 + Duration::from_secs(9),
+        );
+        assert_eq!(
+            rec.plan(t0 + Duration::from_secs(15), dir.path(), true),
+            vec![Action::CloseBlock {
+                block_id: "block:b1".into(),
+                session_hint: Some("session:r1".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn syncs_space_renames_and_cross_space_window_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let mut rec = Reconciler::new(true, true, Duration::from_secs(5));
+
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![
+                    space_with("s1", "old", Some("session:r1"), &[("0x1", "block:b1")]),
+                    space_with("s2", "dest", Some("session:r2"), &[]),
+                ],
+            },
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Up(rex_block(
+            "block:b1",
+            "session:r1",
+            Some("win:1"),
+            Some("old"),
+        )));
+        rec.on_rex_event(RexEvent::Ready);
+        assert!(rec.plan(t0, dir.path(), true).is_empty());
+
+        // Rename s1 -> pushes SyncLabel.
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "renamed", Some("session:r1"), &[("0x1", "block:b1")]),
+                changed: vec!["label".into()],
+            },
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(
+            rec.plan(t0 + Duration::from_millis(10), dir.path(), true),
+            vec![Action::SyncLabel {
+                session_id: "session:r1".into(),
+                label: "renamed".into(),
+            }]
+        );
+
+        // Move block:b1 from s1 to s2 -> waits settle window, then transfers.
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![
+                    space_with("s1", "renamed", Some("session:r1"), &[]),
+                    space_with("s2", "dest", Some("session:r2"), &[("0x1", "block:b1")]),
+                ],
+            },
+            t0 + Duration::from_millis(20),
+        );
+        assert!(
+            rec.plan(t0 + Duration::from_millis(100), dir.path(), true)
+                .is_empty()
+        );
+        assert_eq!(
+            rec.plan(t0 + Duration::from_millis(300), dir.path(), true),
+            vec![Action::TransferBlock {
+                block_id: "block:b1".into(),
+                dest_space_id: "s2".into(),
+                dest_session_id: Some("session:r2".into()),
+                dest_label: "dest".into(),
+            }]
+        );
+    }
+}

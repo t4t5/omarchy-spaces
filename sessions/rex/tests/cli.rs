@@ -1,0 +1,529 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+
+use serde_json::{Value, json};
+
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+fn space_rex_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_space-rex")
+}
+
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc_u32),
+                _ => (b ^ c ^ d, 0xca62_c1d6_u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    let mut out = [0u8; 20];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn ws_handshake(stream: &mut UnixStream) -> String {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    let end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let n = stream.read(&mut buf).unwrap();
+        raw.extend_from_slice(&buf[..n]);
+    };
+    let req = String::from_utf8_lossy(&raw[..end]);
+    let path = req
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let key = req
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("sec-websocket-key")
+                .then(|| v.trim().to_string())
+        })
+        .unwrap();
+    let accept = base64_encode(&sha1(format!("{key}{WS_GUID}").as_bytes()));
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream.write_all(resp.as_bytes()).unwrap();
+    path
+}
+
+fn ws_send(stream: &mut UnixStream, opcode: u8, payload: &[u8]) {
+    let mut out = vec![0x80 | opcode];
+    if payload.len() < 126 {
+        out.push(payload.len() as u8);
+    } else {
+        out.push(126);
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    stream.write_all(&out).unwrap();
+}
+
+fn ws_recv(stream: &mut UnixStream) -> (u8, Vec<u8>) {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).unwrap();
+    let opcode = hdr[0] & 0x0f;
+    let masked = hdr[1] & 0x80 != 0;
+    let mut len = (hdr[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).unwrap();
+        len = u16::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).unwrap();
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).unwrap();
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
+        }
+    }
+    (opcode, payload)
+}
+
+fn write_fake_space(dir: &Path, log_path: &Path) -> std::path::PathBuf {
+    let bin = dir.join("fake-space");
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> {}
+case "${{1:-}}" in
+  new)
+    echo '{{"version":1,"id":"s1","tab":"s1:1","dir":"/tmp","window":"0x123"}}'
+    ;;
+  meta)
+    exit 0
+    ;;
+  *)
+    echo "unexpected args: $*" >&2
+    exit 1
+    ;;
+esac
+"#,
+        log_path.display()
+    );
+    fs::write(&bin, script).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+#[test]
+fn new_space_creates_rex_session_launches_space_exec_and_sets_meta() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let log = dir.path().join("space.log");
+    let fake_space = write_fake_space(dir.path(), &log);
+    let project = dir.path().join("demo");
+    fs::create_dir_all(&project).unwrap();
+
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert_eq!(ws_handshake(&mut stream), "/api/control");
+        let _ = ws_recv(&mut stream);
+        ws_send(
+            &mut stream,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        let (_, req) = ws_recv(&mut stream);
+        let req: Value = serde_json::from_slice(&req).unwrap();
+        assert_eq!(req["method"], "session.create");
+        assert_eq!(req["payload"]["label"], "demo");
+        let resp = json!({
+            "type": "response",
+            "id": req["id"],
+            "payload": {
+                "session_id": "session:s1",
+                "initial_windows": [{"window_id": "window:w1", "block_ids": ["block:b1"]}]
+            }
+        });
+        ws_send(&mut stream, 0x1, resp.to_string().as_bytes());
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["new", "--json", "--name", "demo"])
+        .arg(&project)
+        .env("SPACES_BIN", &fake_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["space"], "s1");
+    assert_eq!(parsed["window"], "0x123");
+    assert_eq!(parsed["rex_session"], "session:s1");
+    assert_eq!(parsed["rex_block"], "block:b1");
+
+    let calls = fs::read_to_string(&log).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "calls: {calls}");
+    assert!(lines[0].contains("--exec --"));
+    assert!(lines[0].contains("attach block:b1"));
+    assert_eq!(lines[1], "meta set -s s1 rex.session session:s1");
+}
+
+#[test]
+fn new_space_falls_back_to_local_when_rex_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_sock = dir.path().join("offline.sock");
+    let log = dir.path().join("space.log");
+    let fake_space = write_fake_space(dir.path(), &log);
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&missing_sock)
+        .args(["new", "--json", "--fallback-local"])
+        .arg(dir.path())
+        .env("SPACES_BIN", &fake_space)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["space"], "s1");
+    assert!(parsed.get("rex_session").is_none());
+
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(!calls.contains("--exec"));
+}
+
+#[test]
+fn attach_exits_immediately_when_block_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        ws_handshake(&mut stream);
+        let _ = ws_recv(&mut stream);
+        ws_send(
+            &mut stream,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        let (_, req) = ws_recv(&mut stream);
+        let req: Value = serde_json::from_slice(&req).unwrap();
+        assert_eq!(req["method"], "session.list");
+        let resp = json!({
+            "type": "response",
+            "id": req["id"],
+            "payload": { "sessions": [] }
+        });
+        ws_send(&mut stream, 0x1, resp.to_string().as_bytes());
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["attach", "block:gone"])
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("not found"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    // StateGuard must leave no stale file behind.
+    let attached = dir.path().join("omarchy-spaces/attached");
+    let leftovers = fs::read_dir(&attached).map(|rd| rd.count()).unwrap_or(0);
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        // 1. Control connection.
+        let (mut ctrl, _) = listener.accept().unwrap();
+        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let _ = ws_recv(&mut ctrl);
+        ws_send(
+            &mut ctrl,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+
+        let mut data_stream: Option<UnixStream> = None;
+        loop {
+            let (op, raw) = ws_recv(&mut ctrl);
+            if op == 0x8 {
+                break;
+            }
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let payload = match method {
+                "session.list" => json!({
+                    "sessions": [{"session_id": "session:s1", "label": "demo"}]
+                }),
+                "session.attach" => json!({
+                    "view": {
+                        "windows": [{
+                            "window_id": "window:w1",
+                            "focused_block_id": "block:b1"
+                        }]
+                    }
+                }),
+                "block.method" => match req["payload"]["method"].as_str().unwrap() {
+                    "process" => json!({
+                        "child": {"pid": 100, "name": "zsh", "path": "/bin/zsh", "cwd": "/tmp"},
+                        "foreground": {"pid": 200, "name": "claude", "path": "/usr/bin/claude", "cwd": "/tmp"}
+                    }),
+                    "pwd" => json!({"pwd": "file:///tmp"}),
+                    "program_status" => json!({
+                        "records": [{"id": "", "state": "working"}]
+                    }),
+                    "format" => json!({"content": "SCREEN-VT "}),
+                    _ => json!({}),
+                },
+                "data.connect" => {
+                    let resp = json!({
+                        "type": "response",
+                        "id": id,
+                        "payload": { "ticket": "AQIDBA" }
+                    });
+                    ws_send(&mut ctrl, 0x1, resp.to_string().as_bytes());
+
+                    // Accept the data WebSocket right away.
+                    let (mut data, _) = listener.accept().unwrap();
+                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let (bin_op, hello) = ws_recv(&mut data);
+                    assert_eq!(bin_op, 0x2);
+                    assert_eq!(hello[0], 0x01);
+
+                    let mut welcome = vec![0u8; 32];
+                    welcome[0] = 0x81;
+                    welcome[24..32].copy_from_slice(&42u64.to_le_bytes());
+                    ws_send(&mut data, 0x2, &welcome);
+                    ws_send(&mut data, 0x2, b"LIVE-BYTES");
+                    data_stream = Some(data);
+                    continue;
+                }
+                "session.destroy" => json!({}),
+                other => panic!("unexpected method {other}"),
+            };
+            let resp = json!({
+                "type": "response",
+                "id": id,
+                "payload": payload,
+            });
+            ws_send(&mut ctrl, 0x1, resp.to_string().as_bytes());
+
+            // After `format`, wait briefly then emit `child_exited`.
+            if method == "block.method" && req["payload"]["method"] == "format" {
+                let ev = json!({
+                    "type": "event",
+                    "payload": {
+                        "type": "session_event",
+                        "payload": {
+                            "session_id": "session:s1",
+                            "event": {
+                                "type": "block_event",
+                                "payload": {
+                                    "block_id": "block:b1",
+                                    "name": "child_exited",
+                                    "payload": {"exit_code": 0}
+                                }
+                            }
+                        }
+                    }
+                });
+                ws_send(&mut ctrl, 0x1, ev.to_string().as_bytes());
+            }
+        }
+        drop(data_stream);
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["attach", "block:b1"])
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("SCREEN-VT "), "stdout: {stdout:?}");
+    assert!(
+        stdout.contains("\x1b]7501;state=working\x1b\\"),
+        "stdout: {stdout:?}"
+    );
+}
+
+#[test]
+fn ls_prints_sessions_and_blocks_as_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        ws_handshake(&mut stream);
+        let _ = ws_recv(&mut stream);
+        ws_send(
+            &mut stream,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        for _ in 0..2 {
+            let (_, raw) = ws_recv(&mut stream);
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let payload = match req["method"].as_str().unwrap() {
+                "session.list" => json!({
+                    "sessions": [{"session_id": "session:s1", "label": "api"}]
+                }),
+                "session.attach" => json!({
+                    "view": {
+                        "windows": [{
+                            "window_id": "window:w1",
+                            "label": "server",
+                            "focused_block_id": "block:b1"
+                        }]
+                    }
+                }),
+                other => panic!("unexpected method {other}"),
+            };
+            ws_send(
+                &mut stream,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["ls", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    server.join().unwrap();
+
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed[0]["id"], "session:s1");
+    assert_eq!(parsed[0]["label"], "api");
+    assert_eq!(parsed[0]["blocks"][0]["block_id"], "block:b1");
+    assert_eq!(parsed[0]["blocks"][0]["window_label"], "server");
+}

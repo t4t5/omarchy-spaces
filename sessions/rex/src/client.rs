@@ -1,0 +1,1334 @@
+//! Rex control protocol (`rex.control.v1`, revision 22), socket discovery,
+//! and session/window/block operations.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+
+use crate::ws::UnixWebSocket;
+
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
+/// Rex control API revision (`session.transfer_window` requires revision 22;
+/// `api_min_revision` stays 0 for older Rex servers).
+pub const REX_API_REVISION: u32 = 22;
+
+/// Summary of one Rex session from `session.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RexSession {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Summary of one live shell block inside a Rex session view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ViewBlock {
+    pub block_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_label: Option<String>,
+}
+
+/// One live shell block announced by [`watch_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveBlock {
+    pub block_id: String,
+    pub session_id: String,
+    pub session_label: Option<String>,
+    pub window_id: Option<String>,
+    pub window_label: Option<String>,
+    pub dir: Option<PathBuf>,
+}
+
+/// Events produced by [`watch_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RexEvent {
+    Up(LiveBlock),
+    Down {
+        block_id: String,
+    },
+    SessionLabelChanged {
+        session_id: String,
+        label: Option<String>,
+    },
+    Ready,
+}
+
+/// Result of resolving an attach target against Rex. Distinguishes "block is
+/// genuinely gone" from "server can't be reached right now" so `attach` can
+/// exit immediately on gone panes while staying open to reconnect when offline.
+pub enum AttachLookup {
+    Found {
+        ctrl: RexControl,
+        session_id: String,
+        block_id: String,
+    },
+    NotFound(String),
+    Unreachable(anyhow::Error),
+}
+
+/// Discovers the local Rex server Unix socket.
+///
+/// Lookup order:
+/// 1. Explicit `--socket <path>`
+/// 2. `SPACES_REX_SOCKET`
+/// 3. `REX_SERVER` (absolute path or `unix:///path`)
+/// 4. `$REX_RUNTIME_DIR/server.sock`
+/// 5. First existing path among `$XDG_RUNTIME_DIR/rex/server.sock`,
+///    `/run/user/<uid>/rex/server.sock`, `$XDG_STATE_HOME/rex/run/server.sock`,
+///    `/run/rex/server.sock`
+/// 6. Default fallback `$XDG_RUNTIME_DIR/rex/server.sock`
+pub fn discover_socket(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if let Some(path) = env::var_os("SPACES_REX_SOCKET").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Some(raw) = env::var("REX_SERVER").ok().filter(|s| !s.is_empty())
+        && let Some(path) = parse_socket_address(&raw)
+    {
+        return path;
+    }
+    if let Some(dir) = env::var_os("REX_RUNTIME_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir).join("server.sock");
+    }
+
+    let primary = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+        .join("rex/server.sock");
+    if primary.exists() {
+        return primary;
+    }
+
+    let uid = unsafe { libc::geteuid() };
+    let mut candidates = vec![PathBuf::from(format!("/run/user/{uid}/rex/server.sock"))];
+    if let Some(state) = env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|h| !h.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/state"))
+        })
+    {
+        candidates.push(state.join("rex/run/server.sock"));
+    }
+    candidates.push(PathBuf::from("/run/rex/server.sock"));
+
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or(primary)
+}
+
+pub fn parse_socket_address(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        return Some(PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("unix://") {
+        let decoded = percent_decode(rest);
+        if decoded.starts_with('/') {
+            return Some(PathBuf::from(decoded));
+        }
+    }
+    None
+}
+
+pub struct RexControl {
+    pub ws: UnixWebSocket,
+    next_id: u64,
+    pending_events: Vec<Value>,
+}
+
+impl RexControl {
+    pub fn connect(socket: &Path, timeout: Option<Duration>) -> Result<Self> {
+        let mut ws = UnixWebSocket::connect(socket, "/api/control", "rex.control.v1", timeout)
+            .with_context(|| format!("can't connect to Rex server at {}", socket.display()))?;
+        ws.send_text(
+            &json!({
+                "type": "hello",
+                "protocol_version": 1,
+                "api_revision": REX_API_REVISION,
+                "api_min_revision": 0,
+                "client": { "kind": "app", "name": "space-rex" },
+            })
+            .to_string(),
+        )?;
+        let (op, data) = ws.recv_frame().context("reading Rex control welcome")?;
+        if op != 0x1 {
+            bail!("unexpected Rex control handshake frame (op={op})");
+        }
+        let welcome: Value = serde_json::from_slice(&data).context("invalid Rex welcome JSON")?;
+        if welcome.get("type").and_then(Value::as_str) != Some("welcome") {
+            bail!("Rex control handshake failed: {welcome}");
+        }
+        Ok(Self {
+            ws,
+            next_id: 0,
+            pending_events: Vec::new(),
+        })
+    }
+
+    pub fn call(&mut self, method: &str, payload: Value) -> Result<Value> {
+        self.next_id += 1;
+        let req_id = self.next_id.to_string();
+        let req = json!({
+            "type": "request",
+            "id": req_id,
+            "method": method,
+            "payload": payload,
+        });
+        self.ws.send_text(&req.to_string())?;
+        loop {
+            let (op, data) = self.ws.recv_frame().context("reading Rex response")?;
+            if op == 0x8 {
+                bail!("Rex control socket closed while waiting for {method}");
+            }
+            if op != 0x1 {
+                continue;
+            }
+            let frame: Value = serde_json::from_slice(&data)?;
+            match frame.get("type").and_then(Value::as_str) {
+                Some("response") if frame.get("id").and_then(Value::as_str) == Some(&req_id) => {
+                    if let Some(err) = frame.get("error").filter(|e| !e.is_null()) {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| err.to_string());
+                        bail!("Rex {method} failed: {msg}");
+                    }
+                    return Ok(frame.get("payload").cloned().unwrap_or_else(|| json!({})));
+                }
+                Some("event") => self.pending_events.push(frame),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn block_method(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        method: &str,
+        args: Value,
+    ) -> Result<Value> {
+        self.call(
+            "block.method",
+            json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": method,
+                "args": args,
+            }),
+        )
+    }
+
+    pub fn send_block_method_async(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        method: &str,
+        args: Value,
+    ) -> Result<()> {
+        self.next_id += 1;
+        let req = json!({
+            "type": "request",
+            "id": format!("a{}", self.next_id),
+            "method": "block.method",
+            "payload": {
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": method,
+                "args": args,
+            },
+        });
+        self.ws.send_text(&req.to_string())?;
+        Ok(())
+    }
+
+    pub fn take_events(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.pending_events)
+    }
+}
+
+/// Lists all sessions along with their live shell blocks.
+pub fn list_sessions_with_blocks(socket: &Path) -> Result<Vec<(RexSession, Vec<ViewBlock>)>> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let resp = ctrl.call("session.list", json!({}))?;
+    let sessions = parse_session_list(&resp);
+    let mut out = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        let blocks = fetch_session_blocks(&mut ctrl, &session.id, false);
+        out.push((session, blocks));
+    }
+    Ok(out)
+}
+
+/// Connects to Rex and resolves `target` (a `block:...`, `session:...`, label,
+/// suffix, or `None` for the first live session).
+pub fn connect_for_attach(socket: &Path, target: Option<&str>) -> AttachLookup {
+    let mut ctrl = match RexControl::connect(socket, Some(CONTROL_TIMEOUT)) {
+        Ok(ctrl) => ctrl,
+        Err(err) => return AttachLookup::Unreachable(err),
+    };
+    let resp = match ctrl.call("session.list", json!({})) {
+        Ok(resp) => resp,
+        Err(err) => return AttachLookup::Unreachable(err),
+    };
+    let sessions = parse_session_list(&resp);
+
+    if let Some(tok) = target
+        && tok.starts_with("block:")
+    {
+        for session in &sessions {
+            if let Ok(view) = ctrl.call("session.attach", json!({ "session_id": session.id }))
+                && view_contains_block(&view, tok)
+            {
+                return AttachLookup::Found {
+                    ctrl,
+                    session_id: session.id.clone(),
+                    block_id: tok.to_string(),
+                };
+            }
+        }
+        return AttachLookup::NotFound(format!("Rex block '{tok}' not found on server"));
+    }
+
+    let session_id = match resolve_session_from_list(&sessions, target) {
+        Ok(id) => id,
+        Err(msg) => return AttachLookup::NotFound(msg),
+    };
+    match ctrl.call("session.attach", json!({ "session_id": session_id })) {
+        Ok(view) => match first_block(&view) {
+            Some(block_id) => AttachLookup::Found {
+                ctrl,
+                session_id,
+                block_id,
+            },
+            None => AttachLookup::NotFound(format!(
+                "no terminal block found in Rex session {session_id}"
+            )),
+        },
+        Err(err) => {
+            if !sessions.iter().any(|s| s.id == session_id) {
+                AttachLookup::NotFound(format!("Rex session '{session_id}' not found on server"))
+            } else {
+                AttachLookup::Unreachable(err)
+            }
+        }
+    }
+}
+
+fn resolve_session_from_list(
+    sessions: &[RexSession],
+    target: Option<&str>,
+) -> std::result::Result<String, String> {
+    if sessions.is_empty() {
+        return Err("no Rex sessions running on this server".into());
+    }
+    let Some(target) = target else {
+        return Ok(sessions[0].id.clone());
+    };
+    for matcher in [
+        (|s: &RexSession, t: &str| s.id == t) as fn(&RexSession, &str) -> bool,
+        |s, t| s.id.ends_with(t),
+        |s, t| s.label.as_deref() == Some(t),
+        |s, t| {
+            s.label
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(t))
+        },
+    ] {
+        if let Some(found) = sessions.iter().find(|s| matcher(s, target)) {
+            return Ok(found.id.clone());
+        }
+    }
+    Err(format!("no Rex session matching '{target}'"))
+}
+
+/// Creates a new Rex session with one shell window and returns
+/// `(session_id, block_id)`.
+pub fn create_session(
+    socket: &Path,
+    label: Option<&str>,
+    dir: Option<&Path>,
+    command: &[String],
+    env: &[(&str, &str)],
+) -> Result<(String, String)> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let options = build_shell_options(dir, command, env);
+    let mut payload = Map::new();
+    if let Some(label) = label.filter(|l| !l.is_empty()) {
+        payload.insert("label".into(), json!(label));
+    }
+    payload.insert(
+        "initial_windows".into(),
+        json!([{
+            "layout": {
+                "block": {
+                    "flavor": SHELL_FLAVOR,
+                    "options": options,
+                }
+            }
+        }]),
+    );
+    let resp = ctrl.call("session.create", Value::Object(payload))?;
+    let session_id = resp
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .context("Rex session.create returned no session_id")?;
+    let block_id = first_created_block(&resp)
+        .or_else(|| {
+            ctrl.call("session.attach", json!({ "session_id": session_id }))
+                .ok()
+                .and_then(|v| first_block(&v))
+        })
+        .context("Rex session.create returned no block_id")?;
+    Ok((session_id, block_id))
+}
+
+/// Opens a new window/block inside an existing Rex session and returns its
+/// `block_id`.
+pub fn new_window(
+    socket: &Path,
+    session_id: &str,
+    window_label: Option<&str>,
+    dir: Option<&Path>,
+    command: &[String],
+    env: &[(&str, &str)],
+) -> Result<String> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
+    let options = build_shell_options(dir, command, env);
+    let mut payload = Map::new();
+    payload.insert("session_id".into(), json!(session_id));
+    if let Some(label) = window_label.filter(|l| !l.is_empty()) {
+        payload.insert("window_label".into(), json!(label));
+    }
+    payload.insert(
+        "layout".into(),
+        json!({
+            "block": {
+                "flavor": SHELL_FLAVOR,
+                "options": options,
+            }
+        }),
+    );
+    let resp = ctrl.call("session.new_window", Value::Object(payload))?;
+    resp.get("block_ids")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .map(String::from)
+        .context("Rex session.new_window returned no block_id")
+}
+
+/// Sets or clears a Rex session's display label.
+pub fn set_session_label(socket: &Path, session_id: &str, label: Option<&str>) -> Result<()> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
+    let _ = ctrl.call(
+        "session.set_label",
+        json!({
+            "session_id": session_id,
+            "label": label.unwrap_or(""),
+        }),
+    )?;
+    Ok(())
+}
+
+/// Closes one Rex block and destroys its session if no other blocks remain.
+/// Idempotent when the session or block is already gone.
+pub fn close_block(socket: &Path, session_hint: Option<&str>, block_id: &str) -> Result<()> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let found = match session_hint {
+        Some(hint) => match ctrl.call("session.attach", json!({ "session_id": hint })) {
+            Ok(view) if view_contains_block(&view, block_id) => Some((hint.to_string(), view)),
+            _ => find_block_session(&mut ctrl, block_id, None),
+        },
+        None => find_block_session(&mut ctrl, block_id, None),
+    };
+    let Some((session_id, _)) = found else {
+        return Ok(());
+    };
+    let _ = ctrl.call(
+        "block.close",
+        json!({ "session_id": session_id, "block_id": block_id }),
+    );
+    destroy_if_empty(&mut ctrl, &session_id, block_id);
+    Ok(())
+}
+
+/// Transfers the Rex window holding `block_id` into `dest_session_id` (creating
+/// a new Rex session with `dest_label` when `dest_session_id` is `None`).
+/// Returns the destination `session_id`.
+pub fn transfer_block(
+    socket: &Path,
+    block_id: &str,
+    dest_session_id: Option<&str>,
+    dest_label: Option<&str>,
+) -> Result<Option<String>> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let Some((source_session, source_view)) = find_block_session(&mut ctrl, block_id, None) else {
+        return Ok(None);
+    };
+
+    let existing_dest = dest_session_id
+        .map(String::from)
+        .filter(|sid| *sid == source_session || session_is_listed(&mut ctrl, sid).unwrap_or(false));
+
+    let (to_session_id, created_dest) = match existing_dest {
+        Some(sid) => (sid, false),
+        None => {
+            let mut payload = Map::new();
+            if let Some(label) = dest_label.filter(|l| !l.is_empty()) {
+                payload.insert("label".into(), json!(label));
+            }
+            let resp = ctrl.call("session.create", Value::Object(payload))?;
+            let sid = resp
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .context("Rex session.create returned no session_id")?;
+            (sid, true)
+        }
+    };
+
+    if source_session == to_session_id {
+        return Ok(Some(to_session_id));
+    }
+
+    let Some(window_id) = find_window_for_block(&source_view, block_id) else {
+        if created_dest {
+            let _ = destroy_session_on(&mut ctrl, &to_session_id);
+        }
+        bail!("no Rex window found for block {block_id} in session {source_session}");
+    };
+
+    let _ = ctrl.call("session.attach", json!({ "session_id": source_session }))?;
+    if let Err(err) = ctrl.call(
+        "session.transfer_window",
+        json!({
+            "session_id": source_session,
+            "window_id": window_id,
+            "to_session_id": to_session_id,
+        }),
+    ) {
+        if created_dest {
+            let _ = destroy_session_on(&mut ctrl, &to_session_id);
+        }
+        return Err(err);
+    }
+
+    destroy_if_empty(&mut ctrl, &source_session, block_id);
+    Ok(Some(to_session_id))
+}
+
+/// Streams live Rex shell block events (`Up`, `Down`, `SessionLabelChanged`,
+/// `Ready`) over a persistent control WebSocket (`session.attach_all`).
+pub fn watch_sessions(socket: &Path, emit: &mut dyn FnMut(RexEvent) -> Result<()>) -> Result<()> {
+    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let (initial_sessions, all_attached) =
+        match ctrl.call("session.attach_all", json!({ "event_scope": "session" })) {
+            Ok(resp) => (parse_session_list(&resp), true),
+            Err(_) => {
+                let resp = ctrl.call("session.list", json!({}))?;
+                (parse_session_list(&resp), false)
+            }
+        };
+
+    // Track `session_id -> (label, ordered block_ids)`.
+    let mut tracked: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
+    for item in initial_sessions {
+        let blocks = fetch_session_blocks(&mut ctrl, &item.id, all_attached);
+        let mut block_ids = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let dir = block_cwd(&mut ctrl, &item.id, &block.block_id);
+            block_ids.push(block.block_id.clone());
+            emit(RexEvent::Up(LiveBlock {
+                block_id: block.block_id,
+                session_id: item.id.clone(),
+                session_label: item.label.clone(),
+                window_id: block.window_id,
+                window_label: block.window_label,
+                dir,
+            }))?;
+        }
+        tracked.insert(item.id, (item.label, block_ids));
+    }
+    emit(RexEvent::Ready)?;
+
+    ctrl.ws.set_timeouts(None)?;
+    loop {
+        for ev in ctrl.take_events() {
+            handle_watch_event(&mut ctrl, all_attached, &mut tracked, &ev, emit)?;
+        }
+        let (op, data) = ctrl.ws.recv_frame().context("reading Rex watch event")?;
+        if op == 0x8 {
+            bail!("Rex control socket closed");
+        }
+        if op != 0x1 {
+            continue;
+        }
+        let Ok(frame) = serde_json::from_slice::<Value>(&data) else {
+            continue;
+        };
+        if frame.get("type").and_then(Value::as_str) == Some("event") {
+            handle_watch_event(&mut ctrl, all_attached, &mut tracked, &frame, emit)?;
+        }
+    }
+}
+
+fn fetch_session_blocks(
+    ctrl: &mut RexControl,
+    session_id: &str,
+    all_attached: bool,
+) -> Vec<ViewBlock> {
+    let view = if all_attached {
+        ctrl.call("session.view", json!({ "session_id": session_id }))
+            .or_else(|_| ctrl.call("session.attach", json!({ "session_id": session_id })))
+    } else {
+        ctrl.call("session.attach", json!({ "session_id": session_id }))
+    };
+    match view {
+        Ok(v) => view_blocks(&v),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn handle_watch_event(
+    ctrl: &mut RexControl,
+    all_attached: bool,
+    tracked: &mut HashMap<String, (Option<String>, Vec<String>)>,
+    frame: &Value,
+    emit: &mut dyn FnMut(RexEvent) -> Result<()>,
+) -> Result<()> {
+    let payload = frame.get("payload").unwrap_or(&Value::Null);
+    let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    let inner = payload.get("payload").unwrap_or(&Value::Null);
+
+    match kind {
+        "session_created" => {
+            let sess = inner.get("session").unwrap_or(inner);
+            let Some(sid) = sess
+                .get("session_id")
+                .or_else(|| sess.get("id"))
+                .and_then(Value::as_str)
+            else {
+                return Ok(());
+            };
+            let label = sess
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            sync_watched_session(ctrl, all_attached, tracked, sid, label, emit)?;
+        }
+        "session_destroyed" => {
+            let Some(sid) = inner.get("session_id").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            if let Some((_, blocks)) = tracked.remove(sid) {
+                for block_id in blocks {
+                    emit(RexEvent::Down { block_id })?;
+                }
+            }
+        }
+        "session_event" => {
+            let Some(sid) = inner.get("session_id").and_then(Value::as_str) else {
+                return Ok(());
+            };
+            let ev = inner.get("event").unwrap_or(&Value::Null);
+            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
+            let ev_payload = ev.get("payload").unwrap_or(&Value::Null);
+            match ev_type {
+                "session_label_changed" => {
+                    let label = ev_payload
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if let Some((cur_label, _)) = tracked.get_mut(sid) {
+                        *cur_label = label.clone();
+                    }
+                    emit(RexEvent::SessionLabelChanged {
+                        session_id: sid.to_string(),
+                        label,
+                    })?;
+                }
+                "block_closed" => {
+                    if let Some(block_id) = ev_payload.get("block_id").and_then(Value::as_str) {
+                        if let Some((_, blocks)) = tracked.get_mut(sid) {
+                            blocks.retain(|b| b != block_id);
+                        }
+                        emit(RexEvent::Down {
+                            block_id: block_id.to_string(),
+                        })?;
+                    }
+                }
+                "block_created" | "window_created" | "window_closed" | "session_view_changed" => {
+                    let label = tracked.get(sid).and_then(|(l, _)| l.clone());
+                    sync_watched_session(ctrl, all_attached, tracked, sid, label, emit)?;
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn sync_watched_session(
+    ctrl: &mut RexControl,
+    all_attached: bool,
+    tracked: &mut HashMap<String, (Option<String>, Vec<String>)>,
+    session_id: &str,
+    label: Option<String>,
+    emit: &mut dyn FnMut(RexEvent) -> Result<()>,
+) -> Result<()> {
+    let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
+    let blocks = fetch_session_blocks(ctrl, session_id, all_attached);
+    let new_ids: Vec<String> = blocks.iter().map(|b| b.block_id.clone()).collect();
+    let new_set: HashSet<&str> = new_ids.iter().map(String::as_str).collect();
+
+    let (prev_label, prev_ids) = tracked
+        .remove(session_id)
+        .unwrap_or_else(|| (None, Vec::new()));
+    let prev_set: HashSet<&str> = prev_ids.iter().map(String::as_str).collect();
+    let eff_label = label.or(prev_label);
+
+    for old_id in &prev_ids {
+        if !new_set.contains(old_id.as_str()) {
+            emit(RexEvent::Down {
+                block_id: old_id.clone(),
+            })?;
+        }
+    }
+
+    for block in blocks {
+        if prev_set.contains(block.block_id.as_str()) {
+            continue;
+        }
+        let dir = block_cwd(ctrl, session_id, &block.block_id);
+        emit(RexEvent::Up(LiveBlock {
+            block_id: block.block_id,
+            session_id: session_id.to_string(),
+            session_label: eff_label.clone(),
+            window_id: block.window_id,
+            window_label: block.window_label,
+            dir,
+        }))?;
+    }
+
+    tracked.insert(session_id.to_string(), (eff_label, new_ids));
+    let _ = ctrl.ws.set_timeouts(None);
+    Ok(())
+}
+
+pub fn destroy_if_empty(ctrl: &mut RexControl, session_id: &str, closing_block_id: &str) -> bool {
+    if let Ok(view) = ctrl.call("session.attach", json!({ "session_id": session_id }))
+        && !view_has_other_block(&view, closing_block_id)
+    {
+        let _ = ctrl.call("session.destroy", json!({ "session_id": session_id }));
+        return true;
+    }
+    false
+}
+
+fn destroy_session_on(ctrl: &mut RexControl, session_id: &str) -> Result<()> {
+    let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
+    let _ = ctrl.call("session.destroy", json!({ "session_id": session_id }))?;
+    Ok(())
+}
+
+/// Scans live Rex sessions (skipping `exclude`) for one containing `block_id`,
+/// returning `(session_id, attach_view)` with `ctrl` left attached to it.
+pub fn find_block_session(
+    ctrl: &mut RexControl,
+    block_id: &str,
+    exclude: Option<&str>,
+) -> Option<(String, Value)> {
+    let resp = ctrl.call("session.list", json!({})).ok()?;
+    for item in parse_session_list(&resp) {
+        if exclude == Some(item.id.as_str()) {
+            continue;
+        }
+        if let Ok(view) = ctrl.call("session.attach", json!({ "session_id": item.id }))
+            && view_contains_block(&view, block_id)
+        {
+            return Some((item.id, view));
+        }
+    }
+    None
+}
+
+pub fn session_is_listed(ctrl: &mut RexControl, session_id: &str) -> Result<bool> {
+    let resp = ctrl.call("session.list", json!({}))?;
+    Ok(parse_session_list(&resp).iter().any(|s| s.id == session_id))
+}
+
+fn find_window_for_block(resp: &Value, block_id: &str) -> Option<String> {
+    let view = resp.get("view").unwrap_or(resp);
+    let windows = view.get("windows").and_then(Value::as_array)?;
+    for win in windows {
+        if view_contains_block(win, block_id)
+            && let Some(wid) = win
+                .get("window_id")
+                .or_else(|| win.get("id"))
+                .and_then(Value::as_str)
+        {
+            return Some(wid.to_string());
+        }
+    }
+    None
+}
+
+fn block_cwd(ctrl: &mut RexControl, session_id: &str, block_id: &str) -> Option<PathBuf> {
+    if let Ok(pwd_resp) = ctrl.block_method(session_id, block_id, "pwd", json!({}))
+        && let Some(pwd) = pwd_resp.get("pwd").and_then(Value::as_str)
+        && let Some(path) = parse_file_uri(pwd)
+    {
+        return Some(PathBuf::from(path));
+    }
+    if let Ok(proc_resp) = ctrl.block_method(session_id, block_id, "process", json!({}))
+        && let Some(cwd) = proc_resp
+            .get("child")
+            .and_then(|c| c.get("cwd"))
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+    {
+        return Some(PathBuf::from(cwd));
+    }
+    None
+}
+
+pub fn parse_session_list(resp: &Value) -> Vec<RexSession> {
+    resp.get("sessions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let id = s
+                .get("session_id")
+                .or_else(|| s.get("id"))
+                .and_then(Value::as_str)?
+                .to_string();
+            let label = s
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|l| !l.is_empty())
+                .map(String::from);
+            Some(RexSession { id, label })
+        })
+        .collect()
+}
+
+fn build_shell_options(dir: Option<&Path>, command: &[String], env: &[(&str, &str)]) -> Value {
+    let mut opts = Map::new();
+    if let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) {
+        opts.insert("cwd".into(), json!(dir.to_string_lossy()));
+    }
+    if !env.is_empty() {
+        let mut env_map = Map::new();
+        for (k, v) in env {
+            env_map.insert((*k).to_string(), json!(v));
+        }
+        opts.insert("env".into(), Value::Object(env_map));
+    }
+    if !command.is_empty() {
+        opts.insert("command".into(), json!(build_interactive_argv(command)));
+        opts.insert("interactive".into(), json!(true));
+    }
+    Value::Object(opts)
+}
+
+/// Wraps `command` in the user's interactive login shell so PATH/aliases load
+/// and the shell remains open after `command` exits.
+fn build_interactive_argv(command: &[String]) -> Vec<String> {
+    let shell = env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let shell_name = shell.rsplit('/').next().unwrap_or("sh");
+    let mut argv = Vec::with_capacity(command.len() + 5);
+    argv.push(shell.clone());
+    if shell_name == "fish" {
+        argv.extend([
+            "-i".into(),
+            "-c".into(),
+            "$argv[2..]; exec $argv[1]".into(),
+            "--".into(),
+            shell,
+        ]);
+    } else {
+        argv.extend([
+            "-i".into(),
+            "-c".into(),
+            "\"$@\"; exec \"$0\"".into(),
+            shell,
+        ]);
+    }
+    argv.extend(command.iter().cloned());
+    argv
+}
+
+fn first_created_block(resp: &Value) -> Option<String> {
+    resp.get("initial_windows")
+        .and_then(Value::as_array)
+        .and_then(|wins| wins.first())
+        .and_then(|win| win.get("block_ids"))
+        .and_then(Value::as_array)
+        .and_then(|ids| ids.first())
+        .and_then(Value::as_str)
+        .map(String::from)
+}
+
+pub fn first_block(resp: &Value) -> Option<String> {
+    let view = resp.get("view").unwrap_or(resp);
+    if let Some(windows) = view.get("windows").and_then(Value::as_array) {
+        for win in windows {
+            if let Some(bid) = win.get("focused_block_id").and_then(Value::as_str) {
+                return Some(bid.to_string());
+            }
+            for key in ["blocks", "panes"] {
+                if let Some(items) = win.get(key).and_then(Value::as_array) {
+                    for item in items {
+                        if let Some(bid) = item
+                            .get("block_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                        {
+                            return Some(bid.to_string());
+                        }
+                    }
+                }
+            }
+            if let Some(layout) = win.get("layout")
+                && let Some(bid) = find_block_in_tree(layout)
+            {
+                return Some(bid);
+            }
+        }
+    }
+    if let Some(blocks) = view.get("blocks").and_then(Value::as_array) {
+        for b in blocks {
+            if let Some(bid) = b
+                .get("block_id")
+                .or_else(|| b.get("id"))
+                .and_then(Value::as_str)
+            {
+                return Some(bid.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn find_block_in_tree(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(bid) = map.get("block_id").and_then(Value::as_str)
+                && bid.starts_with("block:")
+            {
+                return Some(bid.to_string());
+            }
+            for v in map.values() {
+                if let Some(found) = find_block_in_tree(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(find_block_in_tree),
+        _ => None,
+    }
+}
+
+pub fn view_contains_block(resp: &Value, target: &str) -> bool {
+    fn walk(node: &Value, target: &str) -> bool {
+        match node {
+            Value::String(s) => s == target,
+            Value::Array(arr) => arr.iter().any(|v| walk(v, target)),
+            Value::Object(map) => map.values().any(|v| walk(v, target)),
+            _ => false,
+        }
+    }
+    walk(resp.get("view").unwrap_or(resp), target)
+}
+
+pub fn view_has_other_block(resp: &Value, exclude: &str) -> bool {
+    fn walk(node: &Value, exclude: &str) -> bool {
+        match node {
+            Value::String(s) => s.starts_with("block:") && s != exclude,
+            Value::Array(arr) => arr.iter().any(|v| walk(v, exclude)),
+            Value::Object(map) => map.values().any(|v| walk(v, exclude)),
+            _ => false,
+        }
+    }
+    walk(resp.get("view").unwrap_or(resp), exclude)
+}
+
+fn push_view_block(
+    out: &mut Vec<ViewBlock>,
+    bid: &str,
+    window_id: Option<&str>,
+    label: Option<&str>,
+) {
+    if !bid.starts_with("block:") || out.iter().any(|existing| existing.block_id == bid) {
+        return;
+    }
+    let clean_label = label
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !is_default_window_label(l))
+        .map(String::from);
+    out.push(ViewBlock {
+        block_id: bid.to_string(),
+        window_id: window_id.map(String::from),
+        window_label: clean_label,
+    });
+}
+
+/// Extracts every terminal block in display order from a `session.attach` or
+/// `session.view` payload, retaining its enclosing `window_id` so multi-block
+/// Rex windows map onto splits inside one Spaces tab.
+pub fn view_blocks(resp: &Value) -> Vec<ViewBlock> {
+    let view = resp.get("view").unwrap_or(resp);
+    let mut out: Vec<ViewBlock> = Vec::new();
+
+    if let Some(windows) = view.get("windows").and_then(Value::as_array) {
+        for win in windows {
+            let win_id = win
+                .get("window_id")
+                .or_else(|| win.get("id"))
+                .and_then(Value::as_str);
+            let win_label = win.get("label").and_then(Value::as_str);
+            let before = out.len();
+            if let Some(layers) = win.get("layers").and_then(Value::as_array) {
+                for layer in layers {
+                    if let Some(blocks) = layer.get("blocks").and_then(Value::as_array) {
+                        for b in blocks {
+                            if !is_shell_block(b) {
+                                continue;
+                            }
+                            if let Some(bid) = b
+                                .get("block_id")
+                                .or_else(|| b.get("id"))
+                                .and_then(Value::as_str)
+                            {
+                                push_view_block(&mut out, bid, win_id, win_label);
+                            }
+                        }
+                    }
+                }
+            }
+            for key in ["blocks", "panes"] {
+                if let Some(items) = win.get(key).and_then(Value::as_array) {
+                    for item in items {
+                        if !is_shell_block(item) {
+                            continue;
+                        }
+                        if let Some(bid) = item
+                            .get("block_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                        {
+                            push_view_block(&mut out, bid, win_id, win_label);
+                        }
+                    }
+                }
+            }
+            if out.len() == before {
+                if let Some(bid) = win.get("focused_block_id").and_then(Value::as_str) {
+                    push_view_block(&mut out, bid, win_id, win_label);
+                } else if let Some(layout) = win.get("layout")
+                    && let Some(bid) = find_block_in_tree(layout)
+                {
+                    push_view_block(&mut out, &bid, win_id, win_label);
+                }
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(blocks) = view.get("blocks").and_then(Value::as_array)
+    {
+        for b in blocks {
+            if !is_shell_block(b) {
+                continue;
+            }
+            if let Some(bid) = b
+                .get("block_id")
+                .or_else(|| b.get("id"))
+                .and_then(Value::as_str)
+            {
+                push_view_block(&mut out, bid, None, None);
+            }
+        }
+    }
+    out
+}
+
+fn is_shell_block(block: &Value) -> bool {
+    match block.get("flavor").and_then(Value::as_str) {
+        Some(flavor) => flavor == SHELL_FLAVOR,
+        None => true,
+    }
+}
+
+/// Rex names auto-created windows `Window <8 hex chars>`; don't pin those as
+/// custom Spaces tab names so tabs keep following their program/folder.
+pub fn is_default_window_label(label: &str) -> bool {
+    let Some(suffix) = label.strip_prefix("Window ") else {
+        return false;
+    };
+    suffix.len() == 8 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn parse_file_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let slash = rest.find('/')?;
+        &rest[slash..]
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return None;
+    };
+    Some(percent_decode(path_part))
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    use super::*;
+    use crate::ws::test_helpers::*;
+
+    #[test]
+    fn decodes_file_uris_and_socket_addresses() {
+        assert_eq!(
+            parse_file_uri("file://omarchy/home/t4t5/my%20project"),
+            Some("/home/t4t5/my project".into())
+        );
+        assert_eq!(parse_file_uri("file:///tmp/a"), Some("/tmp/a".into()));
+        assert_eq!(parse_file_uri("/var/log"), Some("/var/log".into()));
+        assert_eq!(parse_file_uri(""), None);
+
+        assert_eq!(
+            parse_socket_address("/run/user/1000/rex/server.sock"),
+            Some(PathBuf::from("/run/user/1000/rex/server.sock"))
+        );
+        assert_eq!(
+            parse_socket_address("unix:///tmp/my%20rex/server.sock"),
+            Some(PathBuf::from("/tmp/my rex/server.sock"))
+        );
+        assert_eq!(parse_socket_address("ssh://hal-1"), None);
+    }
+
+    #[test]
+    fn view_blocks_extracts_shell_blocks_window_ids_and_filters_default_labels() {
+        let view = json!({
+            "view": {
+                "windows": [
+                    {
+                        "window_id": "window:w1",
+                        "label": "Window 0d8c2049",
+                        "focused_block_id": "block:b1",
+                        "layers": [{
+                            "blocks": [
+                                {"block_id": "block:b1", "flavor": SHELL_FLAVOR},
+                                {"block_id": "block:b_split", "flavor": SHELL_FLAVOR},
+                                {"block_id": "block:b_non_shell", "flavor": "com.example.browser"}
+                            ]
+                        }]
+                    },
+                    {
+                        "window_id": "window:w2",
+                        "label": "server",
+                        "focused_block_id": "block:b2"
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            view_blocks(&view),
+            vec![
+                ViewBlock {
+                    block_id: "block:b1".into(),
+                    window_id: Some("window:w1".into()),
+                    window_label: None,
+                },
+                ViewBlock {
+                    block_id: "block:b_split".into(),
+                    window_id: Some("window:w1".into()),
+                    window_label: None,
+                },
+                ViewBlock {
+                    block_id: "block:b2".into(),
+                    window_id: Some("window:w2".into()),
+                    window_label: Some("server".into()),
+                },
+            ]
+        );
+        assert!(is_default_window_label("Window 0d8c2049"));
+        assert!(!is_default_window_label("Window server"));
+        assert!(!is_default_window_label("server"));
+    }
+
+    #[test]
+    fn control_rpc_round_trips_against_mock_unix_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let path = server_handshake(&mut stream);
+                assert_eq!(path, "/api/control");
+                let (_, hello) = server_recv(&mut stream);
+                let hello: Value = serde_json::from_slice(&hello).unwrap();
+                assert_eq!(hello["type"], "hello");
+                assert_eq!(hello["api_revision"], REX_API_REVISION);
+                assert_eq!(hello["api_min_revision"], 0);
+                server_send(
+                    &mut stream,
+                    0x1,
+                    br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+                );
+                let mut attached: Option<String> = None;
+                let expected_reqs = if idx == 0 { 1 } else { 2 };
+                for _ in 0..expected_reqs {
+                    let (_, req) = server_recv(&mut stream);
+                    let req: Value = serde_json::from_slice(&req).unwrap();
+                    let id = req["id"].as_str().unwrap();
+                    let resp = match req["method"].as_str().unwrap() {
+                        "session.create" => json!({
+                            "type": "response",
+                            "id": id,
+                            "payload": {
+                                "session_id": "session:s1",
+                                "initial_windows": [{"window_id": "window:w1", "block_ids": ["block:b1"]}]
+                            }
+                        }),
+                        "session.attach" => {
+                            attached = req["payload"]["session_id"].as_str().map(String::from);
+                            json!({"type": "response", "id": id, "payload": {"view": {}}})
+                        }
+                        "session.new_window" => {
+                            assert_eq!(attached.as_deref(), Some("session:s1"));
+                            json!({
+                                "type": "response",
+                                "id": id,
+                                "payload": {"window_id": "window:w2", "block_ids": ["block:b2"]}
+                            })
+                        }
+                        "session.set_label" => {
+                            assert_eq!(attached.as_deref(), Some("session:s1"));
+                            json!({
+                                "type": "response",
+                                "id": id,
+                                "payload": {}
+                            })
+                        }
+                        other => panic!("unexpected method {other}"),
+                    };
+                    server_send(&mut stream, 0x1, resp.to_string().as_bytes());
+                }
+            }
+        });
+
+        let (sid, bid) =
+            create_session(&sock, Some("demo"), Some(Path::new("/tmp")), &[], &[]).unwrap();
+        assert_eq!(sid, "session:s1");
+        assert_eq!(bid, "block:b1");
+
+        let b2 = new_window(&sock, &sid, Some("tab2"), Some(Path::new("/tmp")), &[], &[]).unwrap();
+        assert_eq!(b2, "block:b2");
+
+        set_session_label(&sock, &sid, Some("renamed")).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connect_for_attach_distinguishes_not_found_from_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.sock");
+        assert!(matches!(
+            connect_for_attach(&missing, Some("block:b1")),
+            AttachLookup::Unreachable(_)
+        ));
+
+        let sock = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            server_handshake(&mut stream);
+            let _ = server_recv(&mut stream);
+            server_send(
+                &mut stream,
+                0x1,
+                br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+            );
+            let (_, req) = server_recv(&mut stream);
+            let req: Value = serde_json::from_slice(&req).unwrap();
+            assert_eq!(req["method"], "session.list");
+            let resp = json!({
+                "type": "response",
+                "id": req["id"],
+                "payload": { "sessions": [] }
+            });
+            server_send(&mut stream, 0x1, resp.to_string().as_bytes());
+        });
+
+        assert!(matches!(
+            connect_for_attach(&sock, Some("block:gone")),
+            AttachLookup::NotFound(_)
+        ));
+        server.join().unwrap();
+    }
+}

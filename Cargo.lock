@@ -317,6 +317,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "space-rex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "serde",
+ "serde_json",
+ "space-session",
+ "tempfile",
+]
+
+[[package]]
 name = "space-session"
 version = "0.3.1"
 dependencies = [

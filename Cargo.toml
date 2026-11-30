@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "sessions/sdk"]
-default-members = [".", "sessions/sdk"]
+members = [".", "sessions/sdk", "sessions/rex"]
+default-members = [".", "sessions/sdk", "sessions/rex"]
 resolver = "3"
 
 [package]
