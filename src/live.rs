@@ -619,7 +619,14 @@ fn describe(
     let local = followed
         .filter(|t| is_local(t))
         .or_else(|| terminals.iter().find(|t| is_local(t)));
-    let folder = match (local, followed) {
+    let remote = followed
+        .filter(|t| t.shell.folder_source == terminal::FolderSource::Remote)
+        .or_else(|| {
+            terminals
+                .iter()
+                .find(|t| t.shell.folder_source == terminal::FolderSource::Remote)
+        });
+    let folder = match (local, remote) {
         (Some(local), _) => {
             entry.folder = Some(local.shell.folder.clone());
             Some(named_after(local))
@@ -631,7 +638,16 @@ fn describe(
         }
         _ => entry.folder.as_ref().map(Folder::checkout),
     };
-    let label = match (&entry.name, followed.map(named_after).or(folder.clone())) {
+    let label_folder = followed
+        .filter(|t| t.shell.folder_source != terminal::FolderSource::Fallback)
+        .map(named_after)
+        .or_else(|| folder.clone())
+        .or_else(|| {
+            followed
+                .filter(|t| t.shell.session.is_none())
+                .map(named_after)
+        });
+    let label = match (&entry.name, label_folder) {
         (Some(name), _) => name.clone(),
         (None, Some(folder)) => folder.name(),
         (None, None) => id.to_string(),
@@ -639,11 +655,10 @@ fn describe(
     (label, folder)
 }
 
-/// Whether a terminal's folder is on this computer: any plain shell's, and an
-/// attached companion's when its folder exists here (a local multiplexer's,
-/// say, rather than a remote server's).
+/// Whether a terminal's folder is a real local directory on this computer
+/// (not a remote path or a fallback launch cwd while a companion starts up).
 fn is_local(terminal: &Terminal) -> bool {
-    terminal.shell.session.is_none() || terminal.shell.folder.path().is_dir()
+    terminal.shell.folder_source == terminal::FolderSource::Local
 }
 
 /// The folder a terminal names its space after: the checkout it reports, else
@@ -866,8 +881,7 @@ pub(crate) fn caller_folder(hypr: &Hypr) -> Result<(PathBuf, Option<String>)> {
                 .terminals
                 .get(&caller.space)
                 .and_then(|list| list.iter().find(|t| &t.address == window))
-                .map(|t| t.shell.folder.path())
-                .filter(|dir| dir.is_dir())
+                .and_then(|t| t.shell.launch_folder())
         {
             return Ok((dir.to_path_buf(), Some(caller.space)));
         }
@@ -907,6 +921,7 @@ mod tests {
                 inner_pid: None,
                 session: None,
                 folder: Folder::here(cwd),
+                folder_source: terminal::FolderSource::Local,
                 checkout: None,
                 program: None,
                 agent: None,
@@ -973,6 +988,7 @@ mod tests {
             provider: "rex".into(),
             token: "hal-1:t1".into(),
         });
+        remote.shell.folder_source = terminal::FolderSource::Remote;
         remote.shell.checkout = Some(Folder::here("/srv/remote-api"));
         let (label, folder) = describe("s2", &mut remote_entry, std::slice::from_ref(&remote));
         assert_eq!(label, "remote-api");
@@ -980,6 +996,40 @@ mod tests {
         assert_eq!(remote_entry.folder, Some(Folder::here("/srv/remote-api")));
         // With its window closed, it keeps that name.
         assert_eq!(describe("s2", &mut remote_entry, &[]).0, "remote-api");
+
+        // While reconnecting (no `folder`/`checkout` reported yet, fallback cwd
+        // is an existing local dir), a restoring remote space keeps its saved
+        // remote folder and name instead of getting overwritten by `$HOME` or
+        // the launch dir.
+        let mut connecting = terminal("0xr", 1, 30, notes_s);
+        connecting.shell.session = remote.shell.session.clone();
+        connecting.shell.folder_source = terminal::FolderSource::Fallback;
+        let (label, folder) = describe("s2", &mut remote_entry, std::slice::from_ref(&connecting));
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here("/srv/remote-api")));
+        assert_eq!(remote_entry.folder, Some(Folder::here("/srv/remote-api")));
+
+        // On a brand-new `--exec` space, neither an unattached direct-exec
+        // process nor an attached startup state with `folder: None` stamps its
+        // local launch cwd onto `entry.folder`, so the remote folder takes over
+        // cleanly as soon as the companion reports it.
+        let mut fresh_remote = spaces::Entry::default();
+        let mut pre_attach = terminal("0xp", 1, 31, notes_s);
+        pre_attach.shell.folder_source = terminal::FolderSource::Fallback;
+        let (label, folder) = describe("s3", &mut fresh_remote, std::slice::from_ref(&pre_attach));
+        assert_eq!(label, "notes");
+        assert_eq!(folder, None);
+        assert_eq!(fresh_remote.folder, None);
+
+        let (label, folder) = describe("s3", &mut fresh_remote, std::slice::from_ref(&connecting));
+        assert_eq!(label, "s3");
+        assert_eq!(folder, None);
+        assert_eq!(fresh_remote.folder, None);
+
+        let (label, folder) = describe("s3", &mut fresh_remote, std::slice::from_ref(&remote));
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here("/srv/remote-api")));
+        assert_eq!(fresh_remote.folder, Some(Folder::here("/srv/remote-api")));
 
         // A local terminal added later takes over the folder, so new local
         // terminals open there, while the remote session it follows still

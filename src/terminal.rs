@@ -14,6 +14,22 @@ use crate::folder::Folder;
 use crate::hypr;
 use crate::paths;
 
+/// How `Shell.folder` was learned, so `live::describe` knows whether it is a
+/// real local folder, a remote session's folder, or only the process's launch
+/// directory before a companion reports in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderSource {
+    /// A local shell, a direct-exec known agent, or an attached companion that
+    /// reported an existing local folder (such as a local multiplexer).
+    Local,
+    /// An attached companion that reported a non-local `folder` or `checkout`.
+    Remote,
+    /// An attached companion that hasn't reported `folder` or `checkout` yet,
+    /// or a direct-exec command (not a shell or known agent) whose launch cwd
+    /// may be unrelated to the session it is attaching to.
+    Fallback,
+}
+
 /// What the shell of a terminal window is doing: the folder it's in, and
 /// the program it's running, unless it's at its prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +43,8 @@ pub struct Shell {
     /// The opaque session handle reported by this terminal, if attached.
     pub session: Option<Handle>,
     pub folder: Folder,
+    /// Whether `folder` is local, remote, or a launch-cwd fallback.
+    pub folder_source: FolderSource,
     /// Git checkout / repository root reported by an attached client (so
     /// remote spaces keep the repo name without probing `.git` locally).
     pub checkout: Option<Folder>,
@@ -87,6 +105,17 @@ impl Shell {
     pub fn label(&self) -> String {
         self.program.clone().unwrap_or_else(|| self.folder.name())
     }
+
+    /// Local directory to inherit when opening another terminal from or beside
+    /// this one. Skips fallback launch cwds of attached companions that haven't
+    /// reported a folder yet, so the space's own local folder wins.
+    pub fn launch_folder(&self) -> Option<&Path> {
+        if self.session.is_some() && self.folder_source == FolderSource::Fallback {
+            return None;
+        }
+        let path = self.folder.path();
+        path.is_dir().then_some(path)
+    }
 }
 
 /// Whose a window is: the process that runs it, and which of that process's
@@ -120,9 +149,10 @@ pub fn places(clients: &[hypr::Client]) -> HashMap<String, Place> {
 }
 
 /// The folder a terminal window's shell is in, or `None` when the window isn't
-/// a terminal.
+/// a terminal or is an attached companion without a local folder.
 pub fn shell_folder(place: Place) -> Option<Folder> {
-    shell(place, None).map(|shell| shell.folder)
+    let shell = shell(place, None)?;
+    shell.launch_folder().map(Folder::here)
 }
 
 /// Which of a terminal app's shells, oldest first, is in a window. Nothing
@@ -166,12 +196,11 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             std::fs::read_to_string(fake.join(format!("{shell}.attached")))
                 .ok()
                 .and_then(|text| serde_json::from_str(&text).ok());
-        let cwd = fake_attached
+        let reported_folder = fake_attached
             .as_ref()
             .and_then(|a| a.folder.as_deref())
             .filter(|f| !f.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::fs::read_link(fake.join(shell.to_string())).ok())?;
+            .map(PathBuf::from);
         let program = std::fs::read_to_string(fake.join(format!("{shell}.program")))
             .ok()
             .map(|p| p.trim().to_string())
@@ -187,6 +216,13 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             .and_then(|a| a.checkout.as_deref())
             .filter(|c| !c.is_empty())
             .map(Folder::here);
+        let folder_source = match &fake_attached {
+            Some(_) => attached_folder_source(reported_folder.as_deref(), checkout.as_ref()),
+            None => FolderSource::Local,
+        };
+        let cwd = reported_folder
+            .or_else(|| checkout.as_ref().map(|c| c.path().to_path_buf()))
+            .or_else(|| std::fs::read_link(fake.join(shell.to_string())).ok())?;
         let inner_pid = fake_attached
             .as_ref()
             .and_then(|a| a.child_pid)
@@ -205,6 +241,7 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             inner_pid,
             session,
             folder: Folder::here(cwd),
+            folder_source,
             checkout,
             program,
             agent: std::fs::read_to_string(fake.join(format!("{shell}.agent")))
@@ -224,7 +261,8 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     let known = space_session::parse_etc_shells(
         &std::fs::read_to_string("/etc/shells").unwrap_or_default(),
     );
-    let program = if is_shell_binary(shell, &known) {
+    let is_shell = is_shell_binary(shell, &known);
+    let program = if is_shell {
         foreground(&stat, &known)
     } else {
         // Direct-exec terminal (`space shell --exec`, `omarchy agent`, etc.):
@@ -239,11 +277,17 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     }
     let cwd = std::fs::canonicalize(format!("/proc/{shell}/cwd")).ok()?;
     let noted = program.and_then(agent::noted);
+    let folder_source = if is_shell || noted.is_some() {
+        FolderSource::Local
+    } else {
+        FolderSource::Fallback
+    };
     Some(Shell {
         pid: shell,
         inner_pid: None,
         session: None,
         folder: Folder::here(cwd),
+        folder_source,
         checkout: None,
         program: program.and_then(program_name),
         agent: noted
@@ -252,6 +296,15 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
         conversation: noted.and_then(|(_, noted)| noted.conversation),
         restore: None,
     })
+}
+
+fn attached_folder_source(folder: Option<&Path>, checkout: Option<&Folder>) -> FolderSource {
+    match (folder, checkout) {
+        (Some(dir), _) if dir.is_dir() => FolderSource::Local,
+        (None, Some(c)) if c.path().is_dir() => FolderSource::Local,
+        (Some(_), _) | (None, Some(_)) => FolderSource::Remote,
+        (None, None) => FolderSource::Fallback,
+    }
 }
 
 /// Builds a `Shell` for a live self-reporting process from its ephemeral
@@ -265,17 +318,23 @@ fn attached_shell(
     attached_dir: &Path,
 ) -> Option<Shell> {
     let state = space_session::read_attached_state(attached_dir, state_pid, &started.to_string())?;
-    let folder = state
+    let reported_folder = state
         .folder
         .as_deref()
         .filter(|f| !f.is_empty())
-        .map(Folder::here)
-        .unwrap_or_else(|| proc_cwd_or_home(state_pid));
+        .map(Folder::here);
     let checkout = state
         .checkout
         .as_deref()
         .filter(|c| !c.is_empty())
         .map(Folder::here);
+    let folder_source = attached_folder_source(
+        reported_folder.as_ref().map(Folder::path),
+        checkout.as_ref(),
+    );
+    let folder = reported_folder
+        .or_else(|| checkout.clone())
+        .unwrap_or_else(|| proc_cwd_or_home(state_pid));
     let program = state.program.filter(|p| !p.is_empty());
     let restore = state
         .restore
@@ -289,6 +348,7 @@ fn attached_shell(
         inner_pid: state.child_pid,
         session: state.session,
         folder,
+        folder_source,
         checkout,
         program,
         agent,
@@ -644,6 +704,7 @@ mod tests {
             inner_pid: None,
             session: None,
             folder: Folder::here(cwd),
+            folder_source: FolderSource::Local,
             checkout: None,
             program: program.map(String::from),
             agent: None,
@@ -686,6 +747,7 @@ mod tests {
             })
         );
         assert_eq!(shell.folder, Folder::here("/srv/app/src"));
+        assert_eq!(shell.folder_source, FolderSource::Remote);
         assert_eq!(shell.checkout, Some(Folder::here("/srv/app")));
         assert_eq!(shell.program.as_deref(), Some("pi"));
         assert_eq!(
@@ -695,6 +757,27 @@ mod tests {
 
         // Recycled PID (mismatched `started`) returns `None`.
         assert_eq!(attached_shell(10, 42, 99999, dir.path()), None);
+
+        // Startup state without `folder`/`checkout` falls back to launch cwd,
+        // marked `Fallback` so it doesn't masquerade as a local folder.
+        let mut connecting = state.clone();
+        connecting.folder = None;
+        connecting.checkout = None;
+        space_session::write_attached_state(&dir.path().join("42.json"), &connecting).unwrap();
+        let shell = attached_shell(10, 42, 12345, dir.path()).unwrap();
+        assert_eq!(shell.folder_source, FolderSource::Fallback);
+        assert_eq!(shell.launch_folder(), None);
+
+        // An existing local folder (e.g. local multiplexer) is marked `Local`.
+        let local_dir = dir.path().join("local-proj");
+        std::fs::create_dir_all(&local_dir).unwrap();
+        let mut local_state = state.clone();
+        local_state.folder = Some(local_dir.to_string_lossy().into_owned());
+        local_state.checkout = None;
+        space_session::write_attached_state(&dir.path().join("42.json"), &local_state).unwrap();
+        let shell = attached_shell(10, 42, 12345, dir.path()).unwrap();
+        assert_eq!(shell.folder_source, FolderSource::Local);
+        assert_eq!(shell.launch_folder(), Some(local_dir.as_path()));
 
         // Empty or blank restore argv is ignored.
         let mut empty_restore = state;

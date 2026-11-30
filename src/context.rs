@@ -201,6 +201,7 @@ mod tests {
                     inner_pid: Some(7777),
                     session: None,
                     folder: Folder::here("/p"),
+                    folder_source: crate::terminal::FolderSource::Local,
                     checkout: None,
                     program: None,
                     agent: None,

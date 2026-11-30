@@ -178,8 +178,8 @@ pub fn open_terminal(opts: TerminalOptions) -> Result<()> {
                     live.terminals
                         .get(&caller.space)
                         .and_then(|list| list.iter().find(|t| t.address == window))
-                        .map(|t| t.shell.folder.path().to_path_buf())
-                        .filter(|dir| dir.is_dir())
+                        .and_then(|t| t.shell.launch_folder())
+                        .map(Path::to_path_buf)
                 }) {
                     Some(dir) => dir,
                     None => live::space_folder(&hypr, &caller.space)?,

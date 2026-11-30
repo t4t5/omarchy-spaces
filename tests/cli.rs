@@ -5608,6 +5608,60 @@ fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() 
     let pinned = rows.iter().find(|r| r["id"] == id2).unwrap();
     assert_eq!(pinned["label"], "api");
     assert_eq!(pinned["folder"], pinned_dir.to_str().unwrap());
+
+    // Writing `attached/<pid>.json` at startup with `folder: None` (before
+    // connecting, while the process's cwd is an existing local dir) must not
+    // lock the space's folder to that local dir once the remote folder arrives.
+    let created_connecting: Value = serde_json::from_str(&env.ok(&[
+        "new",
+        "--silent",
+        "--json",
+        "--exec",
+        "--",
+        "space-rex",
+        "attach",
+        "hal-1:pane-3",
+    ]))
+    .unwrap();
+    let id3 = created_connecting["id"].as_str().unwrap();
+    let win3 = created_connecting["window"].as_str().unwrap();
+    let pid3 = 1000 + u32::from_str_radix(win3.trim_start_matches("0x"), 16).unwrap();
+
+    // Process's own cwd is the focused local folder, and startup attached state
+    // only reports `session` before connecting.
+    std::os::unix::fs::symlink(&local_app, env.cwds().join(pid3.to_string())).unwrap();
+    fs::write(
+        env.cwds().join(format!("{pid3}.attached")),
+        json!({
+            "session": { "provider": "rex", "token": "hal-1:pane-3" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rows = env.ls_json();
+    let connecting = rows.iter().find(|r| r["id"] == id3).unwrap();
+    assert_eq!(connecting["label"], id3);
+    assert!(connecting["folder"].is_null());
+
+    // Once connected, the remote checkout cleanly becomes the space's folder.
+    fs::write(
+        env.cwds().join(format!("{pid3}.attached")),
+        json!({
+            "session": { "provider": "rex", "token": "hal-1:pane-3" },
+            "folder": "/nonexistent-remote/srv/api/src",
+            "checkout": "/nonexistent-remote/srv/api",
+            "program": "claude",
+            "restore": ["/usr/bin/space-rex", "attach", "hal-1:pane-3"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let rows = env.ls_json();
+    let connected = rows.iter().find(|r| r["id"] == id3).unwrap();
+    assert_eq!(connected["label"], "api");
+    assert_eq!(connected["folder"], "/nonexistent-remote/srv/api");
 }
 
 #[test]
