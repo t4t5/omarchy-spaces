@@ -84,6 +84,14 @@ pub struct ViewBlock {
     pub window_label: Option<String>,
 }
 
+/// A session made by [`RexControl::create_session`](crate::RexControl::create_session).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSession {
+    pub session_id: String,
+    /// The shell block in its first window, when it was made with one.
+    pub block_id: Option<String>,
+}
+
 /// Options for launching a `com.superlogical.terminal.shell` block.
 #[derive(Debug, Clone, Default)]
 pub struct ShellBlockOptions<'a> {
@@ -116,7 +124,7 @@ pub struct BlockProcess {
 }
 
 /// One status record returned by `com.superlogical.terminal.program_status`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 pub struct ProgramStatusRecord {
     #[serde(default)]
     pub id: String,

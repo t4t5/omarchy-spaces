@@ -15,11 +15,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use rex_client::{
-    self as client, CONTROL_TIMEOUT, Endpoint, Message, RexControl, destroy_if_empty,
-    find_block_session, is_default_window_label, parse_session_list, session_blocks,
-    session_is_listed, view_contains_block, view_has_other_block, view_window_for_block,
+    self as client, CONTROL_TIMEOUT, Endpoint, Event, RexControl, SessionEvent, ViewBlock,
+    is_default_window_label,
 };
-use serde_json::{Map, Value, json};
 
 /// One live shell block announced by [`watch_sessions`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,12 +99,12 @@ impl UndoCloser {
     /// connection. Drops the connection if Rex closed it.
     pub fn poll_connection(&mut self) {
         let alive = match self.ctrl.as_mut() {
-            Some(ctrl) => matches!(ctrl.ws.drain_nonblocking(), Ok(true)),
+            Some(ctrl) => ctrl.discard_pending(),
             None => return,
         };
         if !alive {
             if let Some(ctrl) = self.ctrl.take() {
-                ctrl.ws.close();
+                ctrl.close();
             }
             self.stack.clear();
         }
@@ -129,58 +127,52 @@ impl UndoCloser {
         }
         let ctrl = self.ctrl.as_mut().expect("connected");
         let found = match session_hint {
-            Some(hint) => match ctrl.call("session.attach", json!({ "session_id": hint })) {
-                Ok(view) if view_contains_block(&view, block_id) => Some((hint.to_string(), view)),
-                _ => find_block_session(ctrl, block_id, None),
+            Some(hint) => match ctrl.attach_session(hint) {
+                Ok(view) if view.contains_block(block_id) => Some((hint.to_string(), view)),
+                _ => ctrl.find_block_session(block_id, None),
             },
-            None => find_block_session(ctrl, block_id, None),
+            None => ctrl.find_block_session(block_id, None),
         };
         let Some((session_id, view)) = found else {
             let _ = ctrl.take_events();
             if self.stack.is_empty()
                 && let Some(ctrl) = self.ctrl.take()
             {
-                ctrl.ws.close();
+                ctrl.close();
             }
             return Ok(());
         };
 
-        let has_other = view_has_other_block(&view, block_id);
-        let (method, undo_payload, plain_payload) = if has_other {
-            (
-                "block.close",
-                json!({ "session_id": session_id, "block_id": block_id, "undoable": true }),
-                json!({ "session_id": session_id, "block_id": block_id }),
-            )
-        } else {
-            (
-                "session.destroy",
-                json!({ "session_id": session_id, "undoable": true }),
-                json!({ "session_id": session_id }),
-            )
+        let has_other = view.has_other_block(block_id);
+        let close = |ctrl: &mut RexControl, undoable: bool| {
+            if has_other {
+                ctrl.close_block(&session_id, block_id, undoable)
+            } else {
+                ctrl.destroy_session(&session_id, undoable)
+            }
         };
 
         let held = if undoable {
-            match ctrl.call(method, undo_payload) {
-                Ok(_) => true,
+            match close(ctrl, true) {
+                Ok(()) => true,
                 Err(err) if err.api().is_some() => {
                     // Older Rex server without `undoable` support: fall back to a plain close.
-                    let _ = ctrl.call(method, plain_payload)?;
+                    close(ctrl, false)?;
                     false
                 }
                 Err(err) => {
                     if let Some(ctrl) = self.ctrl.take() {
-                        ctrl.ws.close();
+                        ctrl.close();
                     }
                     self.stack.clear();
                     return Err(err);
                 }
             }
         } else {
-            if let Err(err) = ctrl.call(method, plain_payload) {
+            if let Err(err) = close(ctrl, false) {
                 if err.api().is_none() {
                     if let Some(ctrl) = self.ctrl.take() {
-                        ctrl.ws.close();
+                        ctrl.close();
                     }
                     self.stack.clear();
                 }
@@ -195,7 +187,7 @@ impl UndoCloser {
         } else if self.stack.is_empty()
             && let Some(ctrl) = self.ctrl.take()
         {
-            ctrl.ws.close();
+            ctrl.close();
         }
         Ok(())
     }
@@ -210,7 +202,7 @@ impl UndoCloser {
         {
             self.stack.clear();
             if let Some(ctrl) = self.ctrl.take() {
-                ctrl.ws.close();
+                ctrl.close();
             }
         }
     }
@@ -223,13 +215,13 @@ impl UndoCloser {
             self.stack.clear();
             return 0;
         };
-        let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
+        let _ = ctrl.set_timeouts(Some(CONTROL_TIMEOUT));
         let mut undone = 0;
         while let Some(closed_at) = self.stack.pop() {
             if now.saturating_duration_since(closed_at) > grace {
                 break;
             }
-            match ctrl.call("client.undo_close", json!({})) {
+            match ctrl.undo_close() {
                 Ok(_) => {
                     let _ = ctrl.take_events();
                     undone += 1;
@@ -238,7 +230,7 @@ impl UndoCloser {
             }
         }
         self.stack.clear();
-        ctrl.ws.close();
+        ctrl.close();
         undone
     }
 }
@@ -253,36 +245,27 @@ pub fn transfer_block(
     dest_label: Option<&str>,
 ) -> Result<Option<String>> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
-    let Some((source_session, source_view)) = find_block_session(&mut ctrl, block_id, None) else {
+    let Some((source_session, source_view)) = ctrl.find_block_session(block_id, None) else {
         return Ok(None);
     };
 
-    let existing_dest = dest_session_id
-        .map(String::from)
-        .filter(|sid| *sid == source_session || session_is_listed(&mut ctrl, sid).unwrap_or(false));
+    let existing_dest = dest_session_id.map(String::from).filter(|sid| {
+        *sid == source_session
+            || ctrl
+                .list_sessions()
+                .is_ok_and(|sessions| sessions.iter().any(|s| s.id == *sid))
+    });
 
     let (to_session_id, created_dest) = match existing_dest {
         Some(sid) => (sid, false),
-        None => {
-            let mut payload = Map::new();
-            if let Some(label) = dest_label.filter(|l| !l.is_empty()) {
-                payload.insert("label".into(), json!(label));
-            }
-            let resp = ctrl.call("session.create", Value::Object(payload))?;
-            let sid = resp
-                .get("session_id")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .ok_or_else(|| anyhow!("Rex session.create returned no session_id"))?;
-            (sid, true)
-        }
+        None => (ctrl.create_session(dest_label, None)?.session_id, true),
     };
 
     if source_session == to_session_id {
         return Ok(Some(to_session_id));
     }
 
-    let Some(window_id) = view_window_for_block(&source_view, block_id) else {
+    let Some(window_id) = source_view.window_for_block(block_id) else {
         if created_dest {
             let _ = destroy_session(&mut ctrl, &to_session_id);
         }
@@ -291,29 +274,21 @@ pub fn transfer_block(
         ));
     };
 
-    let _ = ctrl.call("session.attach", json!({ "session_id": source_session }))?;
-    if let Err(err) = ctrl.call(
-        "session.transfer_window",
-        json!({
-            "session_id": source_session,
-            "window_id": window_id,
-            "to_session_id": to_session_id,
-        }),
-    ) {
+    ctrl.attach_session(&source_session)?;
+    if let Err(err) = ctrl.transfer_window(&source_session, window_id, &to_session_id) {
         if created_dest {
             let _ = destroy_session(&mut ctrl, &to_session_id);
         }
         return Err(err.into());
     }
 
-    destroy_if_empty(&mut ctrl, &source_session, block_id);
+    ctrl.destroy_if_empty(&source_session, block_id);
     Ok(Some(to_session_id))
 }
 
 fn destroy_session(ctrl: &mut RexControl, session_id: &str) -> client::Result<()> {
-    let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
-    let _ = ctrl.call("session.destroy", json!({ "session_id": session_id }))?;
-    Ok(())
+    ctrl.attach_session(session_id)?;
+    ctrl.destroy_session(session_id, false)
 }
 
 /// Tracks `session_id -> (label, ordered block_ids)`.
@@ -330,14 +305,10 @@ pub fn watch_sessions(
     emit: &mut dyn FnMut(RexEvent) -> Result<()>,
 ) -> Result<()> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
-    let (initial_sessions, all_attached) =
-        match ctrl.call("session.attach_all", json!({ "event_scope": "session" })) {
-            Ok(resp) => (parse_session_list(&resp), true),
-            Err(_) => {
-                let resp = ctrl.call("session.list", json!({}))?;
-                (parse_session_list(&resp), false)
-            }
-        };
+    let (initial_sessions, all_attached) = match ctrl.attach_all() {
+        Ok(sessions) => (sessions, true),
+        Err(_) => (ctrl.list_sessions()?, false),
+    };
 
     let mut tracked = Tracked::new();
     for item in initial_sessions {
@@ -359,24 +330,11 @@ pub fn watch_sessions(
     }
     emit(RexEvent::Ready)?;
 
-    ctrl.ws
-        .set_timeouts(None)
+    ctrl.set_timeouts(None)
         .context("configuring Rex watch connection")?;
     loop {
-        for ev in ctrl.take_events() {
-            handle_watch_event(&mut ctrl, all_attached, &mut tracked, &ev, emit)?;
-        }
-        let text = match ctrl.ws.recv().context("reading Rex watch event")? {
-            Message::Text(text) => text,
-            Message::Close { .. } => return Err(client::Error::Closed.into()),
-            Message::Binary(_) => continue,
-        };
-        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
-            continue;
-        };
-        if frame.get("type").and_then(Value::as_str) == Some("event") {
-            handle_watch_event(&mut ctrl, all_attached, &mut tracked, &frame, emit)?;
-        }
+        let event = ctrl.next_event().context("reading Rex watch event")?;
+        handle_watch_event(&mut ctrl, all_attached, &mut tracked, event, emit)?;
     }
 }
 
@@ -384,98 +342,63 @@ fn handle_watch_event(
     ctrl: &mut RexControl,
     all_attached: bool,
     tracked: &mut Tracked,
-    frame: &Value,
+    event: Event,
     emit: &mut dyn FnMut(RexEvent) -> Result<()>,
 ) -> Result<()> {
-    let payload = frame.get("payload").unwrap_or(&Value::Null);
-    let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
-    let inner = payload.get("payload").unwrap_or(&Value::Null);
-
-    match kind {
-        "session_created" => {
-            let sess = inner.get("session").unwrap_or(inner);
-            let Some(sid) = sess
-                .get("session_id")
-                .or_else(|| sess.get("id"))
-                .and_then(Value::as_str)
-            else {
-                return Ok(());
-            };
-            let label = sess
-                .get("label")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            sync_watched_session(ctrl, all_attached, tracked, sid, label, emit)?;
+    match event {
+        Event::SessionCreated(session) => {
+            sync_watched_session(
+                ctrl,
+                all_attached,
+                tracked,
+                &session.id,
+                session.label,
+                emit,
+            )?;
         }
-        "session_destroyed" => {
-            let Some(sid) = inner.get("session_id").and_then(Value::as_str) else {
-                return Ok(());
-            };
-            if let Some((_, blocks)) = tracked.remove(sid) {
+        Event::SessionDestroyed { session_id } => {
+            if let Some((_, blocks)) = tracked.remove(&session_id) {
                 for block_id in blocks {
                     emit(RexEvent::Down {
-                        session_id: sid.to_string(),
+                        session_id: session_id.clone(),
                         block_id,
                     })?;
                 }
             }
         }
-        "session_event" => {
-            let Some(sid) = inner.get("session_id").and_then(Value::as_str) else {
-                return Ok(());
-            };
-            let ev = inner.get("event").unwrap_or(&Value::Null);
-            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-            let ev_payload = ev.get("payload").unwrap_or(&Value::Null);
-            match ev_type {
-                "session_label_changed" => {
-                    let label = ev_payload
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
-                    if let Some((cur_label, _)) = tracked.get_mut(sid) {
-                        *cur_label = label.clone();
-                    }
-                    emit(RexEvent::SessionLabelChanged {
-                        session_id: sid.to_string(),
-                        label,
-                    })?;
+        Event::Session { session_id, event } => match event {
+            SessionEvent::LabelChanged { label } => {
+                if let Some((cur_label, _)) = tracked.get_mut(&session_id) {
+                    *cur_label = label.clone();
                 }
-                "window_label_changed" => {
-                    let Some(window_id) = ev_payload.get("window_id").and_then(Value::as_str)
-                    else {
-                        return Ok(());
-                    };
-                    emit(RexEvent::WindowLabelChanged {
-                        session_id: sid.to_string(),
-                        window_id: window_id.to_string(),
-                        label: chosen_window_label(ev_payload.get("label").and_then(Value::as_str)),
-                    })?;
-                }
-                "block_closed" => {
-                    if let Some(block_id) = ev_payload.get("block_id").and_then(Value::as_str) {
-                        if let Some((_, blocks)) = tracked.get_mut(sid) {
-                            blocks.retain(|b| b != block_id);
-                        }
-                        emit(RexEvent::Down {
-                            session_id: sid.to_string(),
-                            block_id: block_id.to_string(),
-                        })?;
-                    }
-                }
-                "block_created"
-                | "window_created"
-                | "window_closed"
-                | "window_transferred"
-                | "session_view_changed" => {
-                    let label = tracked.get(sid).and_then(|(l, _)| l.clone());
-                    sync_watched_session(ctrl, all_attached, tracked, sid, label, emit)?;
-                }
-                _ => {}
+                emit(RexEvent::SessionLabelChanged { session_id, label })?;
             }
-        }
+            SessionEvent::WindowLabelChanged { window_id, label } => {
+                emit(RexEvent::WindowLabelChanged {
+                    session_id,
+                    window_id,
+                    label: chosen_window_label(label.as_deref()),
+                })?;
+            }
+            SessionEvent::BlockClosed { block_id } => {
+                if let Some((_, blocks)) = tracked.get_mut(&session_id) {
+                    blocks.retain(|b| *b != block_id);
+                }
+                emit(RexEvent::Down {
+                    session_id,
+                    block_id,
+                })?;
+            }
+            SessionEvent::BlockCreated
+            | SessionEvent::WindowCreated
+            | SessionEvent::WindowClosed
+            | SessionEvent::WindowTransferred
+            | SessionEvent::ViewChanged => {
+                let label = tracked.get(&session_id).and_then(|(l, _)| l.clone());
+                sync_watched_session(ctrl, all_attached, tracked, &session_id, label, emit)?;
+            }
+            _ => {}
+        },
         _ => {}
     }
     Ok(())
@@ -489,7 +412,7 @@ fn sync_watched_session(
     label: Option<String>,
     emit: &mut dyn FnMut(RexEvent) -> Result<()>,
 ) -> Result<()> {
-    let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
+    let _ = ctrl.set_timeouts(Some(CONTROL_TIMEOUT));
     let blocks = session_blocks(ctrl, session_id, all_attached);
     let new_ids: Vec<String> = blocks.iter().map(|b| b.block_id.clone()).collect();
     let new_set: HashSet<&str> = new_ids.iter().map(String::as_str).collect();
@@ -525,8 +448,23 @@ fn sync_watched_session(
     }
 
     tracked.insert(session_id.to_string(), (eff_label, new_ids));
-    let _ = ctrl.ws.set_timeouts(None);
+    let _ = ctrl.set_timeouts(None);
     Ok(())
+}
+
+/// Lists the shell blocks in `session_id`, or nothing if Rex can't show it.
+///
+/// With `attached_all` (after a successful `session.attach_all`) this reads
+/// the session with `session.view`, falling back to `session.attach`;
+/// otherwise it attaches `ctrl` to the session with `session.attach`.
+fn session_blocks(ctrl: &mut RexControl, session_id: &str, attached_all: bool) -> Vec<ViewBlock> {
+    let view = if attached_all {
+        ctrl.view_session(session_id)
+            .or_else(|_| ctrl.attach_session(session_id))
+    } else {
+        ctrl.attach_session(session_id)
+    };
+    view.map(|v| v.shell_blocks()).unwrap_or_default()
 }
 
 /// A block's working directory: what its shell last reported (`pwd`), or
@@ -535,16 +473,12 @@ fn block_cwd(ctrl: &mut RexControl, session_id: &str, block_id: &str) -> Option<
     if let Ok(Some(pwd)) = ctrl.block_pwd(session_id, block_id) {
         return Some(pwd);
     }
-    if let Ok(proc_resp) = ctrl.block_method(session_id, block_id, "process", json!({}))
-        && let Some(cwd) = proc_resp
-            .get("child")
-            .and_then(|c| c.get("cwd"))
-            .and_then(Value::as_str)
-            .filter(|c| !c.is_empty())
-    {
-        return Some(PathBuf::from(cwd));
-    }
-    None
+    let process = ctrl.block_process(session_id, block_id).ok()?;
+    process
+        .child?
+        .cwd
+        .filter(|c| !c.is_empty())
+        .map(PathBuf::from)
 }
 
 #[cfg(test)]
@@ -552,6 +486,7 @@ mod tests {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
 
+    use serde_json::{Value, json};
     use tungstenite::Message as WsMessage;
     use tungstenite::handshake::server::{Request, Response};
 

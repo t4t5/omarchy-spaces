@@ -12,16 +12,15 @@
 use std::fs;
 use std::io;
 use std::os::fd::AsFd;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rex_client::{
-    AttachLookup, CONTROL_TIMEOUT, Endpoint, Message, RexControl, connect_for_attach,
-    destroy_if_empty, find_block_session, open_terminal_stream, parse_file_uri, session_is_listed,
-    view_contains_block,
+    AttachLookup, BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, ProcessInfo,
+    ProgramStatusRecord, RexControl, SessionEvent, connect_for_attach, open_terminal_stream,
 };
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
-use serde_json::{Value, json};
 
 use crate::error::{Error, Result, TerminalContext};
 use crate::queries::{ApcStripper, QueryFilter, SnapshotSkipper};
@@ -203,27 +202,21 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
 
     'reconnect: loop {
         // Seed process, cwd, and status before opening the data stream.
-        if let Ok(proc_resp) = ctrl.block_method(&session_id, &block_id, "process", json!({})) {
-            tracker.apply_process_response(&proc_resp);
+        if let Ok(process) = ctrl.block_process(&session_id, &block_id) {
+            tracker.apply_process(&process);
         }
-        if let Ok(pwd_resp) = ctrl.block_method(&session_id, &block_id, "pwd", json!({})) {
-            tracker.apply_pwd_response(&pwd_resp);
+        if let Ok(Some(pwd)) = ctrl.block_pwd(&session_id, &block_id) {
+            tracker.apply_pwd(&pwd);
         }
         let initial_status_osc = ctrl
-            .block_method(&session_id, &block_id, "program_status", json!({}))
-            .ok()
-            .map(|resp| osc_7501_from_snapshot(&resp))
+            .block_program_status(&session_id, &block_id)
+            .map(|records| osc_7501_from_snapshot(&records))
             .unwrap_or_default();
         hooks.on_block_state(&tracker.state());
 
         if is_tty {
             let (cols, rows) = get_winsize();
-            let _ = ctrl.block_method(
-                &session_id,
-                &block_id,
-                "resize",
-                json!({ "columns": cols, "rows": rows }),
-            );
+            let _ = ctrl.block_resize(&session_id, &block_id, cols, rows);
         }
 
         // Connect terminal data WebSocket.
@@ -231,7 +224,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
             match open_terminal_stream(&opts.endpoint, &mut ctrl, &session_id, &block_id) {
                 Ok(stream) => stream,
                 Err(_) if opts.reconnect => {
-                    ctrl.ws.close();
+                    ctrl.close();
                     match reconnect_loop(
                         &opts.endpoint,
                         &mut session_id,
@@ -250,7 +243,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     }
                 }
                 Err(err) => {
-                    ctrl.ws.close();
+                    ctrl.close();
                     return Err(err.into());
                 }
             };
@@ -258,30 +251,16 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
         let nonce = data_stream.nonce;
 
         // Replay current terminal screen as VT escape sequences.
-        let fmt = ctrl
-            .block_method(
-                &session_id,
-                &block_id,
-                "format",
-                json!({
-                    "format": "vt",
-                    "extra_cursor": true,
-                    "extra_modes": true,
-                    "extra_style": true,
-                }),
-            )
-            .unwrap_or_else(|_| json!({}));
-        let initial_vt = fmt
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .as_bytes();
+        let initial_vt = ctrl
+            .block_format_vt(&session_id, &block_id)
+            .unwrap_or_default();
+        let initial_vt = initial_vt.as_bytes();
 
-        ctrl.ws
+        ctrl.set_timeouts(None)?;
+        data_ws
             .set_timeouts(None)
-            .and_then(|()| data_ws.set_timeouts(None))
             .map_err(|source| rex_client::Error::Io {
-                during: "configuring Rex connections",
+                during: "configuring Rex data stream",
                 source,
             })?;
 
@@ -340,20 +319,14 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     }
                 }
                 loop {
-                    match ctrl.ws.try_recv() {
+                    match ctrl.try_next_event() {
                         Ok(None) => break,
-                        Ok(Some(Message::Close { .. })) => {
-                            outcome = Some(LoopOutcome::TransportDropped);
-                            break 'main;
-                        }
-                        Ok(Some(Message::Text(payload))) => {
-                            if let Some(exit) = handle_control_frame(&payload, &mut tracker, hooks)
-                            {
+                        Ok(Some(event)) => {
+                            if let Some(exit) = handle_event(&event, &mut tracker, hooks) {
                                 outcome = Some(LoopOutcome::from(exit));
                                 break 'main;
                             }
                         }
-                        Ok(Some(_)) => {}
                         Err(_) => {
                             outcome = Some(LoopOutcome::TransportDropped);
                             break 'main;
@@ -363,7 +336,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
 
                 let ready = match poll_inputs(
                     &data_ws,
-                    &ctrl.ws,
+                    &ctrl,
                     &hup,
                     stdin_open.then_some(&stdin),
                     winch.as_ref(),
@@ -386,12 +359,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                 {
                     winch.drain();
                     let (cols, rows) = get_winsize();
-                    let _ = ctrl.send_block_method_async(
-                        &session_id,
-                        &block_id,
-                        "resize",
-                        json!({ "columns": cols, "rows": rows }),
-                    );
+                    let _ = ctrl.send_block_resize(&session_id, &block_id, cols, rows);
                 }
 
                 if ready.stdin {
@@ -406,12 +374,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                         let text = take_valid_utf8(&mut utf8_carry, raw);
                         if !text.is_empty()
                             && ctrl
-                                .send_block_method_async(
-                                    &session_id,
-                                    &block_id,
-                                    "write",
-                                    json!({ "data": text }),
-                                )
+                                .send_block_write(&session_id, &block_id, &text)
                                 .is_err()
                         {
                             outcome = Some(LoopOutcome::TransportDropped);
@@ -438,9 +401,9 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                 // following `session.destroy` emits `session_destroyed`) on
                 // the old session while keeping the block alive in the
                 // destination session. Follow it in-place if it moved.
-                let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
+                let _ = ctrl.set_timeouts(Some(CONTROL_TIMEOUT));
                 if let Some((new_session_id, _)) =
-                    find_block_session(&mut ctrl, &block_id, Some(&session_id))
+                    ctrl.find_block_session(&block_id, Some(&session_id))
                 {
                     session_id = new_session_id;
                     tracker.session_id = session_id.clone();
@@ -448,16 +411,16 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     continue 'reconnect;
                 }
                 if matches!(outcome, Some(LoopOutcome::BlockClosed)) {
-                    destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                    ctrl.destroy_if_empty(&session_id, &block_id);
                 }
                 if osc7577_reported && let Some(ref token) = osc7577_token {
                     emit_osc_7577_clear(pid, token);
                 }
-                ctrl.ws.close();
+                ctrl.close();
                 return Ok(());
             }
             Some(LoopOutcome::TransportDropped) if opts.reconnect => {
-                ctrl.ws.close();
+                ctrl.close();
                 match reconnect_loop(
                     &opts.endpoint,
                     &mut session_id,
@@ -476,23 +439,17 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                 }
             }
             Some(LoopOutcome::Exit(reason)) => {
-                let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
+                let _ = ctrl.set_timeouts(Some(CONTROL_TIMEOUT));
                 match reason {
                     ExitReason::Hangup
                         if opts.close_on_hangup && hooks.should_close_on_hangup() =>
                     {
-                        let _ = ctrl.call(
-                            "block.close",
-                            json!({ "session_id": session_id, "block_id": block_id }),
-                        );
-                        destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                        let _ = ctrl.close_block(&session_id, &block_id, false);
+                        ctrl.destroy_if_empty(&session_id, &block_id);
                     }
                     ExitReason::ProcessEnded => {
-                        if !destroy_if_empty(&mut ctrl, &session_id, &block_id) {
-                            let _ = ctrl.call(
-                                "block.close",
-                                json!({ "session_id": session_id, "block_id": block_id }),
-                            );
+                        if !ctrl.destroy_if_empty(&session_id, &block_id) {
+                            let _ = ctrl.close_block(&session_id, &block_id, false);
                         }
                         if osc7577_reported && let Some(ref token) = osc7577_token {
                             emit_osc_7577_clear(pid, token);
@@ -505,11 +462,11 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     }
                     _ => {}
                 }
-                ctrl.ws.close();
+                ctrl.close();
                 return Ok(());
             }
             _ => {
-                ctrl.ws.close();
+                ctrl.close();
                 return Ok(());
             }
         }
@@ -593,34 +550,35 @@ fn reconnect_loop(
             }
             continue;
         };
-        match next_ctrl.call("session.attach", json!({ "session_id": *session_id })) {
-            Ok(view) if view_contains_block(&view, block_id) => {
+        match next_ctrl.attach_session(session_id) {
+            Ok(view) if view.contains_block(block_id) => {
                 return ReconnectResult::Connected(Box::new(next_ctrl));
             }
             Ok(_) => {
                 if let Some((new_session_id, _)) =
-                    find_block_session(&mut next_ctrl, block_id, Some(session_id))
+                    next_ctrl.find_block_session(block_id, Some(session_id))
                 {
                     *session_id = new_session_id;
                     tracker.session_id = session_id.clone();
                     hooks.on_block_state(&tracker.state());
                     return ReconnectResult::Connected(Box::new(next_ctrl));
                 }
-                next_ctrl.ws.close();
+                next_ctrl.close();
                 return ReconnectResult::Done;
             }
             Err(_) => {
                 if let Some((new_session_id, _)) =
-                    find_block_session(&mut next_ctrl, block_id, Some(session_id))
+                    next_ctrl.find_block_session(block_id, Some(session_id))
                 {
                     *session_id = new_session_id;
                     tracker.session_id = session_id.clone();
                     hooks.on_block_state(&tracker.state());
                     return ReconnectResult::Connected(Box::new(next_ctrl));
                 }
-                let gone =
-                    session_is_listed(&mut next_ctrl, session_id).is_ok_and(|listed| !listed);
-                next_ctrl.ws.close();
+                let gone = next_ctrl
+                    .list_sessions()
+                    .is_ok_and(|sessions| !sessions.iter().any(|s| s.id == *session_id));
+                next_ctrl.close();
                 if gone {
                     return ReconnectResult::Done;
                 }
@@ -686,20 +644,17 @@ fn close_block(
 ) -> rex_client::Result<()> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let found = match session_hint {
-        Some(hint) => match ctrl.call("session.attach", json!({ "session_id": hint })) {
-            Ok(view) if view_contains_block(&view, block_id) => Some(hint.to_string()),
-            _ => find_block_session(&mut ctrl, block_id, None).map(|(id, _)| id),
+        Some(hint) => match ctrl.attach_session(hint) {
+            Ok(view) if view.contains_block(block_id) => Some(hint.to_string()),
+            _ => ctrl.find_block_session(block_id, None).map(|(id, _)| id),
         },
-        None => find_block_session(&mut ctrl, block_id, None).map(|(id, _)| id),
+        None => ctrl.find_block_session(block_id, None).map(|(id, _)| id),
     };
     let Some(session_id) = found else {
         return Ok(());
     };
-    let _ = ctrl.call(
-        "block.close",
-        json!({ "session_id": session_id, "block_id": block_id }),
-    );
-    destroy_if_empty(&mut ctrl, &session_id, block_id);
+    let _ = ctrl.close_block(&session_id, block_id, false);
+    ctrl.destroy_if_empty(&session_id, block_id);
     Ok(())
 }
 
@@ -767,18 +722,12 @@ fn forward_data(
     write_all_fd(io::stdout(), &clean).is_ok()
 }
 
-fn handle_control_frame(
-    payload: &str,
+fn handle_event(
+    event: &Event,
     tracker: &mut BlockTracker,
     hooks: &mut dyn AttachHooks,
 ) -> Option<BlockExit> {
-    let Ok(ev) = serde_json::from_str::<Value>(payload) else {
-        return None;
-    };
-    if ev.get("type").and_then(Value::as_str) != Some("event") {
-        return None;
-    }
-    let outcome = tracker.apply_event(&ev);
+    let outcome = tracker.apply_event(event);
     if !outcome.osc_7501.is_empty() {
         let _ = write_all_fd(io::stdout(), &outcome.osc_7501);
     }
@@ -837,14 +786,11 @@ fn append_osc_7501(out: &mut Vec<u8>, state: &str, id: &str) {
     report.encode_into(out, bellwether::Terminator::St);
 }
 
-fn osc_7501_from_snapshot(resp: &Value) -> Vec<u8> {
+fn osc_7501_from_snapshot(records: &[ProgramStatusRecord]) -> Vec<u8> {
     let mut out = Vec::new();
-    if let Some(arr) = resp.get("records").and_then(Value::as_array) {
-        for rec in arr {
-            let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
-            if let Some(state) = rec.get("state").and_then(Value::as_str) {
-                append_osc_7501(&mut out, state, id);
-            }
+    for record in records {
+        if let Some(state) = &record.state {
+            append_osc_7501(&mut out, state, &record.id);
         }
     }
     out
@@ -947,190 +893,108 @@ impl BlockTracker {
         }
     }
 
-    fn apply_process_response(&mut self, resp: &Value) -> bool {
-        let before = (
+    /// What [`BlockState`] reports, to tell whether an update changed it.
+    fn snapshot(&self) -> (Option<u32>, Option<u32>, Option<String>, Option<String>) {
+        (
             self.child_pid,
             self.foreground_pid,
             self.folder.clone(),
             self.program.clone(),
-        );
-        if let Some(child) = resp.get("child") {
-            if let Some(pid) = child.get("pid").and_then(Value::as_u64) {
-                self.child_pid = u32::try_from(pid).ok();
+        )
+    }
+
+    fn apply_process(&mut self, process: &BlockProcess) -> bool {
+        let before = self.snapshot();
+        if let Some(child) = &process.child {
+            if let Some(pid) = child.pid {
+                self.child_pid = Some(pid);
             }
-            if let Some(cwd) = child
-                .get("cwd")
-                .and_then(Value::as_str)
-                .filter(|c| !c.is_empty())
-            {
+            if let Some(cwd) = child.cwd.as_deref().filter(|c| !c.is_empty()) {
                 self.folder = Some(cwd.to_string());
             }
         }
-        if let Some(fg) = resp.get("foreground") {
+        if let Some(fg) = &process.foreground {
             self.apply_foreground(fg);
         }
-        before
-            != (
-                self.child_pid,
-                self.foreground_pid,
-                self.folder.clone(),
-                self.program.clone(),
-            )
+        before != self.snapshot()
     }
 
-    fn apply_foreground(&mut self, fg: &Value) {
-        let fg_pid = fg
-            .get("pid")
-            .and_then(Value::as_u64)
-            .and_then(|p| u32::try_from(p).ok());
-        self.foreground_pid = fg_pid;
+    fn apply_foreground(&mut self, fg: &ProcessInfo) {
+        self.foreground_pid = fg.pid;
         if self.folder.is_none()
-            && let Some(cwd) = fg
-                .get("cwd")
-                .and_then(Value::as_str)
-                .filter(|c| !c.is_empty())
+            && let Some(cwd) = fg.cwd.as_deref().filter(|c| !c.is_empty())
         {
             self.folder = Some(cwd.to_string());
         }
         let path_is_shell = fg
-            .get("path")
-            .and_then(Value::as_str)
+            .path
+            .as_deref()
             .is_some_and(|p| is_known_shell_path(p, &self.known_shells));
-        let is_prompt = (fg_pid.is_some() && fg_pid == self.child_pid) || path_is_shell;
-        if is_prompt {
-            self.program = None;
+        let is_prompt = (fg.pid.is_some() && fg.pid == self.child_pid) || path_is_shell;
+        self.program = if is_prompt {
+            None
         } else {
-            self.program = fg
-                .get("name")
-                .and_then(Value::as_str)
+            fg.name
+                .as_deref()
                 .map(|n| n.split_once(": ").map_or(n, |(b, _)| b).trim())
                 .filter(|n| !n.is_empty())
-                .map(String::from);
-        }
+                .map(String::from)
+        };
     }
 
-    fn apply_pwd_response(&mut self, resp: &Value) -> bool {
-        if let Some(pwd) = resp.get("pwd").and_then(Value::as_str)
-            && let Some(path) = parse_file_uri(pwd)
-            && self.folder.as_deref() != Some(path.as_str())
-        {
-            self.folder = Some(path);
-            return true;
+    fn apply_pwd(&mut self, pwd: &Path) -> bool {
+        let pwd = pwd.to_string_lossy();
+        if self.folder.as_deref() == Some(&*pwd) {
+            return false;
         }
-        false
+        self.folder = Some(pwd.into_owned());
+        true
     }
 
-    fn apply_event(&mut self, ev: &Value) -> EventOutcome {
+    fn apply_event(&mut self, event: &Event) -> EventOutcome {
         let mut outcome = EventOutcome::default();
-        let Some(outer) = ev.get("payload") else {
-            return outcome;
+        let (session_id, event) = match event {
+            Event::SessionDestroyed { session_id } => {
+                if *session_id == self.session_id {
+                    outcome.exit = Some(BlockExit::SessionDestroyed);
+                }
+                return outcome;
+            }
+            Event::Session { session_id, event } => (session_id, event),
+            _ => return outcome,
         };
-        let outer_type = outer.get("type").and_then(Value::as_str);
-        if outer_type == Some("session_destroyed") {
-            if outer
-                .get("payload")
-                .and_then(|p| p.get("session_id"))
-                .and_then(Value::as_str)
-                == Some(self.session_id.as_str())
-            {
+        if *session_id != self.session_id {
+            return outcome;
+        }
+        match event {
+            SessionEvent::Destroyed => {
                 outcome.exit = Some(BlockExit::SessionDestroyed);
             }
-            return outcome;
-        }
-        if outer_type != Some("session_event") {
-            return outcome;
-        }
-        let Some(se) = outer.get("payload") else {
-            return outcome;
-        };
-        if se.get("session_id").and_then(Value::as_str) != Some(self.session_id.as_str()) {
-            return outcome;
-        }
-        let Some(inner) = se.get("event") else {
-            return outcome;
-        };
-        match inner.get("type").and_then(Value::as_str) {
-            Some("session_destroyed") => {
-                outcome.exit = Some(BlockExit::SessionDestroyed);
+            SessionEvent::BlockClosed { block_id } if *block_id == self.block_id => {
+                outcome.exit = Some(BlockExit::BlockClosed);
             }
-            Some("block_closed") => {
-                if inner
-                    .get("payload")
-                    .and_then(|p| p.get("block_id"))
-                    .and_then(Value::as_str)
-                    == Some(self.block_id.as_str())
-                {
-                    outcome.exit = Some(BlockExit::BlockClosed);
+            SessionEvent::Block { block_id, event } if *block_id == self.block_id => match event {
+                BlockEvent::ChildExited => {
+                    outcome.exit = Some(BlockExit::ChildExited);
                 }
-            }
-            Some("block_event") => {
-                let Some(be) = inner.get("payload") else {
-                    return outcome;
-                };
-                if be.get("block_id").and_then(Value::as_str) != Some(self.block_id.as_str()) {
-                    return outcome;
+                BlockEvent::PwdChanged(pwd) => {
+                    outcome.changed = self.apply_pwd(pwd);
                 }
-                let name = be.get("name").and_then(Value::as_str).unwrap_or("");
-                let payload = be.get("payload").unwrap_or(&Value::Null);
-                match name {
-                    "child_exited" => {
-                        outcome.exit = Some(BlockExit::ChildExited);
-                    }
-                    "pwd_changed" => {
-                        outcome.changed = self.apply_pwd_response(payload);
-                    }
-                    "process_changed" => {
-                        let before = (
-                            self.child_pid,
-                            self.foreground_pid,
-                            self.folder.clone(),
-                            self.program.clone(),
-                        );
-                        if let Some(ancestors) = payload.get("ancestors").and_then(Value::as_array)
-                            && let Some(root) = ancestors.first()
-                        {
-                            if let Some(pid) = root.get("pid").and_then(Value::as_u64) {
-                                self.child_pid = u32::try_from(pid).ok();
-                            }
-                            if let Some(cwd) = root
-                                .get("cwd")
-                                .and_then(Value::as_str)
-                                .filter(|c| !c.is_empty())
-                            {
-                                self.folder = Some(cwd.to_string());
-                            }
-                        }
-                        if let Some(fg) = payload.get("foreground") {
-                            self.apply_foreground(fg);
-                        }
-                        outcome.changed = before
-                            != (
-                                self.child_pid,
-                                self.foreground_pid,
-                                self.folder.clone(),
-                                self.program.clone(),
-                            );
-                    }
-                    "program_status_changed" => {
-                        let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
-                        if let Some(state) = payload
-                            .get("record")
-                            .and_then(|r| r.get("state"))
-                            .and_then(Value::as_str)
-                        {
-                            append_osc_7501(&mut outcome.osc_7501, state, id);
-                        }
-                    }
-                    "program_status_removed" => {
-                        if let Some(ids) = payload.get("ids").and_then(Value::as_array) {
-                            for id in ids.iter().filter_map(Value::as_str) {
-                                append_osc_7501(&mut outcome.osc_7501, "clear", id);
-                            }
-                        }
-                    }
-                    _ => {}
+                BlockEvent::ProcessChanged(process) => {
+                    outcome.changed = self.apply_process(process);
                 }
-            }
+                BlockEvent::ProgramStatusChanged(record) => {
+                    if let Some(state) = &record.state {
+                        append_osc_7501(&mut outcome.osc_7501, state, &record.id);
+                    }
+                }
+                BlockEvent::ProgramStatusRemoved { ids } => {
+                    for id in ids {
+                        append_osc_7501(&mut outcome.osc_7501, "clear", id);
+                    }
+                }
+                _ => {}
+            },
             _ => {}
         }
         outcome
@@ -1141,13 +1005,33 @@ impl BlockTracker {
 mod tests {
     use super::*;
 
+    fn in_block(event: BlockEvent) -> Event {
+        Event::Session {
+            session_id: "session:s1".into(),
+            event: SessionEvent::Block {
+                block_id: "block:b1".into(),
+                event,
+            },
+        }
+    }
+
+    fn process(pid: u32, name: &str, path: &str, cwd: &str) -> ProcessInfo {
+        ProcessInfo {
+            pid: Some(pid),
+            name: Some(name.into()),
+            path: Some(path.into()),
+            cwd: Some(cwd.into()),
+        }
+    }
+
     #[test]
     fn tracks_block_events_and_emits_osc_7501() {
         let mut t = BlockTracker::new("session:s1", "block:b1", "/bin/zsh\n/bin/bash\n");
-        t.apply_process_response(&json!({
-            "child": {"pid": 100, "name": "zsh", "path": "/bin/zsh", "cwd": "/p/app"},
-            "foreground": {"pid": 100, "name": "zsh", "path": "/bin/zsh", "cwd": "/p/app"}
-        }));
+        let zsh = process(100, "zsh", "/bin/zsh", "/p/app");
+        t.apply_process(&BlockProcess {
+            child: Some(zsh.clone()),
+            foreground: Some(zsh),
+        });
         let s = t.state();
         assert_eq!(s.session_id, "session:s1");
         assert_eq!(s.block_id, "block:b1");
@@ -1155,89 +1039,62 @@ mod tests {
         assert_eq!(s.folder.as_deref(), Some("/p/app"));
         assert_eq!(s.program, None);
 
-        let out = t.apply_event(&json!({
-            "type": "event",
-            "payload": {
-                "type": "session_event",
-                "payload": {
-                    "session_id": "session:s1",
-                    "event": {
-                        "type": "block_event",
-                        "payload": {
-                            "block_id": "block:b1",
-                            "name": "process_changed",
-                            "payload": {
-                                "foreground": {"pid": 200, "name": "claude", "path": "/usr/bin/claude", "cwd": "/p/app/src"},
-                                "ancestors": [{"pid": 100, "name": "zsh", "path": "/bin/zsh", "cwd": "/p/app/src"}]
-                            }
-                        }
-                    }
-                }
-            }
-        }));
+        let out = t.apply_event(&in_block(BlockEvent::ProcessChanged(BlockProcess {
+            child: Some(process(100, "zsh", "/bin/zsh", "/p/app/src")),
+            foreground: Some(process(200, "claude", "/usr/bin/claude", "/p/app/src")),
+        })));
         assert!(out.changed && out.exit.is_none());
         assert_eq!(t.program.as_deref(), Some("claude"));
         assert_eq!(t.folder.as_deref(), Some("/p/app/src"));
 
-        let out = t.apply_event(&json!({
-            "type": "event",
-            "payload": {
-                "type": "session_event",
-                "payload": {
-                    "session_id": "session:s1",
-                    "event": {
-                        "type": "block_event",
-                        "payload": {
-                            "block_id": "block:b1",
-                            "name": "program_status_changed",
-                            "payload": {"id": "sub", "record": {"state": "blocked"}}
-                        }
-                    }
-                }
-            }
-        }));
+        let out = t.apply_event(&in_block(BlockEvent::PwdChanged("/p/other".into())));
+        assert!(out.changed);
+        assert_eq!(t.folder.as_deref(), Some("/p/other"));
+
+        let out = t.apply_event(&in_block(BlockEvent::ProgramStatusChanged(
+            ProgramStatusRecord {
+                id: "sub".into(),
+                state: Some("blocked".into()),
+                ..Default::default()
+            },
+        )));
         assert_eq!(out.osc_7501, b"\x1b]7501;state=blocked:id=sub\x1b\\");
 
-        let out = t.apply_event(&json!({
-            "type": "event",
-            "payload": {
-                "type": "session_event",
-                "payload": {
-                    "session_id": "session:s1",
-                    "event": {
-                        "type": "block_event",
-                        "payload": {
-                            "block_id": "block:b1",
-                            "name": "program_status_removed",
-                            "payload": {"ids": ["sub", ""]}
-                        }
-                    }
-                }
-            }
+        let out = t.apply_event(&in_block(BlockEvent::ProgramStatusRemoved {
+            ids: vec!["sub".into(), String::new()],
         }));
         assert_eq!(
             out.osc_7501,
             b"\x1b]7501;state=clear:id=sub\x1b\\\x1b]7501;state=clear\x1b\\"
         );
 
-        let out = t.apply_event(&json!({
-            "type": "event",
-            "payload": {
-                "type": "session_event",
-                "payload": {
-                    "session_id": "session:s1",
-                    "event": {
-                        "type": "block_event",
-                        "payload": {
-                            "block_id": "block:b1",
-                            "name": "child_exited",
-                            "payload": {"exit_code": 0}
-                        }
-                    }
-                }
-            }
-        }));
+        let other_block = Event::Session {
+            session_id: "session:s1".into(),
+            event: SessionEvent::Block {
+                block_id: "block:b2".into(),
+                event: BlockEvent::ChildExited,
+            },
+        };
+        assert_eq!(t.apply_event(&other_block).exit, None);
+
+        let out = t.apply_event(&in_block(BlockEvent::ChildExited));
         assert_eq!(out.exit, Some(BlockExit::ChildExited));
+
+        let closed = Event::Session {
+            session_id: "session:s1".into(),
+            event: SessionEvent::BlockClosed {
+                block_id: "block:b1".into(),
+            },
+        };
+        assert_eq!(t.apply_event(&closed).exit, Some(BlockExit::BlockClosed));
+
+        let destroyed = Event::SessionDestroyed {
+            session_id: "session:s1".into(),
+        };
+        assert_eq!(
+            t.apply_event(&destroyed).exit,
+            Some(BlockExit::SessionDestroyed)
+        );
     }
 
     #[test]

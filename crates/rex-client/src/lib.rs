@@ -2,19 +2,19 @@
 //! terminal data (`rex.data.terminal.v1`) WebSocket protocols over Unix
 //! sockets, TCP, and SSH stdio.
 
-pub mod client;
-pub mod data;
-pub mod endpoint;
-pub mod error;
-pub mod types;
-pub mod ws;
+mod client;
+mod data;
+mod endpoint;
+mod error;
+mod event;
+mod types;
+mod view;
+mod ws;
 
 pub use client::{
-    AttachLookup, CONTROL_TIMEOUT, REX_API_REVISION, RexControl, SHELL_FLAVOR, connect_for_attach,
-    create_session, destroy_if_empty, find_block_session, is_default_window_label,
-    list_sessions_with_blocks, new_split, new_window, parse_file_uri, parse_session_list,
-    session_blocks, session_is_listed, set_session_label, set_window_label, view_blocks,
-    view_contains_block, view_has_other_block, view_window_for_block,
+    AttachLookup, CONTROL_TIMEOUT, REX_API_REVISION, RexControl, connect_for_attach,
+    create_session, list_sessions_with_blocks, new_split, new_window, set_session_label,
+    set_window_label,
 };
 pub use data::{
     DataRejectReason, DataWelcome, TerminalDataStream, decode_server_handshake, encode_hello,
@@ -22,8 +22,10 @@ pub use data::{
 };
 pub use endpoint::{Endpoint, discover_socket, parse_socket_address};
 pub use error::{Error, InvalidEndpoint, Result};
+pub use event::{BlockEvent, Event, SessionEvent};
 pub use types::{
-    ApiError, BlockProcess, ProcessInfo, ProgramStatusRecord, RexSession, ShellBlockOptions,
-    ViewBlock, Welcome,
+    ApiError, BlockProcess, NewSession, ProcessInfo, ProgramStatusRecord, RexSession,
+    ShellBlockOptions, ViewBlock, Welcome,
 };
+pub use view::{SHELL_FLAVOR, SessionView, is_default_window_label};
 pub use ws::{Message, WebSocket};
