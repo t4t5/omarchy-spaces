@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::{Outcome, Report, parse_and_verify};
+use crate::{MAX_CLOCK_SKEW_SECS, Outcome, Report, parse_and_verify};
 
 /// Default cap on simultaneously tracked owner records per terminal.
 pub const MAX_TRACKED_RECORDS: usize = 64;
@@ -128,6 +128,23 @@ impl Tracker {
         self.records.len()
     }
 
+    /// Returns the stored record for `pid`, if any.
+    pub fn get(&self, pid: u32) -> Option<&ActiveRecord> {
+        self.records.get(&pid).map(|e| &e.record)
+    }
+
+    /// Iterates over all stored records in PID order.
+    pub fn iter(&self) -> impl Iterator<Item = &ActiveRecord> {
+        self.records.values().map(|e| &e.record)
+    }
+
+    /// Drops all stored records and replay timestamps (for example on a full
+    /// terminal reset).
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.last_accepted_time.clear();
+    }
+
     /// Verifies and applies one raw OSC 7577 payload (bytes after
     /// `ESC ] 7577 ;` and before `ST`/`BEL`). Returns `true` if stored records
     /// changed.
@@ -155,13 +172,16 @@ impl Tracker {
                         && cur_started != entry.record.started
                     {
                         self.records.remove(&pid);
+                        self.last_accepted_time.remove(&pid);
                         return true;
                     }
-                    self.last_accepted_time.insert(pid, time);
+                    self.record_accepted_time(pid, time, now_unix);
                     self.records.remove(&pid);
                     true
                 } else {
-                    self.last_accepted_time.insert(pid, time);
+                    if self.validate_owner(pid, proc).is_some() {
+                        self.record_accepted_time(pid, time, now_unix);
+                    }
                     false
                 }
             }
@@ -174,7 +194,7 @@ impl Tracker {
                 let Some(started) = self.validate_owner(pid, proc) else {
                     return self.records.remove(&pid).is_some();
                 };
-                self.last_accepted_time.insert(pid, time);
+                self.record_accepted_time(pid, time, now_unix);
                 if !self.records.contains_key(&pid)
                     && self.records.len() >= self.max_records
                     && let Some(&oldest_pid) = self
@@ -208,6 +228,15 @@ impl Tracker {
                 changed
             }
         }
+    }
+
+    fn record_accepted_time(&mut self, pid: u32, time: u64, now_unix: u64) {
+        // Any timestamp outside the clock-skew window is already rejected by
+        // `parse_and_verify`, so expired entries can be pruned safely.
+        let cutoff = now_unix.saturating_sub(MAX_CLOCK_SKEW_SECS);
+        self.last_accepted_time
+            .retain(|&k, &mut t| t >= cutoff || self.records.contains_key(&k));
+        self.last_accepted_time.insert(pid, time);
     }
 
     fn validate_owner(&self, pid: u32, proc: &impl ProcessInspector) -> Option<String> {
@@ -320,8 +349,7 @@ mod tests {
         let mut tracker = Tracker::new(100, 1000);
 
         let payload_of = |pid: u32, argv: &[&str], cwd: Option<&str>| -> Vec<u8> {
-            let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
-            let seq = format_report(pid, now_unix, &args, cwd, token).unwrap();
+            let seq = format_report(pid, now_unix, argv, cwd, token).unwrap();
             seq.strip_prefix("\x1b]7577;")
                 .unwrap()
                 .strip_suffix("\x1b\\")
@@ -331,7 +359,7 @@ mod tests {
         };
 
         // Untrusted output (wrong token) creates no record.
-        let bad_seq = format_report(200, now_unix, &["nvim".into()], None, "other-token").unwrap();
+        let bad_seq = format_report(200, now_unix, ["nvim"], None, "other-token").unwrap();
         let bad_payload = bad_seq
             .strip_prefix("\x1b]7577;")
             .unwrap()
@@ -372,9 +400,11 @@ mod tests {
         let pref = tracker.preferred(&proc).unwrap();
         assert_eq!(pref.pid, 100);
         assert!(!pref.in_shell);
+        assert_eq!(tracker.get(200).unwrap().argv, ["nvim"]);
+        assert_eq!(tracker.iter().count(), 3);
 
         // Clear for 100 falls back to 200.
-        let clear100 = format_clear(100, now_unix, token);
+        let clear100 = format_clear(100, now_unix, token).unwrap();
         let clear100_payload = clear100
             .strip_prefix("\x1b]7577;")
             .unwrap()
@@ -383,6 +413,17 @@ mod tests {
             .as_bytes();
         assert!(tracker.apply_payload(clear100_payload, token, now_unix, &proc));
         assert_eq!(tracker.preferred(&proc).unwrap().pid, 200);
+
+        // Unrelated PID clear does not populate last_accepted_time.
+        let clear400 = format_clear(400, now_unix, token).unwrap();
+        let clear400_payload = clear400
+            .strip_prefix("\x1b]7577;")
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap()
+            .as_bytes();
+        assert!(!tracker.apply_payload(clear400_payload, token, now_unix, &proc));
+        assert!(!tracker.last_accepted_time.contains_key(&400));
 
         // Owner 200 exits -> stays during 2s grace, removed after 2s, revealing 300.
         proc.remove(200);
@@ -399,5 +440,21 @@ mod tests {
         assert!(!tracker.reap_exited(t0 + Duration::from_secs(3), &proc));
         assert!(tracker.reap_exited(t0 + Duration::from_secs(5), &proc));
         assert!(tracker.preferred(&proc).is_none());
+
+        // Expired replay timestamps for cleared PIDs are pruned once past clock skew.
+        let later = now_unix + MAX_CLOCK_SKEW_SECS + 1;
+        let seq = format_report(100, later, ["nvim"], None, token).unwrap();
+        let payload = seq
+            .strip_prefix("\x1b]7577;")
+            .unwrap()
+            .strip_suffix("\x1b\\")
+            .unwrap()
+            .as_bytes();
+        assert!(tracker.apply_payload(payload, token, later, &proc));
+        assert_eq!(tracker.last_accepted_time.len(), 1);
+
+        tracker.clear();
+        assert!(tracker.is_empty());
+        assert!(tracker.last_accepted_time.is_empty());
     }
 }

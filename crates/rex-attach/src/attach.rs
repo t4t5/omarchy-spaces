@@ -9,7 +9,6 @@
 //! - Exits immediately if Rex confirms the block is gone, while staying open
 //!   and reconnecting with backoff if the server is temporarily unreachable.
 
-use std::env;
 use std::fs;
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -133,7 +132,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
     let is_tty =
         unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
 
-    let osc7577_token = env::var(osc7577::TOKEN_ENV).ok().filter(|t| !t.is_empty());
+    let osc7577_token = osc7577::token_from_env();
 
     let explicit_block = opts
         .target
@@ -729,7 +728,7 @@ fn emit_osc_7577_report(pid: u32, argv: &[String], token: &str) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if let Some(seq) = osc7577::format_report(pid, now, argv, None, token) {
+    if let Ok(seq) = osc7577::format_report(pid, now, argv, None, token) {
         let _ = write_all_fd(libc::STDOUT_FILENO, seq.as_bytes());
     }
 }
@@ -739,8 +738,9 @@ fn emit_osc_7577_clear(pid: u32, token: &str) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let seq = osc7577::format_clear(pid, now, token);
-    let _ = write_all_fd(libc::STDOUT_FILENO, seq.as_bytes());
+    if let Ok(seq) = osc7577::format_clear(pid, now, token) {
+        let _ = write_all_fd(libc::STDOUT_FILENO, seq.as_bytes());
+    }
 }
 
 /// Formats an OSC 7501 sequence for the outer terminal or PTY proxy.

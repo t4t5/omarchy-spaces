@@ -1,6 +1,6 @@
 [package]
 name = "osc7577"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Program Resume Protocol (OSC 7577): signed resume reports for terminals and the programs running in them"
