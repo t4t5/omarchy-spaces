@@ -437,6 +437,146 @@ local function send_window(to, follow_it)
   return run("window send")() .. " " .. o.shell_quote(to) .. (follow_it == false and " --silent" or "")
 end
 
+-- Dragging a window onto a space in the sidebar. Hyprland says nothing to Lua
+-- while a window is dragged, so the press of the button that drags it
+-- (Omarchy's `SUPER + mouse:272`) starts a short timer that watches the
+-- pointer, and its release ends it. Over the sidebar (the room it reserves on
+-- the monitor's left) the window all but disappears and the plugin draws its
+-- icon under the pointer, lighting the space beneath; let go there and the
+-- window goes to that space (Controller.qml, dragHover and dropWindow).
+local DRAG_TICK = 30
+local DRAG_LIMIT = 60000
+local DRAG_FADED = "0.06 override 0.06 override"
+local drag = nil
+local drag_timer = nil
+
+local function call_plugin(method, arg)
+  hl.exec_cmd("omarchy-shell shell call " .. PLUGIN .. " " .. method .. " " .. o.shell_quote(arg or ""))
+end
+
+local function has_tag(window, wanted)
+  local tags = window.tags
+  if type(tags) == "string" then
+    return tags:find(wanted, 1, true) ~= nil
+  end
+  for _, tag in ipairs(tags or {}) do
+    if tostring(tag):find(wanted, 1, true) then
+      return true
+    end
+  end
+  return false
+end
+
+local function set_opacity(address, value)
+  pcall(hl.dispatch, hl.dsp.window.set_prop({ prop = "opacity", value = value, window = "address:" .. address }))
+end
+
+-- Where the pointer is on its monitor, and whether that's over the sidebar.
+local function pointer_spot()
+  local pointer = hl.get_cursor_pos()
+  local monitor = hl.get_monitor_at_cursor()
+  if not pointer or not monitor then
+    return nil
+  end
+  local origin = monitor.position or {}
+  local reserved = monitor.reserved or {}
+  local x = math.floor(pointer.x - (origin.x or origin[1] or 0))
+  local y = math.floor(pointer.y - (origin.y or origin[2] or 0))
+  local left = reserved.left or reserved[1] or 0
+  local top = reserved.top or reserved[2] or 0
+  return { monitor = monitor.name, x = x, y = y, over = x >= 0 and x < left and y >= top }
+end
+
+local function end_drag()
+  if drag_timer then
+    drag_timer:set_enabled(false)
+  end
+  local was = drag
+  drag = nil
+  if not was then
+    return nil
+  end
+  if was.over then
+    set_opacity(was.address, was.restore)
+    call_plugin("dragHover", "")
+  end
+  return was
+end
+
+local function drag_tick()
+  if not drag then
+    return
+  end
+  local spot = pointer_spot()
+  if not spot then
+    return
+  end
+  drag.spot = spot
+  drag.ticks = drag.ticks + 1
+  if drag.ticks * DRAG_TICK > DRAG_LIMIT then
+    end_drag()
+    return
+  end
+  if spot.over ~= drag.over then
+    drag.over = spot.over
+    set_opacity(drag.address, spot.over and DRAG_FADED or drag.restore)
+  end
+  local hover = spot.over and string.format("%s %d %d %s", spot.monitor, spot.x, spot.y, drag.class) or ""
+  if hover ~= drag.hover then
+    drag.hover = hover
+    call_plugin("dragHover", hover)
+  end
+end
+
+local function start_drag()
+  end_drag()
+  local window = hl.get_active_window()
+  -- A fullscreen window isn't dragged.
+  if not window or not window.address or (tonumber(window.fullscreen) or 0) ~= 0 then
+    return
+  end
+  drag = {
+    address = window.address,
+    class = (window.class ~= "" and window.class) or window.initial_class or "",
+    restore = has_tag(window, "transparent-window") and "0.985 0.96" or "1 1",
+    over = false,
+    hover = "",
+    ticks = 0,
+  }
+  if drag_timer then
+    drag_timer:set_enabled(true)
+  else
+    drag_timer = hl.timer(drag_tick, { timeout = DRAG_TICK, type = "repeat" })
+  end
+end
+
+-- Let go: over a space, the window goes there and you stay where you are.
+local function drop()
+  -- Where it was let go, rather than where the last tick saw it.
+  drag_tick()
+  local was = end_drag()
+  local spot = was and was.spot
+  if spot and spot.over then
+    call_plugin("dropWindow", string.format("%s %s %d %d", was.address, spot.monitor, spot.x, spot.y))
+  end
+end
+
+-- Non-consuming, so the drag itself stays Omarchy's. The release is bound
+-- with and without `SUPER`, as you may let go of it before the button.
+local function bind_window_drop(keys)
+  keys = keys or "SUPER + mouse:272"
+  local button = keys:match("(mouse:%d+)%s*$") or "mouse:272"
+  o.bind(keys, "Drag a window toward a space", start_drag, { non_consuming = true })
+  o.bind(keys, "Drop window on a space", drop, { release = true, non_consuming = true })
+  if button ~= keys then
+    o.bind(button, "Drop window on a space", function()
+      if drag then
+        drop()
+      end
+    end, { release = true, non_consuming = true })
+  end
+end
+
 -- Never without a terminal, even if `space` is missing.
 local function terminal()
   return run("terminal")() .. " || omarchy-launch-terminal"
@@ -478,6 +618,7 @@ local M = {
 
   send_window = send_window,
   move_window_to_tab = move_window,
+  bind_window_drop = bind_window_drop,
 
   terminal = terminal,
 

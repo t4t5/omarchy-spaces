@@ -441,6 +441,9 @@ Item {
           readonly property string icon: picking && root.controller.iconPreview ? root.controller.iconPreview : modelData.icon
           readonly property bool imageIcon: !home && Spaces.isImageIcon(icon)
           readonly property bool home: modelData.id === "home"
+          // A window being dragged would go here if let go of now.
+          readonly property bool dropTarget: !!root.controller && root.controller.dropHover !== ""
+            && root.controller.dropHover === modelData.id && !modelData.active
           readonly property color hue: rowItem.home ? root.foreground
             : (Spaces.badgeColor(rowItem.modelData.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
           readonly property bool dragged: root.dragFrom === index
@@ -459,9 +462,9 @@ Item {
           // pointer, or while the row is being renamed or has its menu open.
           Highlight {
             held: rowItem.modelData.active
-            lit: rowItem.renaming || rowItem.menuOpen || rowItem.picking || rowItem.dragged
+            lit: rowItem.renaming || rowItem.menuOpen || rowItem.picking || rowItem.dragged || rowItem.dropTarget
               || (!(root.controller && root.controller.menuRow) && !(root.controller && root.controller.iconRow) && rowItem.selected && (root.sidebar.searching || rowMouse.containsMouse))
-            border.width: rowItem.renaming ? 1 : 0
+            border.width: rowItem.renaming || rowItem.dropTarget ? 1 : 0
             border.color: root.accent
           }
 
@@ -867,4 +870,19 @@ Item {
       }
     }
   }
+
+  // The space whose row is at a point on this screen, in the screen's own
+  // logical pixels, or "" off the sidebar: where a dragged window was let go
+  // of (Controller.qml, dropWindow).
+  function spaceAt(x, y) {
+    var at = root.mapFromItem(null, x, y)
+    if (at.x < 0 || at.x >= root.shownWidth || at.y < 0 || at.y >= root.height) return ""
+    var inList = list.mapFromItem(null, x, y)
+    if (inList.y < 0 || inList.y >= list.height) return ""
+    var row = list.itemAt(list.contentX + Math.max(0, Math.min(inList.x, list.width - 1)), list.contentY + inList.y)
+    return row && row.modelData ? String(row.modelData.id || "") : ""
+  }
+
+  Component.onCompleted: if (root.controller && root.screen) root.controller.addDropTarget(root.screen.name, root)
+  Component.onDestruction: if (root.controller && root.screen) root.controller.removeDropTarget(root.screen.name, root)
 }

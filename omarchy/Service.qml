@@ -75,6 +75,11 @@ Item {
   function renameTab() { controllerItem.renameTab("") }
   function sendTab() { controllerItem.sendTab() }
   function sendWindow(mode) { controllerItem.sendWindow(mode === "silent") }
+  // "<address> <monitor> <x> <y>", from the drop key (hypr/omarchy-spaces.lua).
+  function dropWindow(spot) { controllerItem.dropWindow(spot) }
+  function dragHover(spot) { controllerItem.dragHover(spot) }
+  // Which space a drop at "<monitor> <x> <y>" would go to, to check it.
+  function spaceAt(spot) { return controllerItem.spaceAt(spot) }
 
   // What the sidebar and the bars show, for `just stress` to check.
   function shown() {
@@ -99,6 +104,10 @@ Item {
   }
 
   MovePicker {
+    controller: controllerItem
+  }
+
+  DragIcon {
     controller: controllerItem
   }
 
