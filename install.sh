@@ -9,6 +9,9 @@
 #                         it as it starts. Links the Hyprland part, installs
 #                         `space` if there is none, and puts the tabs in place
 #                         of Omarchy's menu and workspaces on the bar
+#
+# Either also updates `space-rex` to the plugin's version, if you installed it
+# with sessions/rex/install.sh.
 
 set -euo pipefail
 
@@ -56,6 +59,13 @@ notify() {
   done
 }
 
+# `space-rex`, only if its own install.sh put it there. Its messages go to
+# stdout, as the plugin shows what setup says on stderr as why `space` is missing.
+update_rex() {
+  [[ -x sessions/rex/install.sh ]] || return 0
+  sessions/rex/install.sh --update 2>&1 || true
+}
+
 is_space() {
   [[ -x $1 ]] && grep -q omarchy-spaces "$1"
 }
@@ -96,6 +106,8 @@ setup() {
     fi
     echo "$said"
   fi
+  # As the shell starts, so one that failed to download tries again.
+  update_rex
 
   # Once: the bar is the user's after that, so putting the workspaces back keeps
   # them. Not if the tabs were put elsewhere on the bar: they only take the
@@ -150,6 +162,7 @@ mkdir -p "$state"
 sha256sum "$bin/space" | awk '{print $1}' >"$marker.tmp.$$"
 mv "$marker.tmp.$$" "$marker"
 echo "Installed space $version into $bin"
+update_rex
 
 if (( ! update )); then
   found=$(command -v space || true)

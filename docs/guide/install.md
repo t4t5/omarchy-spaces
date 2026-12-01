@@ -12,6 +12,8 @@ You need Omarchy 4.5 or newer, on x86-64 or ARM64. To install, follow the steps 
 
 The plugin runs `install.sh --setup` as it starts, which puts in place what's missing of these. It binds no keys.
 
+`space-rex`, the companion for [Rex](https://superlogical.com), isn't installed unless you ask for it: see [`space-rex`](../../sessions/rex/README.md#install).
+
 If the download fails, as it does offline, it tries again the next time the shell starts. To try at once:
 
 ```sh
@@ -33,7 +35,7 @@ omarchy plugin enable omarchy.workspaces --after omarchy.menu
 omarchy plugin update com.t4t5.spaces
 ```
 
-If the plugin installed `space`, it sees the new version in `manifest.json`, runs `install.sh --update` to download the matching release binary and switches to it. If the plugin's UI changed, it notifies you to run `omarchy restart shell` (otherwise the new UI loads on your next login). Builds installed from source are left alone — update those with `cargo install` below.
+If the plugin installed `space`, it sees the new version in `manifest.json`, runs `install.sh --update` to download the matching release binary and switches to it. If the plugin's UI changed, it notifies you to run `omarchy restart shell` (otherwise the new UI loads on your next login). A `space-rex` that `sessions/rex/install.sh` installed updates with it. Builds installed from source are left alone — update those with `cargo install` below.
 
 ## Build from source
 
@@ -51,7 +53,7 @@ It builds outside the plugin's folder, as the shell watches that for changes.
 omarchy plugin remove com.t4t5.spaces
 ```
 
-The plugin undoes what it set up, with `uninstall.sh`. A few things stay:
+The plugin undoes what it set up, with `uninstall.sh`, and removes a `space-rex` that `sessions/rex/install.sh` installed, with its service. A few things stay:
 
 - Your own settings, in `~/.config/omarchy-spaces`.
 - Your keys in `~/.config/hypr/bindings.lua`. The `if` around them skips them once Spaces is gone. Without it, take them out before you remove the plugin, or Hyprland reports an error.

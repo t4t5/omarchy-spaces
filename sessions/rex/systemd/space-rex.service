@@ -5,7 +5,7 @@ PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/space-rex daemon
+ExecStart=%h/.local/bin/space-rex daemon
 Restart=on-failure
 RestartSec=2
 

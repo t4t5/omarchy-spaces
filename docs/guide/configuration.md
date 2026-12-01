@@ -26,3 +26,11 @@ See [Restoring your spaces](restore.md) and [Agent status](agent-status.md) for 
 Spaces opens the terminal you chose in Omarchy (`omarchy default terminal`).
 
 Each Ghostty window gets a process of its own: from one process, Hyprland couldn't open it on the tab it's for. Other terminals have to open a process per window too, so use `foot` rather than `footclient`.
+
+`command` runs something of your own in new terminals in place of your shell, such as a session companion. For [Rex](https://superlogical.com), install `space-rex`, which comes with each release but only downloads when you ask, then set `command = ["space-rex", "shell"]`:
+
+```sh
+~/.config/omarchy/plugins/com.t4t5.spaces/sessions/rex/install.sh
+```
+
+See [`space-rex`](../../sessions/rex/README.md) for what it does. If the program isn't there, new terminals warn and open your shell.

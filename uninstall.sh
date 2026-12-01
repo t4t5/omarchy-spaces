@@ -15,6 +15,7 @@ plugin="$HOME/.config/omarchy/plugins/$id"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-spaces"
 link="$HOME/.config/hypr/omarchy-spaces.lua"
 space="$HOME/.local/bin/space"
+space_rex="$HOME/.local/bin/space-rex"
 
 # `omarchy plugin remove` deletes the folder just after it ends the service.
 removed() {
@@ -82,6 +83,18 @@ main() {
   hyprctl reload
   bring_windows_home
   restore_bar
+
+  # `space-rex` and its service, if sessions/rex/install.sh put them there.
+  if [[ -f $state/space-rex ]]; then
+    systemctl --user disable --now space-rex.service 2>/dev/null
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
+    systemctl --user daemon-reload 2>/dev/null
+    local _version sha
+    read -r _version sha <"$state/space-rex"
+    if [[ -f $space_rex && $(sha256sum "$space_rex" | awk '{print $1}') == "$sha" ]]; then
+      rm -f "$space_rex"
+    fi
+  fi
 
   # One built from source stays, as cargo keeps track of it.
   if [[ -f $space && $(sha256sum "$space" | awk '{print $1}') == "$(cat "$state/installed" 2>/dev/null)" ]]; then

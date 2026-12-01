@@ -62,7 +62,7 @@ Create this file with only the keys you want to override (changes apply immediat
 
 ```toml
 [terminal]
-# command = ["space-rex", "shell"] # run a companion or wrapper command in place of $SHELL inside new terminals
+# command = ["space-rex", "shell"] # run a companion or wrapper command in place of $SHELL inside new terminals (install space-rex first: ~/.config/omarchy/plugins/com.t4t5.spaces/sessions/rex/install.sh)
 
 [restore]
 auto = true       # reopen spaces after logout/reboot

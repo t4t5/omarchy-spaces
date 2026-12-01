@@ -6,34 +6,9 @@ default:
 install:
     cargo install --path .
 
-# Install space-rex and enable its background daemon (leaves your keybindings untouched)
+# Build space-rex from this checkout and enable its background daemon (leaves your keybindings untouched)
 rex-install:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cargo install --path sessions/rex
-    bin=$(command -v space-rex || echo "$HOME/.cargo/bin/space-rex")
-    unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
-    mkdir -p "$unit_dir"
-    sed "s|^ExecStart=.*$|ExecStart=$bin daemon|" sessions/rex/systemd/space-rex.service > "$unit_dir/space-rex.service"
-    systemctl --user daemon-reload
-    systemctl --user enable space-rex.service
-    systemctl --user restart space-rex.service
-    echo "space-rex.service: $(systemctl --user is-active space-rex.service || true)"
-    if "$bin" ls >/dev/null 2>&1; then
-      echo "Rex server: connected"
-    else
-      echo "Rex server: not running yet (space-rex daemon will connect automatically once Rex starts)"
-    fi
-    cat <<'EOF'
-
-    To use Rex from your normal `space` keybindings and the bar/sidebar `+` buttons
-    (no bindings.lua changes needed), add this to ~/.config/omarchy-spaces/config.toml:
-
-      [terminal]
-      command = ["space-rex", "shell"]
-
-    It falls back to your $SHELL whenever Rex is offline.
-    EOF
+    scripts/rex-install.sh
 
 # Stop and remove space-rex and its user service
 rex-uninstall:
@@ -43,7 +18,7 @@ rex-uninstall:
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
     systemctl --user daemon-reload 2>/dev/null || true
     cargo uninstall space-rex 2>/dev/null || true
-    echo "Removed space-rex and space-rex.service. Remove any `[terminal]` `command = [\"space-rex\", ...]` entry from ~/.config/omarchy-spaces/config.toml if you added one."
+    echo 'Removed space-rex and space-rex.service. Remove any [terminal] command = ["space-rex", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
 
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:
@@ -92,15 +67,15 @@ uninstall:
     ./uninstall.sh
     cargo uninstall omarchy-spaces
 
-# Give the plugin that `omarchy plugin add` put there its `space`, built here, while its version has no release to download
+# Give the plugin that `omarchy plugin add` put there its `space` (and any `space-rex` its installer put there), built here, while its version has no release to download
 install-unreleased:
     #!/usr/bin/env bash
     set -euo pipefail
     plugin=~/.config/omarchy/plugins/com.t4t5.spaces
     [[ -d $plugin && ! -L $plugin ]] || { echo "Add it first: omarchy plugin add https://github.com/t4t5/omarchy-spaces.git --enable" >&2; exit 1; }
     releases={{quote(justfile_directory())}}/target/releases
-    cargo build --release --locked
-    scripts/package.sh target/release/space "$(uname -m)" "$releases/v$(jq -r .version manifest.json)"
+    cargo build --release --locked -p omarchy-spaces -p space-rex
+    for bin in space space-rex; do scripts/package.sh "target/release/$bin" "$(uname -m)" "$releases/v$(jq -r .version manifest.json)"; done
     SPACES_RELEASES="file://$releases" "$plugin/install.sh"
     # It carries on with its setup as it starts.
     omarchy restart shell

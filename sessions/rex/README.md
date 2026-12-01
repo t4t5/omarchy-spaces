@@ -6,19 +6,23 @@ Rex personal server companion for [Omarchy Spaces](../../README.md).
 
 ## Install
 
-Install `space-rex` and enable its background `systemd --user` daemon (`space-rex.service`):
+`space-rex` comes with each release of Omarchy Spaces, but only downloads when you ask for it. With the plugin installed, run:
 
 ```sh
-just rex-install
+~/.config/omarchy/plugins/com.t4t5.spaces/sessions/rex/install.sh
 ```
 
-`just rex-install` installs the binary, sets up and starts `space-rex.service`, checks whether your Rex server is reachable, and leaves your config and Hyprland keybindings untouched. The daemon subscribes to `space events` and Rex so new blocks in spaces linked with `rex.session` adopt silently into Spaces (pass `--adopt-new-spaces` to also open new Spaces for unlinked Rex sessions from other devices), space and tab names follow renames made in either Spaces or Rex, cross-space moves stay in sync, and closing a window with `Super+W` hides its Rex block immediately via Rex's `undoable` close while rolling it back automatically if Hyprland exits or the session stops within 8 seconds. Moving a window to Hyprland's scratchpad keeps its Rex block open because the daemon checks live `windows/*.json` reports before closing or adopting.
+It downloads the `space-rex` built for the plugin's version into `~/.local/bin`, beside `space`, checks it against the release's checksum, sets up and starts its background `systemd --user` daemon (`space-rex.service`), checks whether your Rex server is reachable, and leaves your config and Hyprland keybindings untouched. From then on it updates along with `space` whenever the plugin updates, and removing the plugin removes it too. The daemon subscribes to `space events` and Rex so new blocks in spaces linked with `rex.session` adopt silently into Spaces (pass `--adopt-new-spaces` to also open new Spaces for unlinked Rex sessions from other devices), space and tab names follow renames made in either Spaces or Rex, cross-space moves stay in sync, and closing a window with `Super+W` hides its Rex block immediately via Rex's `undoable` close while rolling it back automatically if Hyprland exits or the session stops within 8 seconds. Moving a window to Hyprland's scratchpad keeps its Rex block open because the daemon checks live `windows/*.json` reports before closing or adopting.
 
-To uninstall `space-rex` and its user service:
+To stop using it but keep the plugin:
 
 ```sh
-just rex-uninstall
+~/.config/omarchy/plugins/com.t4t5.spaces/sessions/rex/install.sh --uninstall
 ```
+
+### From source
+
+In a clone of this repository, `just rex-install` builds `space-rex` with cargo instead, into `~/.cargo/bin`, and sets up the same service; `just rex-uninstall` removes both. Updates leave a build from source alone.
 
 ## Enable in Spaces
 

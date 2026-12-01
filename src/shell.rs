@@ -36,6 +36,10 @@ pub const RESTORE: &str = "SPACES_RESTORE";
 /// children or config hooks.
 pub const RUN: &str = "SPACES_RUN";
 
+/// What installs `space-rex` from the plugin's release, for when `[terminal]
+/// command` names it but it isn't there.
+const REX_INSTALL: &str = "~/.config/omarchy/plugins/com.t4t5.spaces/sessions/rex/install.sh";
+
 /// Encodes a command argv for internal `SPACES_RUN` transport.
 pub fn encode_run(argv: &[String]) -> Result<String> {
     if argv.first().is_none_or(|arg| arg.is_empty()) {
@@ -231,6 +235,10 @@ pub fn shell(in_shell: bool, resume_flag: bool, cli_command: Vec<String>) -> Res
                             eprintln!(
                                 "space: warning: configured terminal command '{program}' not found; falling back to $SHELL"
                             );
+                            // The companion that ships in Spaces' own releases.
+                            if program == "space-rex" {
+                                eprintln!("space: install it with {REX_INSTALL}");
+                            }
                             None
                         }
                     }

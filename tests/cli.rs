@@ -3674,7 +3674,9 @@ fn install_update_replaces_only_its_own_outdated_binary() {
     assert!(!installed.exists());
 
     // First install records the marker; `--update` on the same version is a no-op.
-    let old_bin = tmp.path().join("space-old");
+    // package.sh names the archive after the binary.
+    let old_bin = tmp.path().join("old/space");
+    fs::create_dir_all(old_bin.parent().unwrap()).unwrap();
     fs::write(
         &old_bin,
         "#!/bin/sh\n# omarchy-spaces\necho 'space 0.0.1'\n",
