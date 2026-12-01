@@ -157,6 +157,9 @@ pub fn run(opts: AttachOptions) -> Result<()> {
             session_hint: opts.session_hint,
             close_on_hangup: opts.close_on_hangup,
             reconnect: opts.reconnect,
+            // A space outlives its last window, and its session with it: the
+            // daemon destroys the session when the space is closed.
+            keep_empty_session: true,
         },
         &mut hooks,
     )?;

@@ -70,7 +70,8 @@ enum Cmd {
         /// Don't auto-adopt unattached Rex blocks into Spaces.
         #[arg(long)]
         no_adopt: bool,
-        /// Don't close Rex blocks when their desktop windows disappear.
+        /// Don't close Rex blocks when their desktop windows disappear, nor
+        /// Rex sessions when their spaces are closed.
         #[arg(long)]
         no_close: bool,
     },

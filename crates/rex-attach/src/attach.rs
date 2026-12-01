@@ -67,6 +67,9 @@ pub struct AttachOptions {
     /// Stay open and reconnect with backoff if the Rex server drops or is not
     /// up yet (for explicit `block:...` targets).
     pub reconnect: bool,
+    /// Leave the session open, with no windows, when the attached block was
+    /// its last and closes. By default the session is destroyed with it.
+    pub keep_empty_session: bool,
 }
 
 /// Live metadata observed for the attached Rex block.
@@ -243,6 +246,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                         &mut tracker,
                         is_tty,
                         opts.close_on_hangup,
+                        opts.keep_empty_session,
                         hooks,
                         &hup,
                     ) {
@@ -420,7 +424,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     hooks.on_block_state(&tracker.state);
                     continue 'reconnect;
                 }
-                if matches!(outcome, Some(LoopOutcome::BlockClosed)) {
+                if matches!(outcome, Some(LoopOutcome::BlockClosed)) && !opts.keep_empty_session {
                     destroy_if_empty(&mut ctrl, &session_id, &block_id);
                 }
                 if osc7577_reported && let Some(ref token) = osc7577_token {
@@ -438,6 +442,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     &mut tracker,
                     is_tty,
                     opts.close_on_hangup,
+                    opts.keep_empty_session,
                     hooks,
                     &hup,
                 ) {
@@ -455,10 +460,14 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                         if opts.close_on_hangup && hooks.should_close_on_hangup() =>
                     {
                         let _ = ctrl.close_block(&session_id, &block_id, false);
-                        destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                        if !opts.keep_empty_session {
+                            destroy_if_empty(&mut ctrl, &session_id, &block_id);
+                        }
                     }
                     ExitReason::ProcessEnded => {
-                        if !destroy_if_empty(&mut ctrl, &session_id, &block_id) {
+                        if opts.keep_empty_session
+                            || !destroy_if_empty(&mut ctrl, &session_id, &block_id)
+                        {
                             let _ = ctrl.close_block(&session_id, &block_id, false);
                         }
                         if osc7577_reported && let Some(ref token) = osc7577_token {
@@ -535,6 +544,7 @@ fn reconnect_loop(
     tracker: &mut BlockTracker,
     is_tty: bool,
     close_on_hangup: bool,
+    keep_empty_session: bool,
     hooks: &mut dyn AttachHooks,
     hup: &HupPipe,
 ) -> ReconnectResult {
@@ -545,7 +555,7 @@ fn reconnect_loop(
         attempt = attempt.saturating_add(1);
         if wait_for_retry_or_exit(hup, is_tty, close_on_hangup, delay) {
             if close_on_hangup && hooks.should_close_on_hangup() {
-                let _ = close_block(endpoint, Some(session_id), block_id);
+                let _ = close_block(endpoint, Some(session_id), block_id, keep_empty_session);
             }
             return ReconnectResult::Done;
         }
@@ -651,6 +661,7 @@ fn close_block(
     endpoint: &Endpoint,
     session_hint: Option<&str>,
     block_id: &str,
+    keep_empty_session: bool,
 ) -> rex_client::Result<()> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let found = match session_hint {
@@ -664,7 +675,9 @@ fn close_block(
         return Ok(());
     };
     let _ = ctrl.close_block(&session_id, block_id, false);
-    destroy_if_empty(&mut ctrl, &session_id, block_id);
+    if !keep_empty_session {
+        destroy_if_empty(&mut ctrl, &session_id, block_id);
+    }
     Ok(())
 }
 

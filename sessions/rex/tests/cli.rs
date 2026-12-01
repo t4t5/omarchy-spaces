@@ -206,7 +206,8 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
                     data_stream = Some(data);
                     continue;
                 }
-                "session.destroy" => json!({}),
+                // Its session stays, with its space.
+                "block.close" => json!({}),
                 other => panic!("unexpected method {other}"),
             };
             let resp = json!({
@@ -506,7 +507,8 @@ esac
                     data_stream = Some(data);
                     continue;
                 }
-                "session.destroy" => json!({}),
+                // Its session stays, with its space.
+                "block.close" => json!({}),
                 other => panic!("unexpected method {other}"),
             };
             ws_send(
@@ -987,8 +989,10 @@ fi
             let method = req["method"].as_str().unwrap();
             let payload = match method {
                 "session.attach" => json!({"view": rex_view(&[("w1", None, &["block:b1"])])}),
-                "session.destroy" => {
+                // The block alone: its session stays, with its space.
+                "block.close" => {
                     assert_eq!(req["payload"]["session_id"], "session:s1");
+                    assert_eq!(req["payload"]["block_id"], "block:b1");
                     assert_eq!(req["payload"]["undoable"], true);
                     let _ = closed_tx.send(());
                     json!({})

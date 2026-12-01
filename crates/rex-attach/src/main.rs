@@ -79,6 +79,7 @@ fn main() -> ExitCode {
             session_hint: None,
             close_on_hangup: cli.close_on_hangup,
             reconnect: !cli.no_reconnect,
+            keep_empty_session: false,
         },
         &mut hooks,
     );

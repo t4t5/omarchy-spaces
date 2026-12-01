@@ -25,7 +25,7 @@ Rex personal server companion for [Omarchy Spaces](../../README.md).
 
 Every terminal Spaces opens then runs in a Rex block in its space's Rex session, with splits on a tab sharing a Rex window. If Rex is offline, you get your `$SHELL`. For a plain local terminal anyway, run `space terminal --exec -- "$SHELL"`.
 
-The daemon keeps the two in step: blocks opened in Rex show up in their space (`--adopt-new-spaces` also opens a space for a Rex session from another device), renames and moves go both ways, and closing a window with `Super+W` closes its block, unless Hyprland or your session was ending. A window on the scratchpad keeps its block.
+The daemon keeps the two in step: blocks opened in Rex show up in their space (`--adopt-new-spaces` also opens a space for a Rex session from another device), renames and moves go both ways, and closing a window with `Super+W` closes its block, unless Hyprland or your session was ending. A window on the scratchpad keeps its block. A space's Rex session lasts as long as the space: closing its last window leaves the session open, empty, as the space stays, and a new terminal there opens in it again. Closing the space closes its session.
 
 To turn it off, take `[terminal] wrapper` out again and run `systemctl --user disable --now space-rex`.
 
