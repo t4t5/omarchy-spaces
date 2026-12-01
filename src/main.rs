@@ -163,12 +163,12 @@ enum Cmd {
     #[command(hide = true)]
     Shell {
         /// Run the command as the foreground job of the user's interactive
-        /// shell (or configured `shell` hook), leaving the shell behind when it
-        /// exits.
+        /// shell (or configured `[terminal] command`), leaving the shell behind
+        /// when it exits.
         #[arg(long)]
         in_shell: bool,
         /// Internal: resume an OSC 7577 command inside `$SHELL`, bypassing the
-        /// configured `shell` hook and shell builtins.
+        /// configured `[terminal] command` and shell builtins.
         #[arg(long, hide = true)]
         resume: bool,
         /// Command argv to run (directly unless `--in-shell` is set).

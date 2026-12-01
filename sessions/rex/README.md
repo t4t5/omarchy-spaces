@@ -2,7 +2,7 @@
 
 Rex personal server companion for [Omarchy Spaces](../../README.md).
 
-`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `shell` hook, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space current --json`, `space meta`, `space events`, OSC 7577, and `windows/<pid>.json`). It connects to a local Rex personal server over Unix WebSockets (`rex.control.v1` + `rex.data.terminal.v1`) with zero native or async runtime dependencies.
+`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `[terminal] command`, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space current --json`, `space meta`, `space events`, OSC 7577, and `windows/<pid>.json`). It connects to a local Rex personal server over Unix WebSockets (`rex.control.v1` + `rex.data.terminal.v1`) with zero native or async runtime dependencies.
 
 ## Install
 
@@ -22,10 +22,11 @@ just rex-uninstall
 
 ## Enable in Spaces
 
-Keep all your normal `space` keybindings (`Super+Enter`, `Super+N`, `Super+T`) and bar/sidebar `+` buttons as they are—just add one line to `~/.config/omarchy-spaces/config.toml`:
+Keep all your normal `space` keybindings (`Super+Enter`, `Super+N`, `Super+T`) and bar/sidebar `+` buttons as they are—just add this to `~/.config/omarchy-spaces/config.toml`:
 
 ```toml
-shell = ["space-rex", "shell"]
+[terminal]
+command = ["space-rex", "shell"]
 ```
 
 Every terminal Spaces opens then runs in a Rex block in its space's Rex session (mapping splits on the same Spaces tab to `session.new_split` in the same Rex window, and running commands passed via `space new/tab/terminal -- <cmd...>` inside the block), falling back to your `$SHELL` if Rex is offline. For a plain local terminal anyway, run `space terminal --exec -- "$SHELL"`.

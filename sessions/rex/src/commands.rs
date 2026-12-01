@@ -1,9 +1,9 @@
 //! User-facing `space-rex` commands: `shell` and `ls`.
 //!
 //! `shell` runs in place of `$SHELL` inside a terminal Spaces opened (via
-//! `config.toml`'s `shell = ["space-rex", "shell"]`), so every way of opening
-//! a terminal in Spaces opens a Rex block without `space-rex` duplicating
-//! `space new`, `space tab new` or `space terminal`.
+//! `config.toml`'s `[terminal] command = ["space-rex", "shell"]`), so every
+//! way of opening a terminal in Spaces opens a Rex block without `space-rex`
+//! duplicating `space new`, `space tab new` or `space terminal`.
 
 use std::env;
 use std::io::Write;
@@ -29,7 +29,7 @@ pub struct ShellArgs {
 }
 
 /// `space-rex shell [-- <cmd...>]`: invoked by `space shell` via `config.toml`'s
-/// `shell = ["space-rex", "shell"]` hook inside an already-opened terminal.
+/// `[terminal] command = ["space-rex", "shell"]` inside an already-opened terminal.
 ///
 /// Creates or joins the current space's Rex session (mapping splits on a
 /// Spaces tab to `session.new_split` in the same Rex window), tags

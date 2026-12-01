@@ -4,13 +4,14 @@
 //! terminal protocols (OSC 7501 status, OSC 7577 program resume, and local
 //! OSC 7 working directory) work in every terminal emulator:
 //!
-//! - With no `argv`, runs the user's shell (the config `shell` hook if set,
-//!   else `$SHELL`).
+//! - With no `argv`, runs the user's shell (the configured `[terminal] command`
+//!   if set, else `$SHELL`).
 //! - With `argv` (and no `--in-shell`), runs `argv` directly as the terminal's
-//!   first process, closing the window when it finishes (bypassing the hook).
+//!   first process, closing the window when it finishes (bypassing `[terminal]
+//!   command`).
 //! - With `--in-shell` and `argv`, runs `argv` as the foreground job of the
-//!   user's shell (passing `<hook...> -- <argv...>` to the config hook if set)
-//!   and leaves the shell behind when it ends.
+//!   user's shell (passing `<command...> -- <argv...>` to `[terminal] command`
+//!   if set) and leaves the shell behind when it ends.
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -139,11 +140,11 @@ fn build_shell_command(
     command
 }
 
-/// Resolves a configured `shell` program (`config.toml`): expands `~/`, checks
-/// next to the running `space` executable first for bare names, then searches
-/// `PATH`. Returns `None` when the program doesn't exist so `space shell` can
-/// fall back to `$SHELL` instead of closing the terminal.
-fn resolve_configured_shell(program: &str) -> Option<PathBuf> {
+/// Resolves a configured `[terminal] command` program (`config.toml`): expands
+/// `~/`, checks next to the running `space` executable first for bare names,
+/// then searches `PATH`. Returns `None` when the program doesn't exist so
+/// `space shell` can fall back to `$SHELL` instead of closing the terminal.
+fn resolve_configured_command(program: &str) -> Option<PathBuf> {
     let expanded = if let Some(rest) = program.strip_prefix("~/") {
         paths::home().join(rest)
     } else {
@@ -171,17 +172,17 @@ fn is_executable_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Builds a `Command` for a custom `config.toml` `shell = [...]` hook.
-/// When a command was given (`--in-shell`), passes it as `<hook...> -- <argv...>`.
-/// Never leaks internal `SPACES_*` transport environment variables to the hook.
-fn build_configured_shell_command(
+/// Builds a `Command` for a custom `config.toml` `[terminal] command = [...]`.
+/// When a command was given (`--in-shell`), passes it as `<command...> -- <argv...>`.
+/// Never leaks internal `SPACES_*` transport environment variables to the command.
+fn build_configured_command(
     program: &Path,
-    hook_args: &[String],
+    command_args: &[String],
     run: Option<&[String]>,
 ) -> Command {
     let mut command = Command::new(program);
     command
-        .args(hook_args)
+        .args(command_args)
         .env_remove(RUN)
         .env_remove(RESUME)
         .env_remove(RESTORE);
@@ -215,22 +216,25 @@ pub fn shell(in_shell: bool, resume_flag: bool, cli_command: Vec<String>) -> Res
             None
         };
         let configured = if !resume_flag && legacy_resume.is_none() {
-            Config::load_or_default().shell.and_then(|argv| {
-                let program = &argv[0];
-                match resolve_configured_shell(program) {
-                    Some(resolved) => Some(build_configured_shell_command(
-                        &resolved,
-                        &argv[1..],
-                        run.as_deref(),
-                    )),
-                    None => {
-                        eprintln!(
-                            "space: warning: configured shell '{program}' not found; falling back to $SHELL"
-                        );
-                        None
+            Config::load_or_default()
+                .terminal
+                .command
+                .and_then(|argv| {
+                    let program = &argv[0];
+                    match resolve_configured_command(program) {
+                        Some(resolved) => Some(build_configured_command(
+                            &resolved,
+                            &argv[1..],
+                            run.as_deref(),
+                        )),
+                        None => {
+                            eprintln!(
+                                "space: warning: configured terminal command '{program}' not found; falling back to $SHELL"
+                            );
+                            None
+                        }
                     }
-                }
-            })
+                })
         } else {
             None
         };
@@ -340,15 +344,12 @@ mod tests {
             ]
         );
 
-        let hook_plain = build_configured_shell_command(
-            Path::new("/usr/bin/space-rex"),
-            &["shell".into()],
-            None,
-        );
+        let hook_plain =
+            build_configured_command(Path::new("/usr/bin/space-rex"), &["shell".into()], None);
         let args: Vec<_> = hook_plain.get_args().map(|a| a.to_string_lossy()).collect();
         assert_eq!(args, ["shell"]);
 
-        let hook_with_cmd = build_configured_shell_command(
+        let hook_with_cmd = build_configured_command(
             Path::new("/usr/bin/space-rex"),
             &["shell".into()],
             Some(&argv),

@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Run inside `space shell` (via `shell = ["space-rex", "shell"]` in config.toml):
+    /// Run inside `space shell` (via `[terminal] command = ["space-rex", "shell"]` in config.toml):
     /// creates or joins the space's Rex session and attaches in-place, falling back to `$SHELL`.
     /// Optional `-- <CMD...>` runs a command inside the Rex block and leaves a shell behind.
     Shell {

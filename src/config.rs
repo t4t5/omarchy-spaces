@@ -19,11 +19,8 @@ type Unknown = BTreeMap<String, IgnoredAny>;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Custom command argv `space shell` runs in place of `$SHELL` (for
-    /// companions like `["space-rex", "shell"]`, multiplexers, or another
-    /// shell). Ignored by `--exec` and agent conversation restores.
-    #[serde(deserialize_with = "deserialize_shell")]
-    pub shell: Option<Vec<String>>,
+    /// What runs inside new terminals (`space shell`).
+    pub terminal: Terminal,
     /// What comes back after a restart (`space restore`).
     pub restore: Restore,
     /// The sounds when an agent needs you (`sound.rs`).
@@ -32,7 +29,22 @@ pub struct Config {
     unknown: Unknown,
 }
 
-fn deserialize_shell<'de, D: Deserializer<'de>>(
+/// `[terminal]`: what runs inside new terminals (`space shell`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Terminal {
+    /// Custom command argv `space shell` runs in place of `$SHELL` (for
+    /// companions like `["space-rex", "shell"]` or wrapper scripts). Run with
+    /// no extra arguments for plain terminals, or `-- <argv...>` when a command
+    /// is given without `--exec`. Skipped by `--exec` and by restores that
+    /// resume a command.
+    #[serde(deserialize_with = "deserialize_command")]
+    pub command: Option<Vec<String>>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+fn deserialize_command<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<String>>, D::Error> {
     let argv: Option<Vec<String>> = Option::deserialize(deserializer)?;
@@ -40,7 +52,7 @@ fn deserialize_shell<'de, D: Deserializer<'de>>(
         && argv.first().is_none_or(|arg| arg.trim().is_empty())
     {
         return Err(serde::de::Error::custom(
-            "shell must be a non-empty command array (e.g. [\"space-rex\", \"shell\"])",
+            "terminal.command must be a non-empty command array (e.g. [\"space-rex\", \"shell\"])",
         ));
     }
     Ok(argv)
@@ -123,6 +135,7 @@ impl Config {
     fn unknown(&self) -> Vec<String> {
         [
             ("", &self.unknown),
+            ("terminal.", &self.terminal.unknown),
             ("restore.", &self.restore.unknown),
             ("sounds.", &self.sounds.unknown),
         ]
@@ -150,18 +163,20 @@ mod tests {
         let restore = config.restore;
         assert!(restore.auto && restore.agents && restore.browsers);
         assert!(!config.sounds.enabled, "no new noises unless you ask");
+        assert_eq!(config.terminal.command, None);
     }
 
     #[test]
-    fn reads_shell_command() {
-        let config = read("shell = [\"space-rex\", \"shell\", \"--auto\"]\n").unwrap();
+    fn reads_terminal_command() {
+        let config =
+            read("[terminal]\ncommand = [\"space-rex\", \"shell\", \"--auto\"]\n").unwrap();
         assert_eq!(
-            config.shell,
+            config.terminal.command,
             Some(vec!["space-rex".into(), "shell".into(), "--auto".into()])
         );
-        assert!(read("shell = []\n").is_err());
-        assert!(read("shell = [\"\"]\n").is_err());
-        assert!(read("shell = \"space-rex\"\n").is_err());
+        assert!(read("[terminal]\ncommand = []\n").is_err());
+        assert!(read("[terminal]\ncommand = [\"\"]\n").is_err());
+        assert!(read("[terminal]\ncommand = \"space-rex\"\n").is_err());
     }
 
     #[test]
@@ -189,6 +204,7 @@ mod tests {
     fn unknown_settings_leave_the_others_be() {
         let config = read(
             "roots = [\"~/dev\"]\n\
+             [terminal]\nfont = \"mono\"\n\
              [restore]\nbrowsers = false\napps = true\n\
              [sounds]\nenabled = true\nbell = { a = 1.5 }\n\
              [icons]\nsize = 2\n",
@@ -198,7 +214,13 @@ mod tests {
         assert!(config.sounds.enabled);
         assert_eq!(
             config.unknown(),
-            ["icons", "roots", "restore.apps", "sounds.bell"]
+            [
+                "icons",
+                "roots",
+                "terminal.font",
+                "restore.apps",
+                "sounds.bell",
+            ]
         );
 
         // A value of the wrong kind is still a mistake.

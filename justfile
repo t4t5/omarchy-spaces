@@ -27,9 +27,10 @@ rex-install:
     cat <<'EOF'
 
     To use Rex from your normal `space` keybindings and the bar/sidebar `+` buttons
-    (no bindings.lua changes needed), add one line to ~/.config/omarchy-spaces/config.toml:
+    (no bindings.lua changes needed), add this to ~/.config/omarchy-spaces/config.toml:
 
-      shell = ["space-rex", "shell"]
+      [terminal]
+      command = ["space-rex", "shell"]
 
     It falls back to your $SHELL whenever Rex is offline.
     EOF
@@ -42,7 +43,7 @@ rex-uninstall:
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
     systemctl --user daemon-reload 2>/dev/null || true
     cargo uninstall space-rex 2>/dev/null || true
-    echo "Removed space-rex and space-rex.service. Remove any `shell = [\"space-rex\", ...]` line from ~/.config/omarchy-spaces/config.toml if you added one."
+    echo "Removed space-rex and space-rex.service. Remove any `[terminal]` `command = [\"space-rex\", ...]` entry from ~/.config/omarchy-spaces/config.toml if you added one."
 
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:

@@ -61,6 +61,9 @@ A space widget is a QML item that gets, if it declares them (bind to them, don't
 Create this file with only the keys you want to override (changes apply immediately):
 
 ```toml
+[terminal]
+# command = ["space-rex", "shell"] # run a companion or wrapper command in place of $SHELL inside new terminals
+
 [restore]
 auto = true       # reopen spaces after logout/reboot
 agents = true     # resume agent conversations in terminals

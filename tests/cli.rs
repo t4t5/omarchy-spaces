@@ -99,8 +99,8 @@ fn safe_path(home: &Path) -> String {
 }
 
 /// `space`, with none of the environment it's run from but `PATH`, and at home
-/// in `home`: so the `shell` hook in your own `config.toml`, or Rex's
-/// variables, can't reach a test that runs `space shell`.
+/// in `home`: so the `[terminal] command` in your own `config.toml`, or
+/// Rex's variables, can't reach a test that runs `space shell`.
 fn isolated_space(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_space"));
     command
@@ -5853,8 +5853,11 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
     fs::write(&fallback, "#!/bin/sh\necho FALLBACK\n").unwrap();
     fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. Configured `shell` runs in place of `$SHELL` with no command: no `--`, no `SPACES_RUN`.
-    env.write_config(&format!("shell = [\"{}\", \"--flag\"]\n", custom.display()));
+    // 1. Configured `[terminal] command` runs in place of `$SHELL` with no command: no `--`, no `SPACES_RUN`.
+    env.write_config(&format!(
+        "[terminal]\ncommand = [\"{}\", \"--flag\"]\n",
+        custom.display()
+    ));
     let out = env
         .command(&["shell"])
         .env("SHELL", &fallback)
@@ -5864,7 +5867,7 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "CUSTOM:s7:|--flag\n");
 
-    // 2. With `--in-shell -- <cmd...>`, configured `shell` gets `<hook...> -- <argv...>` and never sees `SPACES_RUN`.
+    // 2. With `--in-shell -- <cmd...>`, configured `[terminal] command` gets `<command...> -- <argv...>` and never sees `SPACES_RUN`.
     let out = env
         .command(&["shell", "--in-shell", "--", "claude", "--model", "opus"])
         .env("SHELL", &fallback)
@@ -5877,7 +5880,7 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
         "CUSTOM:s7:|--flag|--|claude|--model|opus\n"
     );
 
-    // 3. Direct `space shell -- <cmd...>` (and internal `SPACES_RUN` without `--in-shell`) bypasses `config.shell`.
+    // 3. Direct `space shell -- <cmd...>` (and internal `SPACES_RUN` without `--in-shell`) bypasses `[terminal] command`.
     let out = env
         .command(&["shell", "--", "/bin/echo", "DIRECT"])
         .env("SHELL", &fallback)
@@ -5895,8 +5898,8 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "DIRECT_ENV\n");
 
-    // 4. Missing configured shell warns and falls back to `$SHELL` instead of failing.
-    env.write_config("shell = [\"definitely-missing-companion-binary\"]\n");
+    // 4. Missing configured `[terminal] command` warns and falls back to `$SHELL` instead of failing.
+    env.write_config("[terminal]\ncommand = [\"definitely-missing-companion-binary\"]\n");
     let out = env
         .command(&["shell"])
         .env("SHELL", &fallback)

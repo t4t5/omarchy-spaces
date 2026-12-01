@@ -4,7 +4,7 @@ Spaces stays a small compositor-level window grouper rather than embedding sessi
 
 A single space can freely mix browsers, local terminals, and one or more remote or multiplexed sessions. Companions are supervised outside Spaces (for example with a `systemd --user` unit tied to `graphical-session.target`).
 
-## Launching companion terminals (`--exec`, `--beside`, and `shell`)
+## Launching companion terminals (`--exec`, `--beside`, and `[terminal] command`)
 
 `space new`, `space tab new`, and `space terminal` all accept `--exec -- <cmd...>`:
 
@@ -16,8 +16,8 @@ space terminal --beside 0x55a4c1d0 --silent --json --exec -- space-rex attach ha
 
 Every terminal Spaces opens runs through the hidden `space shell [--in-shell] [-- argv...]` terminal adapter (`src/pty.rs`), which wraps the child in a transparent PTY proxy:
 
-- **Direct commands (`--exec`):** runs `<cmd...>` directly as the terminal's first process and exits when the command finishes so the window closes cleanly instead of dropping into `$SHELL`. Never invokes the config `shell` hook.
-- **Default shell hook (`config.toml`):** users who want every `space new`, `space tab new`, `space terminal`, and bar/sidebar `+` button to run through a companion without changing keybindings can set `shell = ["space-rex", "shell"]` in `~/.config/omarchy-spaces/config.toml`. `space shell` resolves the program next to `space` or on `PATH` (falling back to `$SHELL` if missing) and runs it with no extra arguments for plain terminals, or as `<hook...> -- <argv...>` when a command was given without `--exec` (`--in-shell`). The hook never reads Spaces' internal environment variables (`SPACE_ID` and `cwd` are still inherited).
+- **Direct commands (`--exec`):** runs `<cmd...>` directly as the terminal's first process and exits when the command finishes so the window closes cleanly instead of dropping into `$SHELL`. Never invokes `[terminal] command`.
+- **Default terminal command (`config.toml`):** users who want every `space new`, `space tab new`, `space terminal`, and bar/sidebar `+` button to run through a companion without changing keybindings can set `[terminal]` `command = ["space-rex", "shell"]` in `~/.config/omarchy-spaces/config.toml`. `space shell` resolves the program next to `space` or on `PATH` (falling back to `$SHELL` if missing) and runs it with no extra arguments for plain terminals, or as `<command...> -- <argv...>` when a command was given without `--exec` (`--in-shell`). It is a Spaces terminal-wrapper contract (not a login-shell selector) and never reads Spaces' internal environment variables (`SPACE_ID` and `cwd` are still inherited).
 - **Standard terminal protocols for free:** OSC 7501 (agent status), OSC 7577 (program resume), and local-host OSC 7 (working directory) are handled by the adapter across Foot, Ghostty, Alacritty, Kitty, and SSH. Companions that start nested terminals (such as a Rex block or Herdr pane) should not forward `OSC7577_TOKEN` into those inner terminals; the attach process reports its own resume command to the adapter.
 - **Targeting splits safely:** `space terminal --beside <window>` opens the terminal on the same tab as a Hyprland window address (`0x...`) rather than a tab id, because tab ids change when `space renumber` runs while window addresses stay stable for the lifetime of the window. Hyprland decides where on the tab it goes: next to that window when its tab is on screen and `--silent` isn't set (Spaces focuses the window first), otherwise next to whichever window was last focused on that tab. Passing `--silent` opens it without stealing focus.
 - **Local launch directory:** launching a desktop terminal emulator always uses an existing local directory (`$HOME` when a space's stored folder is a non-local remote path).

@@ -3,7 +3,8 @@
 Spaces works without a config. To change something, make `~/.config/omarchy-spaces/config.toml`, with only the settings you want. These are all of them, as they are by default:
 
 ```toml
-# shell = ["space-rex", "shell"] # run a custom command in place of $SHELL inside new terminals (receives `-- <cmd...>` for `space new/tab/terminal -- <cmd...>`, skipped on `--exec` and restores)
+[terminal]
+# command = ["space-rex", "shell"] # run a companion or wrapper command in place of $SHELL inside new terminals (receives `-- <cmd...>` for `space new/tab/terminal -- <cmd...>`, skipped by `--exec` and by restores that resume a command)
 
 [restore]
 auto = true       # open your spaces again after you log out or restart; `space restore` always does
