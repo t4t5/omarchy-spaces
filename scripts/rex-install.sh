@@ -8,7 +8,9 @@ set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 cargo install --path sessions/rex
-bin=$(command -v space-rex || echo "$HOME/.cargo/bin/space-rex")
+# Where cargo put it, beside `just install`'s `space`, rather than whichever
+# `space-rex` comes first on PATH.
+bin="${CARGO_HOME:-$HOME/.cargo}/bin/space-rex"
 unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$unit_dir"
 sed "s|^ExecStart=.*$|ExecStart=$bin daemon|" sessions/rex/systemd/space-rex.service >"$unit_dir/space-rex.service"
