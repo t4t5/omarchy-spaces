@@ -1,8 +1,8 @@
 //! Terminal-side OSC 7577 record tracker with PID/UID validation, ancestor
 //! precedence, replay monotonicity, and exit grace.
 //!
-//! Process inspection is abstracted behind [`ProcessInspector`] so this state
-//! machine is OS-independent and easy to unit-test without real process trees.
+//! Process inspection goes through [`ProcessInspector`], so the state machine
+//! is OS-independent.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;

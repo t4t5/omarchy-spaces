@@ -1,35 +1,18 @@
-//! `space-rex daemon`: event-driven reconciler between `space events` and a
-//! Rex server's control WebSocket.
+//! `space-rex daemon`: reconciles `space events` with a Rex server's control
+//! WebSocket. It runs outside Spaces, such as from `space-rex.service`.
 //!
-//! Supervised outside Spaces (e.g. `systemd --user` `space-rex.service` tied
-//! to `graphical-session.target`).
-//!
-//! Responsibilities:
-//! - **Rex -> Spaces (silent adoption):** adopts live Rex blocks created
-//!   elsewhere (such as Rex for iOS) once `space events` reports
-//!   `restoring: false`, grouping blocks of the same Rex session into one
-//!   space and blocks of the same Rex window onto one tab via `--beside`.
-//! - **Spaces -> Rex (label sync):** mirrors space label changes to the
-//!   linked Rex session (`session.set_label`), and named tabs' labels to the
-//!   Rex windows on them (`session.set_window_label`), which the Rex apps show
-//!   as tabs. Unnamed tabs leave their Rex windows' labels alone.
-//! - **Rex -> Spaces (tab names):** a Rex window renamed in Rex (such as with
-//!   "Rename tab" in the Rex apps) names the Spaces tab its blocks are on
-//!   (`space tab rename`), and clearing the label unnames it.
-//! - **Rex -> Spaces (space names):** likewise, a Rex session renamed in Rex
-//!   names its space (`space rename`). Rex's echoes of labels the daemon set
-//!   itself are told apart from renames made in Rex and ignored.
-//! - **Spaces -> Rex (move sync):** transfers a Rex window when its Spaces
-//!   window moves to another space (`session.transfer_window`).
-//! - **Spaces -> Rex (instant undoable close):** when a previously attached Rex
-//!   block disappears from Spaces, waits a brief debounce (`CLOSE_DEBOUNCE`),
-//!   verifies Hyprland is still running and the machine isn't shutting down,
-//!   and immediately closes it on Rex with `undoable: true` (or destroys the
-//!   session with `undoable: true` if it was the last block). Other Rex clients
-//!   update at once, while Rex holds the process hidden in its undo buffer for
-//!   `close_grace`; if Hyprland exits, a restore begins, or the daemon receives
-//!   `SIGTERM`/`SIGINT` within that window, the daemon calls `client.undo_close`
-//!   so live sessions survive logouts and compositor restarts.
+//! - Adopts Rex blocks opened elsewhere (such as Rex for iOS) once Spaces
+//!   isn't restoring: a Rex session's blocks share a space, and a Rex
+//!   window's blocks share a tab (`--beside`).
+//! - Syncs names both ways: space names with Rex session labels, and named
+//!   tabs with Rex window labels (the tabs in the Rex apps). Rex's echoes of
+//!   labels the daemon set aren't taken for renames made in Rex.
+//! - Transfers a Rex window when its Spaces window moves to another space.
+//! - Closes a block on Rex when its window leaves Spaces, after
+//!   `CLOSE_DEBOUNCE` and only while Hyprland runs and the machine isn't
+//!   shutting down. Closes are undoable: if Hyprland exits, a restore starts
+//!   or the daemon is stopped within `close_grace`, it undoes them, so
+//!   sessions survive logouts and compositor restarts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -416,7 +399,6 @@ impl Reconciler {
                     take_echo(&mut self.session_label_echoes, &session_id, l, now)
                 });
                 if !echo {
-                    // Renamed in Rex (such as in the Rex apps).
                     self.space_renames
                         .insert(session_id.clone(), PendingRename::new(label.clone(), now));
                 }
@@ -442,7 +424,6 @@ impl Reconciler {
                     .as_deref()
                     .is_some_and(|l| take_echo(&mut self.window_label_echoes, &window_id, l, now));
                 if !echo {
-                    // Renamed in Rex (such as "Rename tab" in the Rex apps).
                     self.tab_renames
                         .insert(window_id.clone(), PendingRename::new(label.clone(), now));
                 }
@@ -765,11 +746,9 @@ impl Reconciler {
             }
         }
 
-        // 3. Level-triggered cross-space move sync (Spaces -> Rex
-        //    `session.transfer_window`). Compare each attached Rex block's live
-        //    Spaces space against its live Rex session so moves are detected
-        //    regardless of how `space events` orders `space.removed` /
-        //    `space.changed` lines.
+        // 3. Move sync (Spaces -> Rex). Level-triggered: compares each attached
+        //    block's space with its Rex session, so moves are caught however
+        //    `space events` orders `space.removed` and `space.changed`.
         let claimed_sessions: HashSet<String> = self
             .spaces
             .keys()
@@ -921,9 +900,8 @@ impl Reconciler {
     }
 
     fn plan_adoption(&self, block: LiveBlock) -> Action {
-        // Check if another block from the same Rex window is already open so we
-        // can tile beside it on the same Spaces tab. Only live `space events`
-        // state is used, so the address always belongs to an open window.
+        // Tile beside an open block of the same Rex window. `attached` only
+        // holds live `space events` state, so the address is an open window.
         if let Some(ref win_id) = block.window_id {
             for (other_bid, other_rex) in &self.rex_blocks {
                 if other_rex.session_id == block.session_id
@@ -1046,7 +1024,6 @@ impl Reconciler {
     }
 }
 
-/// Runs the long-lived `space-rex daemon`.
 pub fn run(opts: DaemonOptions) -> Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
 
@@ -1061,7 +1038,6 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         });
     }
 
-    // Thread 1: subscribe to `space events` (auto-restarts if the child exits).
     let space_tx = tx.clone();
     thread::spawn(move || {
         let mut backoff = RECONNECT_MIN;
@@ -1095,7 +1071,6 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         }
     });
 
-    // Thread 2: watch Rex control socket (auto-reconnects with backoff).
     let rex_tx = tx;
     let watch_endpoint = Endpoint::Unix(opts.socket.clone());
     thread::spawn(move || {
@@ -1199,8 +1174,6 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     }
 }
 
-/// Returns the set of Rex block tokens currently reported by live
-/// `windows/*.json` processes.
 fn live_rex_reports(dir: &Path) -> HashSet<String> {
     list_live_reports(dir)
         .into_iter()
@@ -1221,8 +1194,8 @@ fn apply_msg(reconciler: &mut Reconciler, msg: DaemonMsg, now: Instant) -> bool 
     false
 }
 
-/// Executes one planned action. Returns `true` if an adoption succeeded (so the
-/// caller immediately plans any remaining sibling blocks).
+/// Returns `true` when an adoption or transfer succeeded, so the caller plans
+/// again straight away.
 fn execute_action(
     opts: &DaemonOptions,
     reconciler: &mut Reconciler,
@@ -1329,15 +1302,13 @@ fn execute_action(
         }
         Action::RenameSpace { space_id, label } => {
             // On failure the rename expires after `RENAME_TTL`, and Spaces'
-            // name goes back to Rex.
+            // name goes back to Rex. Likewise for tabs.
             if let Err(err) = spaces::rename_space(&space_id, &label) {
                 eprintln!("space-rex: failed to rename space {space_id}: {err:#}");
             }
             false
         }
         Action::RenameTab { tab_id, label } => {
-            // On failure the rename expires after `RENAME_TTL`, and
-            // Spaces' name goes back to Rex.
             if let Err(err) = spaces::rename_tab(&tab_id, &label) {
                 eprintln!("space-rex: failed to rename tab {tab_id}: {err:#}");
             }
@@ -1778,7 +1749,6 @@ mod tests {
 
         // Move `block:b1` to the scratchpad: it disappears from `space events`,
         // yet its attach process still has a live `windows/<pid>.json` report.
-        // Must NOT close `block:b1`!
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[]),

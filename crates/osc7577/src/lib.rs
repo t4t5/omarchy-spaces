@@ -597,7 +597,6 @@ mod tests {
     fn ignores_bad_mac_stale_time_replays_and_queries() {
         let nvim = b"pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b";
 
-        // Wrong token -> Ignore.
         assert_eq!(
             parse_and_verify(nvim, "wrong-token", SPEC_TIME, |_| None),
             Outcome::Ignore
@@ -637,21 +636,18 @@ mod tests {
     fn strictly_rejects_malformed_reports_with_valid_mac() {
         let check = |body: &str| parse_and_verify(&sign(body), SPEC_TOKEN, SPEC_TIME, |_| None);
 
-        // Both argv and clear -> Reject for pid 42.
         assert_eq!(
             check("pid=42:time=1795543200:argv=bnZpbQ==:clear=1"),
             Outcome::Reject {
                 owner_pid: Some(42)
             }
         );
-        // clear=1 with cwd -> Reject for pid 42.
         assert_eq!(
             check("pid=42:time=1795543200:clear=1:cwd=L2hvbWU="),
             Outcome::Reject {
                 owner_pid: Some(42)
             }
         );
-        // Empty argv -> Reject.
         assert_eq!(
             check("pid=42:time=1795543200:argv="),
             Outcome::Reject {
@@ -675,7 +671,6 @@ mod tests {
                 cwd: None,
             })
         );
-        // Relative program path -> Reject.
         let rel = BASE64.encode(b"./script");
         assert_eq!(
             check(&format!("pid=42:time=1795543200:argv={rel}")),
@@ -683,7 +678,6 @@ mod tests {
                 owner_pid: Some(42)
             }
         );
-        // Program starting with `-` -> Reject.
         let dash = BASE64.encode(b"-flag");
         assert_eq!(
             check(&format!("pid=42:time=1795543200:argv={dash}")),
@@ -691,7 +685,6 @@ mod tests {
                 owner_pid: Some(42)
             }
         );
-        // Control char in arg -> Reject.
         let nl = BASE64.encode(b"a\nb");
         assert_eq!(
             check(&format!("pid=42:time=1795543200:argv=bnZpbQ==,{nl}")),
@@ -699,7 +692,6 @@ mod tests {
                 owner_pid: Some(42)
             }
         );
-        // Relative cwd -> Reject.
         let rel_cwd = BASE64.encode(b"relative/dir");
         assert_eq!(
             check(&format!(
@@ -743,7 +735,6 @@ mod tests {
                 owner_pid: Some(42)
             }
         );
-        // Duplicate key -> Reject.
         assert_eq!(
             check("pid=42:time=1795543200:argv=bnZpbQ==:argv=bnZpbQ=="),
             Outcome::Reject {

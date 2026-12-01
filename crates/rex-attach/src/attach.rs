@@ -231,7 +231,6 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
             let _ = ctrl.block_resize(&session_id, &block_id, cols, rows);
         }
 
-        // Connect terminal data WebSocket.
         let data_stream =
             match open_terminal_stream(&opts.endpoint, &mut ctrl, &session_id, &block_id) {
                 Ok(stream) => stream,
@@ -262,7 +261,6 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
         let mut data_ws = data_stream.ws;
         let nonce = data_stream.nonce;
 
-        // Replay current terminal screen as VT escape sequences.
         let initial_vt = ctrl
             .block_format_vt(&session_id, &block_id)
             .unwrap_or_default();

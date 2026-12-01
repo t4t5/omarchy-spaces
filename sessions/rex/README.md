@@ -23,9 +23,9 @@ Rex personal server companion for [Omarchy Spaces](../../README.md).
    systemctl --user enable --now space-rex
    ```
 
-Every terminal Spaces opens then runs in a Rex block in its space's Rex session (mapping splits on the same Spaces tab to `session.new_split` in the same Rex window, and running commands passed via `space new/tab/terminal -- <cmd...>` inside the block), falling back to your `$SHELL` if Rex is offline. For a plain local terminal anyway, run `space terminal --exec -- "$SHELL"`.
+Every terminal Spaces opens then runs in a Rex block in its space's Rex session, with splits on a tab sharing a Rex window. If Rex is offline, you get your `$SHELL`. For a plain local terminal anyway, run `space terminal --exec -- "$SHELL"`.
 
-The daemon subscribes to `space events` and Rex so new blocks in spaces linked with `rex.session` adopt silently into Spaces (pass `--adopt-new-spaces` to also open new Spaces for unlinked Rex sessions from other devices), space and tab names follow renames made in either Spaces or Rex, cross-space moves stay in sync, and closing a window with `Super+W` hides its Rex block immediately via Rex's `undoable` close while rolling it back automatically if Hyprland exits or the session stops within 8 seconds. Moving a window to Hyprland's scratchpad keeps its Rex block open because the daemon checks live `windows/*.json` reports before closing or adopting. It waits for your Rex server if it isn't running yet.
+The daemon keeps the two in step: blocks opened in Rex show up in their space (`--adopt-new-spaces` also opens a space for a Rex session from another device), renames and moves go both ways, and closing a window with `Super+W` closes its block, unless Hyprland or your session was ending. A window on the scratchpad keeps its block.
 
 To turn it off, take the `[terminal]` command out again and run `systemctl --user disable --now space-rex`.
 

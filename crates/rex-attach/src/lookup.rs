@@ -9,9 +9,8 @@
 
 use rex_client::{CONTROL_TIMEOUT, Endpoint, Error, RexControl, RexSession, SessionView};
 
-/// Result of resolving an attach target against Rex. Distinguishes "block is
-/// genuinely gone" from "server can't be reached right now" so `attach` can
-/// exit immediately on gone panes while staying open to reconnect when offline.
+/// Result of [`connect_for_attach`]: `NotFound` when the target is gone,
+/// `Unreachable` when the server can't be reached right now.
 pub enum AttachLookup {
     Found {
         ctrl: Box<RexControl>,

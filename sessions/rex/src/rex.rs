@@ -63,13 +63,11 @@ pub fn chosen_window_label(label: Option<&str>) -> Option<String> {
         .map(String::from)
 }
 
-/// Persistent Rex control connection that closes blocks/sessions immediately
-/// with `undoable: true` so other Rex clients (such as Rex for iOS) update at
-/// once, while holding the connection open for the rollback grace window so
-/// `client.undo_close` can restore recent closes on logout, shutdown, or
-/// compositor crash/restart.
-///
-/// When idle (no uncommitted closes), no extra connection is kept open.
+/// Closes blocks at once with `undoable: true`, so other Rex clients (such as
+/// Rex for iOS) update straight away, and holds the control connection open
+/// for the grace window so `client.undo_close` can bring them back after a
+/// logout, shutdown or compositor crash. Closing the connection commits the
+/// closes, so none is kept open while nothing is held.
 pub struct UndoCloser {
     endpoint: Endpoint,
     ctrl: Option<RexControl>,
@@ -111,10 +109,9 @@ impl UndoCloser {
         }
     }
 
-    /// Closes `block_id` immediately. Uses `undoable: true` when `undoable` is
-    /// set: for a session with other live blocks this calls `block.close`, and
-    /// for the last block in a session it calls `session.destroy` directly (so
-    /// Rex keeps the whole session undoable while hiding it from every client).
+    /// Closes `block_id` at once. The last block in a session destroys the
+    /// session instead, so Rex keeps the whole session undoable while hiding
+    /// it from every client.
     pub fn close_block(
         &mut self,
         session_hint: Option<&str>,
@@ -298,10 +295,7 @@ fn destroy_session(ctrl: &mut RexControl, session_id: &str) -> client::Result<()
 /// Tracks `session_id -> (label, ordered block_ids)`.
 type Tracked = HashMap<String, (Option<String>, Vec<String>)>;
 
-/// Streams live Rex shell block events (`Up`, `Down`, `SessionLabelChanged`,
-/// `WindowLabelChanged`, `Ready`) over a persistent control WebSocket
-/// (`session.attach_all`).
-///
+/// Streams live shell block events over one `session.attach_all` connection.
 /// Runs until the connection fails or `emit` returns an error, and returns
 /// that error.
 pub fn watch_sessions(
@@ -457,10 +451,6 @@ fn sync_watched_session(
 }
 
 /// Lists the shell blocks in `session_id`, or nothing if Rex can't show it.
-///
-/// With `attached_all` (after a successful `session.attach_all`) this reads
-/// the session with `session.view`, falling back to `session.attach`;
-/// otherwise it attaches `ctrl` to the session with `session.attach`.
 fn session_blocks(ctrl: &mut RexControl, session_id: &str, attached_all: bool) -> Vec<ViewBlock> {
     let view = if attached_all {
         ctrl.view_session(session_id)
@@ -674,7 +664,6 @@ mod tests {
         let grace = Duration::from_secs(8);
         let mut closer = UndoCloser::new(sock);
 
-        // Close non-last block at t0, then last block at t0 + 5s.
         closer
             .close_block(Some("session:s1"), "block:b1", t0, true)
             .unwrap();

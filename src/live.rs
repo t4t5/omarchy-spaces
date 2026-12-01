@@ -103,8 +103,7 @@ pub(crate) struct Live {
     windows: BTreeMap<String, u32>,
     workspaces: BTreeMap<String, BTreeSet<u8>>,
     pub terminals: BTreeMap<String, Vec<Terminal>>,
-    /// Window reports read directly from a window's own PID (`windows/<pid>.json`)
-    /// for non-terminal windows, by window address.
+    /// Non-terminal windows' own reports (`windows/<pid>.json`), by address.
     pub window_reports: HashMap<String, space_session::WindowReport>,
     /// Every window's address, by space.
     addresses: BTreeMap<String, Vec<String>>,
@@ -293,8 +292,7 @@ impl Live {
             .chain(self.space_agents.values_mut())
     }
 
-    /// Returns the opaque companion session handle for a window address,
-    /// checking both terminal shells and non-terminal window reports.
+    /// The companion session a window reports, terminal or not.
     pub fn session_of(&self, address: &str) -> Option<&space_session::Handle> {
         for list in self.terminals.values() {
             if let Some(t) = list.iter().find(|t| t.address == address) {

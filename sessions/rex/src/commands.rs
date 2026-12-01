@@ -28,13 +28,9 @@ pub struct ShellArgs {
     pub command: Vec<String>,
 }
 
-/// `space-rex shell [-- <cmd...>]`: invoked by `space shell` via `config.toml`'s
-/// `[terminal] command = ["space-rex", "shell"]` inside an already-opened terminal.
-///
-/// Creates or joins the current space's Rex session (mapping splits on a
-/// Spaces tab to `session.new_split` in the same Rex window), tags
-/// `rex.session` in `space meta`, and attaches in-place. Falls back to
-/// `exec $SHELL` if Rex isn't reachable.
+/// Creates or joins the current space's Rex session, tags `rex.session` in
+/// `space meta` and attaches in place. Falls back to `exec $SHELL` if Rex
+/// isn't reachable.
 pub fn shell(args: ShellArgs) -> Result<()> {
     let current_place = spaces::current().ok();
     let space_id = env::var(SPACE_ID_ENV)

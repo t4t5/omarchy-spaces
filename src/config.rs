@@ -33,11 +33,9 @@ pub struct Config {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Terminal {
-    /// Custom command argv `space shell` runs in place of `$SHELL` (for
-    /// companions like `["space-rex", "shell"]` or wrapper scripts). Run with
-    /// no extra arguments for plain terminals, or `-- <argv...>` when a command
-    /// is given without `--exec`. Skipped by `--exec` and by restores that
-    /// resume a command.
+    /// Runs in place of `$SHELL`, such as `["space-rex", "shell"]`, with
+    /// `-- <argv...>` added for a command given without `--exec`. Skipped by
+    /// `--exec` and by restores that resume a command.
     #[serde(deserialize_with = "deserialize_command")]
     pub command: Option<Vec<String>>,
     #[serde(flatten)]

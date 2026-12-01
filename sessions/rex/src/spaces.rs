@@ -1,6 +1,4 @@
-//! Thin client over Spaces' public CLI (`space new`, `space tab new`,
-//! `space terminal`, `space meta`, `space ls --json`, `space current --json`,
-//! and `space events`).
+//! Thin client over Spaces' public `space` CLI.
 
 use std::env;
 use std::io::{BufRead, BufReader};
@@ -17,16 +15,13 @@ pub use space_session::{
 /// Space metadata key linking a Spaces space to its Rex session ID.
 pub const REX_SESSION_META_KEY: &str = "rex.session";
 
-/// Returns the Rex session ID linked to `space`, if any.
 pub fn rex_session(space: &SpaceInfo) -> Option<&str> {
     space.meta_str(REX_SESSION_META_KEY)
 }
 
-/// Returns the `space` executable path:
-/// 1. `SPACES_BIN` env override (used by tests)
-/// 2. Sibling `space` next to the running `space-rex` binary (so `systemd --user`
-///    works even if `~/.cargo/bin` or `~/.local/bin` isn't on its `PATH`)
-/// 3. `"space"` on `PATH`
+/// Prefers a `space` next to this binary over `PATH`, since `systemd --user`
+/// may not have `~/.cargo/bin` or `~/.local/bin` on it. `SPACES_BIN`
+/// overrides both, for tests.
 pub fn space_bin() -> PathBuf {
     if let Some(path) = env::var_os("SPACES_BIN").filter(|s| !s.is_empty()) {
         return PathBuf::from(path);
@@ -161,7 +156,6 @@ pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Spawns `space events` and yields parsed [`SpaceEvent`] lines until EOF.
 pub fn spawn_events() -> Result<(Child, impl Iterator<Item = Result<SpaceEvent>>)> {
     let mut child = Command::new(space_bin())
         .arg("events")

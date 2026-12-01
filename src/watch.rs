@@ -79,7 +79,7 @@ pub fn watch(sounds: bool) -> Result<()> {
     // What spaces.json held before the snapshot was taken.
     let mut known = Store::load(&state_dir)?.spaces;
     let mut snapshot = live::snapshot(&hypr)?;
-    // What each window's shell (or non-terminal report) was when last read, by address.
+    // What each window's shell was doing when last read, by address.
     let mut shells: HashMap<String, (terminal::Place, Option<terminal::Shell>)> = HashMap::new();
     let mut reports_by_window: HashMap<String, Option<space_session::WindowReport>> =
         HashMap::new();

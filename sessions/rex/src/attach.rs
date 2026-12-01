@@ -148,7 +148,6 @@ impl AttachHooks for SpacesAttachHooks {
     }
 }
 
-/// Runs `space-rex attach`.
 pub fn run(opts: AttachOptions) -> Result<()> {
     let mut hooks = SpacesAttachHooks::new(&opts.state_dir, opts.explicit_socket);
     rex_attach::run_with_hooks(

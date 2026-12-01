@@ -298,9 +298,6 @@ impl AsFd for Transport {
 }
 
 /// Sync WebSocket client over Unix sockets, TCP, or SSH stdio.
-///
-/// Messages come back as [`Message`]s. Pings are answered automatically and
-/// never returned.
 pub struct WebSocket {
     inner: tungstenite::WebSocket<Transport>,
 }
@@ -351,7 +348,7 @@ impl WebSocket {
         Ok(Self { inner })
     }
 
-    /// Convenience wrapper for connecting to a local Unix socket path.
+    /// Like [`connect`](Self::connect), to a local Unix socket.
     pub fn connect_unix(
         socket: &Path,
         path: &str,
@@ -403,8 +400,7 @@ impl WebSocket {
         }
     }
 
-    /// Returns the next message if one can be had without waiting: from bytes
-    /// already buffered, or by reading what the socket has ready. Returns
+    /// Returns the next message if one can be had without waiting, or
     /// `Ok(None)` when more bytes are needed, so a `poll()` loop never blocks
     /// on keepalive pings or partial frames.
     pub fn try_recv(&mut self) -> io::Result<Option<Message>> {

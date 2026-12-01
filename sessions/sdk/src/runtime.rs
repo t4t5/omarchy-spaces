@@ -48,8 +48,8 @@ fn parse_window_report(text: &str, expected: Option<(u32, &str)>) -> Option<Wind
     Some(parsed)
 }
 
-/// Reads all live [`WindowReport`] files in `dir`, verifying that each report's
-/// `pid` is currently running with its recorded `started` tick.
+/// The [`WindowReport`]s in `dir` whose process still runs, by `pid` and
+/// `started`.
 pub fn list_live_reports(dir: &Path) -> Vec<WindowReport> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();

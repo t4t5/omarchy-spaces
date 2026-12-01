@@ -31,12 +31,11 @@ use crate::terminal::shell_quote;
 pub(crate) const RESUME: &str = "SPACES_RESUME";
 /// Names the window to the `space restore` that opened it.
 pub const RESTORE: &str = "SPACES_RESTORE";
-/// Internal transport for passing command argv through `hyprctl dispatch exec`
-/// and terminal `-e` flags without shell-quoting hazards. Never exposed to
-/// children or config hooks.
+/// A command argv as a JSON array, so it passes through `hyprctl dispatch
+/// exec` and terminal `-e` flags without quoting. Never passed on to children.
 pub const RUN: &str = "SPACES_RUN";
 
-/// Encodes a command argv for internal `SPACES_RUN` transport.
+/// Encodes a command argv for `SPACES_RUN`.
 pub fn encode_run(argv: &[String]) -> Result<String> {
     if argv.first().is_none_or(|arg| arg.is_empty()) {
         bail!("command can't be empty");
@@ -44,7 +43,7 @@ pub fn encode_run(argv: &[String]) -> Result<String> {
     Ok(serde_json::to_string(argv)?)
 }
 
-/// Decodes an internal `SPACES_RUN` JSON argv, returning `None` if malformed or empty.
+/// Decodes a `SPACES_RUN` JSON argv, returning `None` if malformed or empty.
 pub fn parse_run(value: &str) -> Option<Vec<String>> {
     let argv: Vec<String> = serde_json::from_str(value).ok()?;
     if argv.first().is_none_or(|arg| arg.is_empty()) {
@@ -140,10 +139,9 @@ fn build_shell_command(
     command
 }
 
-/// Resolves a configured `[terminal] command` program (`config.toml`): expands
-/// `~/`, checks next to the running `space` executable first for bare names,
-/// then searches `PATH`. Returns `None` when the program doesn't exist so
-/// `space shell` can fall back to `$SHELL` instead of closing the terminal.
+/// Finds a `[terminal] command` program, looking next to `space` before
+/// `PATH`. `None` when it's missing, so `space shell` falls back to `$SHELL`
+/// instead of closing the terminal.
 fn resolve_configured_command(program: &str) -> Option<PathBuf> {
     let expanded = if let Some(rest) = program.strip_prefix("~/") {
         paths::home().join(rest)
@@ -172,9 +170,8 @@ fn is_executable_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Builds a `Command` for a custom `config.toml` `[terminal] command = [...]`.
-/// When a command was given (`--in-shell`), passes it as `<command...> -- <argv...>`.
-/// Never leaks internal `SPACES_*` transport environment variables to the command.
+/// Builds the `Command` for a `[terminal] command`, passing any command to
+/// run as `<command...> -- <argv...>`.
 fn build_configured_command(
     program: &Path,
     command_args: &[String],

@@ -100,8 +100,7 @@ impl Endpoint {
     /// Lookup order:
     /// 1. Explicit override string (parsed with [`Endpoint::parse`])
     /// 2. `REX_SERVER` environment variable
-    /// 3. Local Unix socket via [`discover_socket`] (Linux XDG/runtime paths and
-    ///    macOS `~/Library/Application Support/rex/server.sock`)
+    /// 3. The local Unix socket from [`discover_socket`]
     pub fn discover(explicit: Option<&str>) -> Result<Self, InvalidEndpoint> {
         if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return Self::parse(raw);
@@ -178,7 +177,7 @@ impl Endpoint {
 /// Discovers the local Rex server Unix socket across Linux and macOS.
 ///
 /// Lookup order:
-/// 1. Explicit `--socket <path>`
+/// 1. `explicit`
 /// 2. `REX_SERVER` (when it names an absolute path or `unix:///path`)
 /// 3. `$REX_RUNTIME_DIR/server.sock`
 /// 4. Platform defaults:

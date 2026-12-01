@@ -26,23 +26,20 @@ pub fn terminal() -> String {
     terminal_running(Some(&space_shell()))
 }
 
-/// The same, running `space shell --in-shell` so the command passed via
-/// `SPACES_RUN` runs as the foreground job of the user's shell (or configured
-/// `[terminal] command`) and leaves the shell open when it exits.
+/// The same, running `SPACES_RUN` in the user's shell, which stays open when
+/// it ends.
 pub fn in_shell_terminal() -> String {
     terminal_running(Some(&format!("{} --in-shell", space_shell())))
 }
 
-/// The same, running `space shell --in-shell --resume` for resuming an OSC 7577
-/// command inside `$SHELL` (bypassing any configured `[terminal] command` and
-/// shell builtins).
+/// The same, resuming an OSC 7577 command in `$SHELL`, past any
+/// `[terminal] command` and shell builtins.
 pub fn resume_in_shell_terminal() -> String {
     terminal_running(Some(&format!("{} --in-shell --resume", space_shell())))
 }
 
-/// The same, running `space shell` with `SPACES_RUN` (and no `--in-shell`) so
-/// the command runs directly as the terminal's first process and closes the
-/// window when it finishes.
+/// The same, running `SPACES_RUN` as the terminal's only process, so the
+/// window closes when it ends.
 pub fn exec_terminal() -> String {
     terminal_running(Some(&space_shell()))
 }

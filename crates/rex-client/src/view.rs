@@ -22,13 +22,11 @@ pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 /// [`RexControl::view_session`]: crate::RexControl::view_session
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct SessionView {
-    /// The session's ID.
     #[serde(deserialize_with = "nullable")]
     pub session_id: String,
     /// The view's revision. A larger one is a newer view of the same session,
     /// even across a server restart, so keep the view with the highest.
     pub revision: u64,
-    /// The session's label.
     #[serde(default)]
     pub label: Option<String>,
     /// The window the session shows, if it has any.
@@ -42,7 +40,6 @@ pub struct SessionView {
 /// A window in a [`SessionView`]: a tab in Rex.app.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Window {
-    /// The window's ID.
     #[serde(deserialize_with = "nullable")]
     pub window_id: String,
     /// The window's label, which is `Window <id>` until someone names it
@@ -66,7 +63,6 @@ pub struct Window {
 /// A layer of a [`Window`]: the tiled layer that fills it, or a floating one.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Layer {
-    /// The layer's ID.
     #[serde(deserialize_with = "nullable")]
     pub layer_id: String,
     /// How the layer is placed.
@@ -153,10 +149,8 @@ pub enum SplitDirection {
 /// A block in a [`Layer`].
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Block {
-    /// The block's ID.
     #[serde(deserialize_with = "nullable")]
     pub block_id: String,
-    /// The block's label.
     #[serde(default)]
     pub label: Option<String>,
     /// The creator that made the block, such as `com.superlogical.terminal`.

@@ -239,9 +239,8 @@ pub fn combine_reports(reports: &[WindowReport]) -> CombinedReport {
     combined
 }
 
-/// Reads the report written by a window's own process (`windows/<pid>.json`)
-/// for a single-window process (`place.of == 1`). Used for non-terminal windows
-/// as well as the outermost layer of terminal windows.
+/// The report a window's own process wrote (`windows/<pid>.json`), when the
+/// process has no other windows.
 pub fn window_report(place: Place) -> Option<WindowReport> {
     if let Some(fake) = fakes() {
         let text = std::fs::read_to_string(fake.join(format!("{}.window", place.pid))).ok()?;
@@ -420,9 +419,8 @@ fn report_folder_source(folder: Option<&Path>, checkout: Option<&Folder>) -> Fol
     }
 }
 
-/// Builds a `Shell` from combined outer/inner [`WindowReport`]s when an inner
-/// process (`shell_pid` or its foreground process) wrote a report file
-/// (`$XDG_RUNTIME_DIR/omarchy-spaces/windows/<pid>.json`).
+/// A `Shell` from a window's reports, outermost first, when the shell or its
+/// foreground process wrote one.
 fn reported_shell(shell_pid: u32, inner_pid: u32, reports: &[WindowReport]) -> Shell {
     let combined = combine_reports(reports);
     let reported_folder = combined.folder.as_deref().map(Folder::here);
@@ -507,10 +505,9 @@ fn shells(pid: u32) -> Vec<ShellEntry> {
                 },
             ));
         } else if is_space_shell(child) {
-            // `space shell` wraps the user's shell or direct command in a
-            // transparent PTY proxy so OSC 7501, OSC 7577, and local OSC 7
-            // work in every terminal; any session-leading TTY grandchild counts
-            // (shells, `windows/<pid>.json` clients, or bare `--exec` commands).
+            // Under `space shell`'s PTY proxy, any session-leading TTY
+            // grandchild counts: a shell, a `windows/<pid>.json` client or a
+            // bare command.
             for grandchild in child_pids(child) {
                 if let Some(stat) = Stat::read(grandchild)
                     && is_session_tty(grandchild, &stat)
@@ -874,8 +871,7 @@ mod tests {
         let inner_restore = Restore::new(vec!["space-rex".into(), "attach".into(), "file".into()]);
         inner.restore = Some(inner_restore.clone());
 
-        // The outermost restore wins whole; innermost wins for every other
-        // field.
+        // The outermost restore wins; the innermost report, everything else.
         let shell = reported_shell(10, 42, &[outer.clone(), inner.clone()]);
         assert_eq!(shell.pid, 10);
         assert_eq!(shell.inner_pid, Some(9001));

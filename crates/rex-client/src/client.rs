@@ -187,7 +187,6 @@ impl RexControl {
         Ok(id)
     }
 
-    /// Calls `method` with `payload`, adding `undoable: true` when asked.
     fn call_maybe_undoable(
         &mut self,
         method: &str,
@@ -683,7 +682,6 @@ fn parse_session_list(resp: &Value) -> Vec<RexSession> {
         .collect()
 }
 
-/// The `layout` that opens one shell block.
 fn shell_layout(shell: &ShellBlockOptions<'_>) -> Value {
     let mut opts = Map::new();
     if let Some(dir) = shell.cwd.filter(|d| !d.as_os_str().is_empty()) {
@@ -705,14 +703,12 @@ fn shell_layout(shell: &ShellBlockOptions<'_>) -> Value {
     json!({ "block": { "flavor": SHELL_FLAVOR, "options": opts } })
 }
 
-/// Reads the view in a `session.attach` or `session.view` reply.
 fn parse_view(method: &str, view: Option<Value>) -> Result<SessionView> {
     let view = view.ok_or_else(|| Error::protocol(format!("Rex {method} returned no view")))?;
     serde_json::from_value(view)
         .map_err(|e| Error::protocol(format!("invalid Rex {method} view: {e}")))
 }
 
-/// The first of a reply's `block_ids`.
 fn first_block_id(resp: &Value) -> Option<String> {
     resp.get("block_ids")
         .and_then(Value::as_array)

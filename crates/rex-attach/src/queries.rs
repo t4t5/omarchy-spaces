@@ -114,7 +114,6 @@ enum Kind {
 #[derive(Debug, PartialEq, Eq)]
 enum State {
     Ground,
-    /// Seen ESC.
     Esc,
     /// Inside `ESC [`, collecting up to the final byte.
     Csi,
@@ -372,9 +371,8 @@ fn is_string_query(kind: Kind, body: &[u8]) -> bool {
             body.first() == Some(&b'G') && keys[1..].split(|&b| b == b',').any(|k| k == b"a=q")
         }
         Kind::Osc => match osc_number(body) {
-            // Rex answers OSC 7501 capability queries itself; drop `7501;?`
-            // so `space shell --exec`'s PTY proxy doesn't inject a duplicate reply,
-            // while letting actual OSC 7501 status updates pass straight through.
+            // Rex answers `7501;?` itself, so an outer reply would be a
+            // duplicate. Status updates pass through.
             Some(7501) => body == b"7501;?",
             Some(21) => body
                 .split(|&b| b == b';')

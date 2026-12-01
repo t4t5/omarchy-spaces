@@ -48,7 +48,7 @@ const RESUME_POLL_MS: libc::c_int = 500;
 /// stop reading from the opposite fd until the queue drains via `POLLOUT`.
 const MAX_QUEUE: usize = 64 * 1024;
 
-/// OSC 7501 feature-detection reply sent to child programs querying `OSC 7501 ; ? ST`.
+/// Spec response to `OSC 7501 ; ? ST`.
 const OSC7501_QUERY_RESPONSE: &[u8] =
     b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
@@ -708,7 +708,6 @@ impl OscTracker {
         } else if let Some(payload) = self.buf.strip_prefix(b"133;") {
             // `OSC 133;A` marks a fresh shell prompt: clear any non-completion
             // statuses left behind by a program that exited without clearing.
-            // Never touches OSC 7577 records.
             if payload == b"A" || payload.starts_with(b"A;") {
                 self.records.on_prompt();
             }
@@ -733,8 +732,7 @@ impl OscTracker {
     }
 }
 
-/// Parses an OSC 7 `file://[host]/path` URI, returning `Some(path)` ONLY when
-/// `host` refers to this machine (empty, `localhost`, or matching `local_host`).
+/// The path of an OSC 7 `file://[host]/path` URI, when `host` is this machine.
 fn parse_local_osc7(uri: &str, local_host: &str) -> Option<String> {
     let rest = uri.strip_prefix("file://")?;
     let (host, raw_path) = if let Some(path) = rest.strip_prefix('/') {
@@ -784,9 +782,8 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Whether `buf` (bytes seen after `ESC ]`) could still be a watched OSC
-/// (`7501;`, `7577;`, `133;`, or `7;`). Anything else is flushed immediately so
-/// large unrelated OSCs never buffer.
+/// Whether `buf` (bytes seen after `ESC ]`) could still be a watched OSC.
+/// Anything else is flushed immediately so large OSCs never buffer.
 fn could_be_watched(buf: &[u8]) -> bool {
     const PREFIXES: [&[u8]; 4] = [b"7501;", b"7577;", b"133;", b"7;"];
     PREFIXES.iter().any(|prefix| {

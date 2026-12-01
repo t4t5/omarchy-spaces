@@ -29,4 +29,4 @@ Press `Ctrl+\` to detach while leaving the Rex block running.
 
 `--close-on-hangup` closes the Rex block when the outer terminal hangs up. A hangup also happens when you log out, your window manager restarts, or the machine shuts down, so this flag closes the block then too. Use it only for blocks that are cheap to lose. A tool embedding `rex-attach` can implement `AttachHooks::should_close_on_hangup` to tell a closed window from a session ending.
 
-As a library (`default-features = false`), downstream tools can implement `AttachHooks` to observe live block state (`child_pid`, `foreground_pid`, `folder`, `program`, `session_id`) or customize resume and hangup behavior. The `lookup` module holds the session handling attach is built on: `connect_for_attach` resolves a target while telling a gone block from an unreachable server, `find_block_session` finds the session holding a block after its window moves, and `destroy_if_empty` destroys a session once its last block closes, since Rex keeps empty sessions open.
+As a library (`default-features = false`), implement `AttachHooks` to follow the block's state or change how resume and hangups work.

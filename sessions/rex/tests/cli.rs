@@ -191,7 +191,6 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
                     });
                     ws_send(&mut ctrl, 0x1, resp.to_string().as_bytes());
 
-                    // Accept the data WebSocket right away.
                     let (data, _) = listener.accept().unwrap();
                     let (mut data, request_path) = ws_handshake(data);
                     assert_eq!(request_path, "/api/data");
@@ -1029,7 +1028,7 @@ fi
         .recv_timeout(Duration::from_secs(3))
         .expect("daemon should issue undoable close immediately");
 
-    // Send SIGTERM within the 8-second rollback grace -> must call client.undo_close and exit 0.
+    // SIGTERM within the 8-second grace undoes the close and exits 0.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }

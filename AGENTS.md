@@ -8,6 +8,7 @@ Don't add a command, flag or feature for something people can already do by comb
 - Treat what the primitives print as the API. Keep their output stable and parseable, and document it, since scripts depend on it.
 - Add a higher-level command only when composing would be incorrect or clearly worse: a sequence that has to hold `hold_tabs()` throughout (see below), one that would leave things half-done if a step failed, or a keybinding path that would be noticeably slower as a script.
 - Configuration lives in `config.toml`: don't add a settings UI, a config-writing command or a parallel settings registry. Keep the option surface small, and prefer letting users plug in a command or script over building fixed lists of apps or modes into Spaces.
+- A config hook only replaces something Spaces would otherwise do, like `[terminal] command`. Reacting to changes belongs in a script on `space events`.
 
 ## Spaces groups windows, not sessions
 
@@ -17,17 +18,14 @@ A space is a visual group of windows, not a mirror of a session server, a multip
 - Each system owns its own lifecycle. Spaces manages desktop windows, tabs and layouts; companions and remote servers own remote sessions, paths, reconnection and close behavior. A window can report what it is and how to reopen it (`restore`) without Spaces knowing what runs behind it.
 - When a companion workflow is missing something, add the smallest general primitive on windows, spaces or events rather than teaching Spaces to supervise external processes or mirror remote state.
 
-## Reusable crates and workspace boundaries
+## Reusable crates
 
-When building a protocol parser, wire client, terminal utility or state machine that isn't specific to Hyprland or Omarchy Spaces, prefer reusing or publishing a small standalone crate over burying it in `src/`.
+A protocol parser, wire client, terminal utility or state machine that isn't specific to Hyprland or Spaces goes in a small standalone crate rather than `src/`. Check crates.io first, and build our own only when nothing fits or the options pull in a heavy runtime.
 
-- **Check existing crates first.** Before writing a new library or protocol implementation, check crates.io and GitHub. Prefer an existing crate when it fits our scope and dependency budget; build our own only when nothing exists, the spec coverage is incomplete, or existing options pull in a heavy runtime we don't need.
-- **Respect the three workspace layers:**
-  - `crates/` holds standalone, Spaces-agnostic libraries and CLIs (`osc7577`, `rawtty`, `rex-client`, `rex-attach`) that could live in their own repo or on crates.io.
-  - `sessions/` holds the Spaces companion SDK (`space-session`) and Spaces-specific companions (`space-rex`) that bridge external systems to Spaces' public primitives.
-  - `src/`, `omarchy/` and `hypr/` hold Omarchy Spaces itself.
-- **Keep `crates/` cleanly extractable.** Nothing in `crates/` may depend on `omarchy-spaces`, `space-session`, Hyprland or Omarchy, or assume Linux when the logic is portable. Push OS- or desktop-specific glue (like `/proc` inspection or window reporting) to the caller via a small trait or hook (`ProcessInspector`, `AttachHooks`). Prefer small, well-maintained crates (like `sha2`, `data-encoding`, `subtle`, `tungstenite`) over hand-rolling crypto, encodings, or wire protocols, while avoiding heavy runtimes, and give every crate its own `README.md` and `LICENSE`.
-- **Don't extract prematurely.** Only promote something to `crates/` when it has a clear, self-contained boundary another project on another OS or window manager could actually use. Internal helpers stay in `src/` or `sessions/`.
+- `crates/` holds the standalone libraries (`osc7577`, `rawtty`, `rex-client`, `rex-attach`), `sessions/` the companion SDK (`space-session`) and companions (`space-rex`), and `src/`, `omarchy/` and `hypr/` Spaces itself.
+- Nothing in `crates/` may depend on `omarchy-spaces`, `space-session`, Hyprland or Omarchy, or assume Linux when the logic is portable: the caller supplies that through a small trait (`ProcessInspector`, `AttachHooks`). Each crate has its own `README.md` and `LICENSE`.
+- Prefer small, well-maintained crates (`sha2`, `tungstenite`) over hand-rolled crypto, encodings or wire protocols.
+- Extract only what another project could actually use. Internal helpers stay in `src/` or `sessions/`.
 
 ## Checking visual changes
 
