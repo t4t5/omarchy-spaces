@@ -3605,6 +3605,34 @@ fn install_takes_the_release_of_the_plugins_version() {
     assert!(said.contains("is version"), "{said}");
     assert!(!installed.exists());
 
+    // An older release archive without `space-rex` still installs `space`.
+    let archive = release.join(format!("space-{version}-{arch}-linux.tar.gz"));
+    let old_stage = tmp.path().join("old-stage");
+    fs::create_dir_all(&release).unwrap();
+    fs::create_dir_all(&old_stage).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_space"), old_stage.join("space")).unwrap();
+    let tar = Command::new("tar")
+        .args(["-czf", archive.to_str().unwrap(), "-C"])
+        .arg(&old_stage)
+        .arg("space")
+        .output()
+        .unwrap();
+    assert!(tar.status.success(), "{tar:?}");
+    let sum = Command::new("sha256sum")
+        .arg(archive.file_name().unwrap())
+        .current_dir(&release)
+        .output()
+        .unwrap();
+    assert!(sum.status.success(), "{sum:?}");
+    fs::write(
+        release.join(format!("space-{version}-{arch}-linux.tar.gz.sha256")),
+        &sum.stdout,
+    )
+    .unwrap();
+    let old_done = install();
+    assert!(old_done.status.success(), "{old_done:?}");
+    assert!(installed.exists() && !rex.exists() && !unit.exists());
+
     let package = Command::new(root.join("scripts/package.sh"))
         .arg(env!("CARGO_BIN_EXE_space"))
         .arg(fake_space_rex(tmp.path(), "space-rex"))

@@ -144,13 +144,15 @@ for file in "$archive" "$archive.sha256"; do
 done
 (cd "$tmp" && sha256sum --quiet --check "$archive.sha256") ||
   fail "$archive isn't what the release says it is. Nothing was changed"
-tar -xzf "$tmp/$archive" -C "$tmp" space space-rex space-rex.service
+tar -xzf "$tmp/$archive" -C "$tmp"
+[[ -f $tmp/space ]] || fail "$archive has no space binary"
 mkdir -p "$state"
 
-# `space-rex` beside it, unless one of your own is there. A daemon you turned on
-# goes on with the new one.
-if [[ ! -e $bin/space-rex ]] ||
-  [[ -f $rex_marker && $(sha256sum "$bin/space-rex" | awk '{print $1}') == "$(<"$rex_marker")" ]]; then
+# `space-rex` beside it, when the release carries it and none of your own is
+# there. A daemon you turned on goes on with the new one.
+if [[ -f $tmp/space-rex && -f $tmp/space-rex.service ]] &&
+  { [[ ! -e $bin/space-rex ]] ||
+    [[ -f $rex_marker && $(sha256sum "$bin/space-rex" | awk '{print $1}') == "$(<"$rex_marker")" ]]; }; then
   install -Dm755 "$tmp/space-rex" "$bin/.space-rex.$$"
   mv "$bin/.space-rex.$$" "$bin/space-rex"
   sha256sum "$bin/space-rex" | awk '{print $1}' >"$rex_marker.tmp.$$"
