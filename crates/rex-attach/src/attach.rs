@@ -129,8 +129,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
     let hup = HupPipe::install().context("can't install hangup handler")?;
     let pid = std::process::id();
 
-    let is_tty =
-        unsafe { libc::isatty(libc::STDIN_FILENO) == 1 && libc::isatty(libc::STDOUT_FILENO) == 1 };
+    let is_tty = rustix::termios::isatty(io::stdin()) && rustix::termios::isatty(io::stdout());
 
     let osc7577_token = osc7577::token_from_env();
 
@@ -277,7 +276,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
         init.extend_from_slice(initial_vt);
         init.extend_from_slice(&initial_status_osc);
         if !init.is_empty() {
-            let _ = write_all_fd(libc::STDOUT_FILENO, &init);
+            let _ = write_all_fd(io::stdout(), &init);
         }
 
         let mut skipper = SnapshotSkipper::default();
@@ -289,7 +288,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
         for ev in ctrl.take_events() {
             let ev_out = tracker.apply_event(&ev);
             if !ev_out.osc_7501.is_empty() {
-                let _ = write_all_fd(libc::STDOUT_FILENO, &ev_out.osc_7501);
+                let _ = write_all_fd(io::stdout(), &ev_out.osc_7501);
             }
             if let Some(exit) = ev_out.exit {
                 outcome = Some(LoopOutcome::from(exit));
@@ -555,7 +554,7 @@ fn initial_connect(
                 if !announced && is_tty {
                     let msg =
                         format!("\r\n[{client_label}] waiting for Rex server at {endpoint}...\r\n");
-                    let _ = write_all_fd(libc::STDOUT_FILENO, msg.as_bytes());
+                    let _ = write_all_fd(io::stdout(), msg.as_bytes());
                     announced = true;
                 }
                 let delay = RECONNECT_DELAYS[attempt.min(RECONNECT_DELAYS.len() - 1)];
@@ -601,7 +600,7 @@ fn reconnect_loop(
                     "\r\n[{}] connection lost, reconnecting...\r\n",
                     hooks.client_label()
                 );
-                let _ = write_all_fd(libc::STDOUT_FILENO, msg.as_bytes());
+                let _ = write_all_fd(io::stdout(), msg.as_bytes());
                 announced = true;
             }
             continue;
@@ -698,7 +697,7 @@ fn forward_data(
     if clean.is_empty() {
         return true;
     }
-    write_all_fd(libc::STDOUT_FILENO, &clean).is_ok()
+    write_all_fd(io::stdout(), &clean).is_ok()
 }
 
 fn handle_control_frame(
@@ -714,7 +713,7 @@ fn handle_control_frame(
     }
     let outcome = tracker.apply_event(&ev);
     if !outcome.osc_7501.is_empty() {
-        let _ = write_all_fd(libc::STDOUT_FILENO, &outcome.osc_7501);
+        let _ = write_all_fd(io::stdout(), &outcome.osc_7501);
     }
     if outcome.changed {
         hooks.on_block_state(&tracker.state());
@@ -729,7 +728,7 @@ fn emit_osc_7577_report(pid: u32, argv: &[String], token: &str) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     if let Ok(seq) = osc7577::format_report(pid, now, argv, None, token) {
-        let _ = write_all_fd(libc::STDOUT_FILENO, seq.as_bytes());
+        let _ = write_all_fd(io::stdout(), seq.as_bytes());
     }
 }
 
@@ -739,7 +738,7 @@ fn emit_osc_7577_clear(pid: u32, token: &str) {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     if let Ok(seq) = osc7577::format_clear(pid, now, token) {
-        let _ = write_all_fd(libc::STDOUT_FILENO, seq.as_bytes());
+        let _ = write_all_fd(io::stdout(), seq.as_bytes());
     }
 }
 

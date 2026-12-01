@@ -1,31 +1,12 @@
 //! Low-level POSIX TTY, signal self-pipe, and fd I/O helpers for `rex-attach`.
 
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
 
-static WINCH_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-static HUP_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_sigwinch(_: libc::c_int) {
-    let fd = WINCH_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-}
-
-extern "C" fn on_hangup(_: libc::c_int) {
-    let fd = HUP_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = 1;
-        unsafe {
-            let _ = libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
-        }
-    }
-}
+use rustix::termios::{self, OptionalActions, Termios};
+use signal_hook::SigId;
+use signal_hook::consts::{SIGHUP, SIGTERM, SIGWINCH};
 
 /// Why an interactive attach loop ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,150 +21,144 @@ pub enum ExitReason {
 
 /// Restores the outer terminal's termios attributes on drop.
 pub struct RawGuard {
-    orig: libc::termios,
+    orig: Termios,
 }
 
 impl RawGuard {
     pub fn enter() -> io::Result<Self> {
-        let mut orig = unsafe { std::mem::zeroed::<libc::termios>() };
-        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut orig) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut raw = orig;
-        unsafe { libc::cfmakeraw(&mut raw) };
-        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let stdin = io::stdin();
+        let orig = termios::tcgetattr(&stdin)?;
+        let mut raw = orig.clone();
+        raw.make_raw();
+        termios::tcsetattr(&stdin, OptionalActions::Now, &raw)?;
         Ok(Self { orig })
     }
 }
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
-        unsafe {
-            let _ = libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.orig);
+        let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.orig);
+    }
+}
+
+/// A self-pipe that turns one or more signals into a pollable fd.
+///
+/// Registering a signal replaces its default action, and dropping the pipe
+/// unregisters it without restoring that default: after the drop, the signals
+/// are ignored rather than ending the process.
+struct SignalPipe {
+    read: UnixStream,
+    ids: Vec<SigId>,
+}
+
+impl SignalPipe {
+    fn install(signals: &[i32]) -> io::Result<Self> {
+        let (read, write) = UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        let mut pipe = Self {
+            read,
+            ids: Vec::with_capacity(signals.len()),
+        };
+        for &signal in signals {
+            // Dropping `pipe` on error unregisters the signals added so far.
+            pipe.ids.push(signal_hook::low_level::pipe::register(
+                signal,
+                write.try_clone()?,
+            )?);
+        }
+        Ok(pipe)
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        while matches!((&self.read).read(&mut buf), Ok(n) if n > 0) {}
+    }
+}
+
+impl Drop for SignalPipe {
+    fn drop(&mut self) {
+        for id in self.ids.drain(..) {
+            signal_hook::low_level::unregister(id);
         }
     }
 }
 
 /// Self-pipe converting `SIGWINCH` into a pollable fd.
-pub struct WinchPipe {
-    read: OwnedFd,
-    _write: OwnedFd,
-}
+pub struct WinchPipe(SignalPipe);
 
 impl WinchPipe {
     pub fn install() -> io::Result<Self> {
-        let mut fds = [-1; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        WINCH_WRITE_FD.store(write.as_raw_fd(), Ordering::Release);
-
-        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa.sa_sigaction = on_sigwinch as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART;
-        unsafe {
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
-        }
-        Ok(Self {
-            read,
-            _write: write,
-        })
+        SignalPipe::install(&[SIGWINCH]).map(Self)
     }
 
     pub fn read_fd(&self) -> RawFd {
-        self.read.as_raw_fd()
+        self.0.read.as_raw_fd()
     }
 
     pub fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            let n =
-                unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
-    }
-}
-
-impl Drop for WinchPipe {
-    fn drop(&mut self) {
-        WINCH_WRITE_FD.store(-1, Ordering::Release);
+        self.0.drain();
     }
 }
 
 /// Self-pipe converting `SIGHUP` and `SIGTERM` into a pollable fd.
-pub struct HupPipe {
-    read: OwnedFd,
-    _write: OwnedFd,
-}
+pub struct HupPipe(SignalPipe);
 
 impl HupPipe {
     pub fn install() -> io::Result<Self> {
-        let mut fds = [-1; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        HUP_WRITE_FD.store(write.as_raw_fd(), Ordering::Release);
-
-        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa.sa_sigaction = on_hangup as *const () as usize;
-        // Omit SA_RESTART so SIGHUP/SIGTERM interrupt blocking I/O at once.
-        sa.sa_flags = 0;
-        unsafe {
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        }
-        Ok(Self {
-            read,
-            _write: write,
-        })
+        SignalPipe::install(&[SIGHUP, SIGTERM]).map(Self)
     }
 
     pub fn read_fd(&self) -> RawFd {
-        self.read.as_raw_fd()
+        self.0.read.as_raw_fd()
     }
 }
 
-impl Drop for HupPipe {
-    fn drop(&mut self) {
-        HUP_WRITE_FD.store(-1, Ordering::Release);
-    }
-}
-
+/// Returns stdin's terminal size as `(columns, rows)`, or 80×24 when it isn't
+/// known.
 pub fn get_winsize() -> (u16, u16) {
-    let mut ws = unsafe { std::mem::zeroed::<libc::winsize>() };
-    if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
-        && ws.ws_col > 0
-        && ws.ws_row > 0
-    {
-        return (ws.ws_col, ws.ws_row);
+    match termios::tcgetwinsize(io::stdin()) {
+        Ok(ws) if ws.ws_col > 0 && ws.ws_row > 0 => (ws.ws_col, ws.ws_row),
+        _ => (80, 24),
     }
-    (80, 24)
 }
 
-pub fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
+/// Writes all of `data` straight to `fd`, bypassing any userspace buffering.
+pub fn write_all_fd(fd: impl AsFd, mut data: &[u8]) -> io::Result<()> {
     while !data.is_empty() {
-        let n = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
-        if n > 0 {
-            data = &data[n as usize..];
-        } else if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        } else {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "short write"));
+        match rustix::io::write(&fd, data) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
+            Ok(n) => data = &data[n..],
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(err.into()),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_pipe_wakes_on_signal_and_drains() {
+        // SIGUSR1 keeps this test clear of the signals the attach loop uses.
+        let pipe = SignalPipe::install(&[signal_hook::consts::SIGUSR1]).unwrap();
+        signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
+
+        let mut buf = [0u8; 8];
+        assert!((&pipe.read).read(&mut buf).unwrap() > 0);
+        pipe.drain();
+        let err = (&pipe.read).read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn write_all_fd_writes_everything() {
+        let (a, mut b) = UnixStream::pair().unwrap();
+        write_all_fd(&a, b"hello").unwrap();
+        drop(a);
+        let mut out = Vec::new();
+        b.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello");
+    }
 }
