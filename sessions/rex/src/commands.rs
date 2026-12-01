@@ -17,6 +17,7 @@ use serde::Serialize;
 use space_session::{build_interactive_argv, user_shell, windows_dir};
 
 use crate::attach::{self, AttachOptions};
+use crate::rex::chosen_window_label;
 use crate::spaces::{self, CurrentPlace, REX_SESSION_META_KEY, SpaceInfo};
 
 const SPACE_ID_ENV: &str = "SPACE_ID";
@@ -199,7 +200,12 @@ struct ListedSession {
 }
 
 pub fn ls(socket: &Path, json_output: bool) -> Result<()> {
-    let sessions = client::list_sessions_with_blocks(&Endpoint::Unix(socket.to_path_buf()))?;
+    let mut sessions = client::list_sessions_with_blocks(&Endpoint::Unix(socket.to_path_buf()))?;
+    for (_, blocks) in &mut sessions {
+        for block in blocks {
+            block.window_label = chosen_window_label(block.window_label.as_deref());
+        }
+    }
     let mut out = std::io::stdout().lock();
     if json_output {
         let items: Vec<ListedSession> = sessions

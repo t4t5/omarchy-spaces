@@ -41,10 +41,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rex_client::{self as client, Endpoint, LiveBlock, RexEvent, UndoCloser};
+use rex_client::{self as client, Endpoint};
 use space_session::{hyprland_alive, list_live_reports, shutting_down, windows_dir};
 
 use crate::attach::restore_argv;
+use crate::rex::{self, LiveBlock, RexEvent, UndoCloser};
 use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
@@ -1200,7 +1201,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     thread::spawn(move || {
         let mut backoff = RECONNECT_MIN;
         loop {
-            let res = client::watch_sessions(&watch_endpoint, &mut |ev| {
+            let res = rex::watch_sessions(&watch_endpoint, &mut |ev| {
                 backoff = RECONNECT_MIN;
                 rex_tx
                     .send(DaemonMsg::Rex(ev))
@@ -1450,7 +1451,7 @@ fn execute_action(
             dest_label,
         } => {
             let ep = Endpoint::Unix(opts.socket.clone());
-            match client::transfer_block(
+            match rex::transfer_block(
                 &ep,
                 &block_id,
                 dest_session_id.as_deref(),
@@ -1470,10 +1471,7 @@ fn execute_action(
                 }
                 Ok(None) => false,
                 Err(err) => {
-                    eprintln!(
-                        "space-rex: failed to transfer {block_id}: {:#}",
-                        anyhow::Error::from(err)
-                    );
+                    eprintln!("space-rex: failed to transfer {block_id}: {err:#}");
                     false
                 }
             }

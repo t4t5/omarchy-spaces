@@ -6,6 +6,7 @@
 mod attach;
 mod commands;
 mod daemon;
+mod rex;
 mod spaces;
 
 use std::env;

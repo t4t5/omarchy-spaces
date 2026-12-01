@@ -1,7 +1,7 @@
 //! Typed Rex control API models and errors (`rex.control.v1`, revision 23+).
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -82,39 +82,6 @@ pub struct ViewBlock {
     pub window_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_label: Option<String>,
-}
-
-/// One live shell block announced by [`crate::watch_sessions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveBlock {
-    pub block_id: String,
-    pub session_id: String,
-    pub session_label: Option<String>,
-    pub window_id: Option<String>,
-    pub window_label: Option<String>,
-    pub dir: Option<PathBuf>,
-}
-
-/// Events produced by [`crate::watch_sessions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RexEvent {
-    Up(LiveBlock),
-    Down {
-        session_id: String,
-        block_id: String,
-    },
-    SessionLabelChanged {
-        session_id: String,
-        label: Option<String>,
-    },
-    /// A Rex window (a tab in the Rex apps) was relabeled. `label` is `None`
-    /// when Rex fell back to its default `Window <id>` label.
-    WindowLabelChanged {
-        session_id: String,
-        window_id: String,
-        label: Option<String>,
-    },
-    Ready,
 }
 
 /// Options for launching a `com.superlogical.terminal.shell` block.

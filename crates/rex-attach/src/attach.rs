@@ -15,7 +15,7 @@ use std::os::fd::AsFd;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rex_client::{
-    AttachLookup, CONTROL_TIMEOUT, Endpoint, Message, RexControl, close_block, connect_for_attach,
+    AttachLookup, CONTROL_TIMEOUT, Endpoint, Message, RexControl, connect_for_attach,
     destroy_if_empty, find_block_session, open_terminal_stream, parse_file_uri, session_is_listed,
     view_contains_block,
 };
@@ -675,6 +675,32 @@ fn poll_inputs(
         }),
         winch: winch_at.is_some_and(|i| fds[i].revents().contains(PollFlags::IN)),
     })
+}
+
+/// Closes one Rex block on a fresh connection and destroys its session if no
+/// other blocks remain. Does nothing when the block is already gone.
+fn close_block(
+    endpoint: &Endpoint,
+    session_hint: Option<&str>,
+    block_id: &str,
+) -> rex_client::Result<()> {
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
+    let found = match session_hint {
+        Some(hint) => match ctrl.call("session.attach", json!({ "session_id": hint })) {
+            Ok(view) if view_contains_block(&view, block_id) => Some(hint.to_string()),
+            _ => find_block_session(&mut ctrl, block_id, None).map(|(id, _)| id),
+        },
+        None => find_block_session(&mut ctrl, block_id, None).map(|(id, _)| id),
+    };
+    let Some(session_id) = found else {
+        return Ok(());
+    };
+    let _ = ctrl.call(
+        "block.close",
+        json!({ "session_id": session_id, "block_id": block_id }),
+    );
+    destroy_if_empty(&mut ctrl, &session_id, block_id);
+    Ok(())
 }
 
 /// Waits up to `duration` before the next reconnect attempt. Returns `true` if
