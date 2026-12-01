@@ -15,6 +15,7 @@ use std::os::fd::AsFd;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rawtty::{HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
 use rex_client::{
     AttachLookup, BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, ProcessInfo,
     ProgramStatusRecord, RexControl, SessionEvent, connect_for_attach, open_terminal_stream,
@@ -24,7 +25,17 @@ use rustix::io::Errno;
 
 use crate::error::{Error, Result, TerminalContext};
 use crate::queries::{ApcStripper, QueryFilter, SnapshotSkipper};
-use crate::tty::{ExitReason, HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
+
+/// Why an interactive attach loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitReason {
+    /// Explicit detach (`Ctrl+\`).
+    Detach,
+    /// Outer terminal closed (`SIGHUP`/`SIGTERM`/TTY EOF).
+    Hangup,
+    /// Inner shell/program exited or the terminal stream closed.
+    ProcessEnded,
+}
 
 /// Which of the attach loop's inputs `poll()` found ready.
 struct Ready {

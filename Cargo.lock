@@ -354,6 +354,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "percent-encoding"
+version = "2.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -395,6 +401,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rawtty"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "signal-hook",
+]
+
+[[package]]
 name = "rex-attach"
 version = "0.1.0"
 dependencies = [
@@ -402,10 +416,10 @@ dependencies = [
  "clap",
  "data-encoding",
  "osc7577",
+ "rawtty",
  "rex-client",
  "rustix",
  "serde_json",
- "signal-hook",
  "tempfile",
  "thiserror",
  "tungstenite",
@@ -416,9 +430,11 @@ name = "rex-client"
 version = "0.1.0"
 dependencies = [
  "data-encoding",
+ "percent-encoding",
  "rustix",
  "serde",
  "serde_json",
+ "shlex",
  "tempfile",
  "thiserror",
  "tungstenite",
@@ -512,6 +528,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
 name = "signal-hook"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -554,10 +576,10 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "osc7577",
+ "rawtty",
  "rustix",
  "serde",
  "serde_json",
- "signal-hook",
  "tempfile",
 ]
 

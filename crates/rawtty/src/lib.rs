@@ -1,5 +1,4 @@
-//! Low-level POSIX TTY, signal self-pipe, and fd I/O helpers for `rex-attach`.
-
+#![doc = include_str!("../README.md")]
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
@@ -8,18 +7,8 @@ use rustix::termios::{self, OptionalActions, Termios};
 use signal_hook::SigId;
 use signal_hook::consts::{SIGHUP, SIGTERM, SIGWINCH};
 
-/// Why an interactive attach loop ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExitReason {
-    /// Explicit detach (`Ctrl+\`).
-    Detach,
-    /// Outer terminal closed (`SIGHUP`/`SIGTERM`/TTY EOF).
-    Hangup,
-    /// Inner shell/program exited or the terminal stream closed.
-    ProcessEnded,
-}
-
-/// Restores the outer terminal's termios attributes on drop.
+/// Puts stdin's terminal in raw mode, and restores its original attributes on
+/// drop.
 pub struct RawGuard {
     orig: Termios,
 }
@@ -33,6 +22,13 @@ impl RawGuard {
         termios::tcsetattr(&stdin, OptionalActions::Now, &raw)?;
         Ok(Self { orig })
     }
+
+    /// Gives the terminal `fd` the attributes stdin had before entering raw
+    /// mode, as for a new pty that should behave like the outer terminal.
+    pub fn copy_original_to(&self, fd: impl AsFd) -> io::Result<()> {
+        termios::tcsetattr(fd, OptionalActions::Now, &self.orig)?;
+        Ok(())
+    }
 }
 
 impl Drop for RawGuard {
@@ -45,7 +41,9 @@ impl Drop for RawGuard {
 ///
 /// Registering a signal replaces its default action, and dropping the pipe
 /// unregisters it without restoring that default: after the drop, the signals
-/// are ignored rather than ending the process.
+/// are ignored rather than ending the process. Handlers are installed with
+/// `SA_RESTART`, so a signal doesn't interrupt blocking reads and writes: wait
+/// on the fd with `poll()` instead.
 struct SignalPipe {
     read: UnixStream,
     ids: Vec<SigId>,
@@ -83,7 +81,10 @@ impl Drop for SignalPipe {
     }
 }
 
-/// Self-pipe converting `SIGWINCH` into a pollable fd.
+/// Self-pipe converting `SIGWINCH` into a pollable fd. Call [`drain`] after
+/// it wakes, then read the new size with [`get_winsize`].
+///
+/// [`drain`]: WinchPipe::drain
 pub struct WinchPipe(SignalPipe);
 
 impl WinchPipe {
@@ -102,7 +103,8 @@ impl AsFd for WinchPipe {
     }
 }
 
-/// Self-pipe converting `SIGHUP` and `SIGTERM` into a pollable fd.
+/// Self-pipe converting `SIGHUP` and `SIGTERM` into a pollable fd, so a program
+/// can clean up and exit when its terminal closes rather than being killed.
 pub struct HupPipe(SignalPipe);
 
 impl HupPipe {
@@ -145,7 +147,7 @@ mod tests {
 
     #[test]
     fn signal_pipe_wakes_on_signal_and_drains() {
-        // SIGUSR1 keeps this test clear of the signals the attach loop uses.
+        // SIGUSR1 keeps this test clear of the signals the pipes above use.
         let pipe = SignalPipe::install(&[signal_hook::consts::SIGUSR1]).unwrap();
         signal_hook::low_level::raise(signal_hook::consts::SIGUSR1).unwrap();
 

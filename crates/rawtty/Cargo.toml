@@ -1,0 +1,22 @@
+[package]
+name = "rawtty"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Raw-mode guard, SIGWINCH/SIGHUP self-pipes and unbuffered fd writes for programs that take over their terminal"
+license = "MIT"
+repository = "https://github.com/t4t5/omarchy-spaces"
+readme = "README.md"
+keywords = ["terminal", "tty", "raw-mode", "termios", "sigwinch"]
+categories = ["command-line-interface", "os::unix-apis"]
+publish = false
+
+[dependencies]
+rustix = { version = "1.1.6", features = ["termios"] }
+signal-hook = { version = "0.4.6", default-features = false }
+
+[dev-dependencies]
+rustix = { version = "1.1.6", features = ["event", "termios"] }
+
+[lints.rust]
+unsafe_code = "forbid"

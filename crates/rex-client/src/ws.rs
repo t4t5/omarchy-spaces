@@ -82,7 +82,7 @@ impl SshStream {
         }
         cmd.arg("--")
             .arg(target)
-            .arg(remote_dial_command(socket))
+            .arg(remote_dial_command(socket)?)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -133,29 +133,15 @@ impl Drop for SshStream {
     }
 }
 
-fn remote_dial_command(socket: Option<&str>) -> String {
-    const SCRIPT: &str = "if command -v rex >/dev/null 2>&1; then exec rex __internal dial-stdio \"$@\"; \
-                          else exec \"$HOME/.local/bin/rex\" __internal dial-stdio \"$@\"; fi";
-    let mut cmd = format!("sh -c {} rex-dial", shell_quote(SCRIPT));
-    if let Some(s) = socket {
-        cmd.push(' ');
-        cmd.push_str(&shell_quote(s));
-    }
-    cmd
-}
+const REMOTE_DIAL_SCRIPT: &str = "if command -v rex >/dev/null 2>&1; then exec rex __internal dial-stdio \"$@\"; \
+                                  else exec \"$HOME/.local/bin/rex\" __internal dial-stdio \"$@\"; fi";
 
-fn shell_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+/// The command `ssh` runs on the remote host, quoted for its login shell.
+fn remote_dial_command(socket: Option<&str>) -> io::Result<String> {
+    let words = ["sh", "-c", REMOTE_DIAL_SCRIPT, "rex-dial"]
+        .into_iter()
+        .chain(socket);
+    shlex::try_join(words).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
 enum Stream {
@@ -637,8 +623,16 @@ mod tests {
 
     #[test]
     fn quotes_remote_ssh_dial_command_safely() {
-        let cmd = remote_dial_command(Some("/tmp/my 'rex'/server.sock"));
-        assert!(cmd.contains("dial-stdio"));
-        assert!(cmd.ends_with("'/tmp/my '\\''rex'\\''/server.sock'"));
+        let socket = "/tmp/my 'rex' $HOME/server.sock";
+        let cmd = remote_dial_command(Some(socket)).unwrap();
+        assert_eq!(
+            shlex::split(&cmd).unwrap(),
+            ["sh", "-c", REMOTE_DIAL_SCRIPT, "rex-dial", socket]
+        );
+        assert_eq!(
+            shlex::split(&remote_dial_command(None).unwrap()).unwrap(),
+            ["sh", "-c", REMOTE_DIAL_SCRIPT, "rex-dial"]
+        );
+        assert!(remote_dial_command(Some("/tmp/a\0b")).is_err());
     }
 }

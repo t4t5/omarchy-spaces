@@ -2,6 +2,7 @@
 members = [
     ".",
     "crates/osc7577",
+    "crates/rawtty",
     "crates/rex-client",
     "crates/rex-attach",
     "sessions/sdk",
