@@ -1,6 +1,4 @@
-//! Minimal, zero-async Rust client for the Rex control (`rex.control.v1`) and
-//! terminal data (`rex.data.terminal.v1`) WebSocket protocols over Unix
-//! sockets, TCP, and SSH stdio.
+#![doc = include_str!("../README.md")]
 
 mod client;
 mod data;
