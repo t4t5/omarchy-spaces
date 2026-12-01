@@ -32,16 +32,15 @@
 //!   so live sessions survive logouts and compositor restarts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rex_client::{self as client, Endpoint};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
 use space_session::{hyprland_alive, list_live_reports, shutting_down, windows_dir};
 
 use crate::attach::restore_argv;
@@ -1075,88 +1074,17 @@ impl Reconciler {
     }
 }
 
-static TERM_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-extern "C" fn on_terminate(_: libc::c_int) {
-    let fd = TERM_WRITE_FD.load(Ordering::Acquire);
-    if fd >= 0 {
-        let byte = 1u8;
-        unsafe {
-            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
-        }
-    }
-}
-
-/// Self-pipe catching `SIGTERM` and `SIGINT` so `space-rex daemon` can undo
-/// recent closes before exiting on logout or service stop.
-struct TermPipe {
-    read: OwnedFd,
-    _write: OwnedFd,
-}
-
-impl TermPipe {
-    fn install() -> io::Result<Self> {
-        let mut fds = [-1; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        TERM_WRITE_FD.store(write.as_raw_fd(), Ordering::Release);
-
-        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-        sa.sa_sigaction = on_terminate as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART;
-        unsafe {
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        }
-        Ok(Self {
-            read,
-            _write: write,
-        })
-    }
-
-    fn read_fd(&self) -> RawFd {
-        self.read.as_raw_fd()
-    }
-}
-
-impl Drop for TermPipe {
-    fn drop(&mut self) {
-        TERM_WRITE_FD.store(-1, Ordering::Release);
-    }
-}
-
 /// Runs the long-lived `space-rex daemon`.
 pub fn run(opts: DaemonOptions) -> Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
 
     // Catch SIGTERM/SIGINT so logout or `systemctl --user stop` rolls back any
     // undoable closes from the recent grace window before exiting.
-    let term_pipe = TermPipe::install().ok();
-    if let Some(ref pipe) = term_pipe {
-        let term_fd = pipe.read_fd();
+    if let Ok(mut signals) = Signals::new([SIGTERM, SIGINT]) {
         let term_tx = tx.clone();
         thread::spawn(move || {
-            let mut pfd = libc::pollfd {
-                fd: term_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            loop {
-                let ready = unsafe { libc::poll(&mut pfd, 1, -1) };
-                if ready < 0 {
-                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return;
-                }
-                if pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-                    let _ = term_tx.send(DaemonMsg::Shutdown);
-                    return;
-                }
+            if signals.forever().next().is_some() {
+                let _ = term_tx.send(DaemonMsg::Shutdown);
             }
         });
     }
@@ -1258,7 +1186,6 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
 
         if shutdown {
             undo_closer.rollback_recent(Instant::now(), opts.close_grace);
-            drop(term_pipe);
             return Ok(());
         }
 

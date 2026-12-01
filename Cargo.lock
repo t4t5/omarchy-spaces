@@ -542,6 +542,7 @@ dependencies = [
  "rex-client",
  "serde",
  "serde_json",
+ "signal-hook",
  "space-session",
  "tempfile",
  "tungstenite",
