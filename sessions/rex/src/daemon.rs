@@ -1561,9 +1561,9 @@ fn execute_action(
             false
         }
         Action::DestroySession { session_id } => {
-            if let Err(err) =
-                undo_closer.destroy_session(&session_id, now, !opts.close_grace.is_zero())
-            {
+            // For good: only `space close` ends a space, never a logout, so
+            // there's nothing for a rollback to bring back.
+            if let Err(err) = undo_closer.destroy_session(&session_id, now, false) {
                 eprintln!(
                     "space-rex: failed to end {session_id}: {:#}",
                     anyhow::Error::from(err)

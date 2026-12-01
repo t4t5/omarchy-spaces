@@ -771,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_closer_destroys_sessions_undoably_and_skips_missing() {
+    fn undo_closer_destroys_sessions_for_good_and_skips_missing() {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("server.sock");
         let listener = UnixListener::bind(&sock).unwrap();
@@ -794,7 +794,8 @@ mod tests {
                 assert_eq!(methods, ["session.list"]);
             }
 
-            // Connection 2: live session is destroyed undoably, then rolled back.
+            // Connection 2: a live session is destroyed for good, and nothing is
+            // held to roll back.
             {
                 let mut ws = accept_control(&listener);
                 let mut methods = Vec::new();
@@ -810,10 +811,9 @@ mod tests {
                         }
                         "session.destroy" => {
                             assert_eq!(req["payload"]["session_id"], "session:s1");
-                            assert_eq!(req["payload"]["undoable"], true);
+                            assert_ne!(req["payload"]["undoable"], true);
                             json!({})
                         }
-                        "client.undo_close" => json!({"session_id": "session:s1"}),
                         other => panic!("unexpected method {other}"),
                     };
                     server_send(
@@ -823,12 +823,7 @@ mod tests {
                 }
                 assert_eq!(
                     methods,
-                    [
-                        "session.list",
-                        "session.attach",
-                        "session.destroy",
-                        "client.undo_close",
-                    ]
+                    ["session.list", "session.attach", "session.destroy"]
                 );
             }
         });
@@ -837,16 +832,15 @@ mod tests {
         let grace = Duration::from_secs(8);
         let mut closer = UndoCloser::new(sock);
 
-        closer.destroy_session("session:gone", t0, true).unwrap();
+        closer.destroy_session("session:gone", t0, false).unwrap();
         assert!(!closer.has_uncommitted());
 
-        closer.destroy_session("session:s1", t0, true).unwrap();
-        assert!(closer.has_uncommitted());
+        closer.destroy_session("session:s1", t0, false).unwrap();
+        assert!(!closer.has_uncommitted());
         assert_eq!(
             closer.rollback_recent(t0 + Duration::from_secs(1), grace),
-            1
+            0
         );
-        assert!(!closer.has_uncommitted());
 
         server.join().unwrap();
     }
