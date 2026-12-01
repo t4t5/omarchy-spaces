@@ -4,7 +4,6 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rex_client::ws::{base64_encode, ws_accept_key};
 use serde_json::{Value, json};
 
 fn bin() -> &'static str {
@@ -39,12 +38,22 @@ fn server_handshake(stream: &mut UnixStream) -> String {
                 .then(|| v.trim().to_string())
         })
         .unwrap();
-    let accept = ws_accept_key(&key);
+    let protocol = req
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("sec-websocket-protocol")
+                .then(|| v.trim().to_string())
+        })
+        .unwrap();
+    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
-         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+         Sec-WebSocket-Accept: {accept}\r\n\
+         Sec-WebSocket-Protocol: {protocol}\r\n\r\n"
     );
     stream.write_all(resp.as_bytes()).unwrap();
     path
@@ -104,11 +113,7 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
         );
 
         let ticket_bytes = [0x42u8; 16];
-        let ticket_b64 = base64_encode(&ticket_bytes)
-            .replace('+', "-")
-            .replace('/', "_")
-            .trim_end_matches('=')
-            .to_string();
+        let ticket_b64 = data_encoding::BASE64URL_NOPAD.encode(&ticket_bytes);
 
         let mut data_stream: Option<UnixStream> = None;
 

@@ -23,3 +23,4 @@ space-session = { path = "../sdk" }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }

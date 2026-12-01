@@ -13,7 +13,7 @@ use crate::types::{
     ApiError, BlockProcess, LiveBlock, ProgramStatusRecord, RexEvent, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,
 };
-use crate::ws::WebSocket;
+use crate::ws::{OP_CLOSE, OP_TEXT, WebSocket};
 
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
@@ -66,7 +66,7 @@ impl RexControl {
         }
         ws.send_text(&hello.to_string())?;
         let (op, data) = ws.recv_frame().context("reading Rex control welcome")?;
-        if op != 0x1 {
+        if op != OP_TEXT {
             bail!("unexpected Rex control handshake frame (op={op})");
         }
         let raw: Value = serde_json::from_slice(&data).context("invalid Rex welcome JSON")?;
@@ -125,10 +125,10 @@ impl RexControl {
         self.ws.send_text(&req.to_string())?;
         loop {
             let (op, data) = self.ws.recv_frame().context("reading Rex response")?;
-            if op == 0x8 {
+            if op == OP_CLOSE {
                 bail!("Rex control socket closed while waiting for {method}");
             }
-            if op != 0x1 {
+            if op != OP_TEXT {
                 continue;
             }
             let frame: Value = serde_json::from_slice(&data)?;
@@ -863,10 +863,10 @@ pub fn watch_sessions(
             handle_watch_event(&mut ctrl, all_attached, &mut tracked, &ev, emit)?;
         }
         let (op, data) = ctrl.ws.recv_frame().context("reading Rex watch event")?;
-        if op == 0x8 {
+        if op == OP_CLOSE {
             bail!("Rex control socket closed");
         }
-        if op != 0x1 {
+        if op != OP_TEXT {
             continue;
         }
         let Ok(frame) = serde_json::from_slice::<Value>(&data) else {
@@ -1615,7 +1615,7 @@ mod tests {
                 let mut seen: Vec<(String, Value)> = Vec::new();
                 loop {
                     let (op, raw) = server_recv(&mut stream);
-                    if op == 0x8 {
+                    if op == OP_CLOSE {
                         break;
                     }
                     let req: Value = serde_json::from_slice(&raw).unwrap();
@@ -1694,7 +1694,7 @@ mod tests {
                 let mut fallback_seen = false;
                 loop {
                     let (op, raw) = server_recv(&mut stream);
-                    if op == 0x8 {
+                    if op == OP_CLOSE {
                         break;
                     }
                     let req: Value = serde_json::from_slice(&raw).unwrap();

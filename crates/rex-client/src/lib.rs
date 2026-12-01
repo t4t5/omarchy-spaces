@@ -24,4 +24,4 @@ pub use types::{
     ApiError, BlockProcess, LiveBlock, ProcessInfo, ProgramStatusRecord, RexEvent, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,
 };
-pub use ws::{UnixWebSocket, WebSocket};
+pub use ws::{OP_BINARY, OP_CLOSE, OP_TEXT, WebSocket};

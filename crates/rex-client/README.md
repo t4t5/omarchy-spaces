@@ -5,7 +5,7 @@ Minimal, zero-async Rust client for a [Rex](https://www.superlogical.com/rex) se
 Includes:
 
 - Cross-platform endpoint parsing and local discovery across Linux and macOS (`Endpoint`, `discover_socket`, `parse_socket_address`).
-- Self-contained RFC 6455 WebSocket framing over Unix sockets, TCP, and SSH stdio (`WebSocket`) with no async runtime dependencies.
+- A sync WebSocket client over Unix sockets, TCP, and SSH stdio (`WebSocket`), built on [`tungstenite`](https://crates.io/crates/tungstenite) with no async runtime. `try_pop_frame` never blocks, so it fits a `poll()` loop.
 - Structured errors and typed control models (`ApiError`, `Welcome`, `RexSession`, `ViewBlock`, `LiveBlock`, `RexEvent`, `BlockProcess`, `ProgramStatusRecord`).
 - High-level control helpers (`RexControl`, `create_session`, `new_window`, `new_split`, `transfer_block`, `set_session_label`, `set_window_label`, `close_block`, `list_sessions_with_blocks`, `connect_for_attach`, `watch_sessions`, and rev-23 `UndoCloser`).
 - Terminal data stream `HELLO`/`RESUME`/`WELCOME`/`REJECT` framing and stream helpers (`open_terminal_stream`, `resume_terminal_stream`, `TerminalDataStream`).

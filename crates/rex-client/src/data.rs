@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::client::{CONTROL_TIMEOUT, RexControl};
 use crate::endpoint::Endpoint;
-use crate::ws::{WebSocket, base64url_decode};
+use crate::ws::{OP_BINARY, WebSocket};
 
 pub const FRAME_TAG_HELLO: u8 = 0x01;
 pub const FRAME_TAG_RESUME: u8 = 0x02;
@@ -140,7 +140,7 @@ pub fn open_terminal_stream(
         .get("ticket")
         .and_then(Value::as_str)
         .context("Rex data.connect returned no ticket")?;
-    let ticket = base64url_decode(ticket_b64).context("invalid Rex data ticket")?;
+    let ticket = decode_ticket(ticket_b64).context("invalid Rex data ticket")?;
     if ticket.is_empty() {
         bail!("empty Rex data ticket");
     }
@@ -157,7 +157,7 @@ pub fn open_terminal_stream(
     ws.send_binary(&hello)?;
 
     let (op, frame) = ws.recv_frame().context("reading Rex data stream welcome")?;
-    if op != 0x2 {
+    if op != OP_BINARY {
         bail!("unexpected Rex data handshake opcode {op}");
     }
     let welcome = decode_server_handshake(&frame)?;
@@ -185,7 +185,7 @@ pub fn resume_terminal_stream(
     ws.send_binary(&encode_resume(reconnect_token, bytes_received))?;
 
     let (op, frame) = ws.recv_frame().context("reading Rex data resume welcome")?;
-    if op != 0x2 {
+    if op != OP_BINARY {
         bail!("unexpected Rex data resume opcode {op}");
     }
     let welcome = decode_server_handshake(&frame)?;
@@ -195,6 +195,11 @@ pub fn resume_terminal_stream(
         reconnect_token: welcome.reconnect_token,
         resume_ttl_ms: welcome.resume_ttl_ms,
     })
+}
+
+/// Decodes a `data.connect` ticket: base64url, with or without padding.
+fn decode_ticket(ticket_b64: &str) -> Result<Vec<u8>> {
+    Ok(data_encoding::BASE64URL_NOPAD.decode(ticket_b64.trim_end_matches('=').as_bytes())?)
 }
 
 #[cfg(test)]
@@ -226,5 +231,14 @@ mod tests {
 
         let err = decode_server_handshake(&[FRAME_TAG_REJECT, 0x01]).unwrap_err();
         assert!(err.to_string().contains("InvalidOrExpiredTicket"));
+    }
+
+    #[test]
+    fn decodes_base64url_tickets() {
+        let bytes = [0x00, 0x11, 0x22, 0xfe, 0xff, 0x80, 0x7f, 0x42];
+        let encoded = data_encoding::BASE64URL_NOPAD.encode(&bytes);
+        assert_eq!(decode_ticket(&encoded).unwrap(), bytes);
+        assert_eq!(decode_ticket(&format!("{encoded}=")).unwrap(), bytes);
+        assert!(decode_ticket("not a ticket!").is_err());
     }
 }
