@@ -26,4 +26,6 @@ rex-attach --socket /path/to/server.sock block:...
 
 Press `Ctrl+\` to detach while leaving the Rex block running.
 
+`--close-on-hangup` closes the Rex block when the outer terminal hangs up. A hangup also happens when you log out, Hyprland restarts or the machine shuts down, so this flag closes the block then too. Use it only for blocks that are cheap to lose. A tool embedding `rex-attach` can implement `AttachHooks::should_close_on_hangup` to tell a closed window from a session ending.
+
 As a library (`default-features = false`), downstream tools can implement `AttachHooks` to observe live block state (`child_pid`, `foreground_pid`, `folder`, `program`, `session_id`) or customize resume and hangup behavior.

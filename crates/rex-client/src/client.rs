@@ -1,4 +1,4 @@
-//! Rex control protocol (`rex.control.v1`, revision 22), socket discovery,
+//! Rex control protocol (`rex.control.v1`, revision 23), socket discovery,
 //! and session/window/block operations.
 
 use std::collections::{HashMap, HashSet};
@@ -1275,8 +1275,8 @@ fn push_view_block(
 }
 
 /// Extracts every terminal block in display order from a `session.attach` or
-/// `session.view` payload, retaining its enclosing `window_id` so multi-block
-/// Rex windows map onto splits inside one Spaces tab.
+/// `session.view` payload, retaining its enclosing `window_id` so callers can
+/// group the blocks of a multi-block Rex window.
 pub fn view_blocks(resp: &Value) -> Vec<ViewBlock> {
     let view = resp.get("view").unwrap_or(resp);
     let mut out: Vec<ViewBlock> = Vec::new();
@@ -1360,8 +1360,8 @@ fn is_shell_block(block: &Value) -> bool {
     }
 }
 
-/// Rex names auto-created windows `Window <8 hex chars>`; don't pin those as
-/// custom Spaces tab names so tabs keep following their program/folder.
+/// Whether `label` is the `Window <8 hex chars>` name Rex gives windows it
+/// creates, rather than one someone chose.
 pub fn is_default_window_label(label: &str) -> bool {
     let Some(suffix) = label.strip_prefix("Window ") else {
         return false;

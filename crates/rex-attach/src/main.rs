@@ -23,7 +23,8 @@ struct Cli {
     /// Rex `block:...` ID, `session:...` ID, or session label (defaults to first session).
     target: Option<String>,
 
-    /// Close the Rex block if the outer terminal hangs up.
+    /// Close the Rex block if the outer terminal hangs up, including on
+    /// logout or shutdown.
     #[arg(long)]
     close_on_hangup: bool,
 
