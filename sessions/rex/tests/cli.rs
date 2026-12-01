@@ -6,99 +6,59 @@ use std::process::{Command, Stdio};
 use std::thread;
 
 use serde_json::{Value, json};
+use tungstenite::Message;
+use tungstenite::handshake::server::{Request, Response};
 
 fn space_rex_bin() -> &'static str {
     env!("CARGO_BIN_EXE_space-rex")
 }
 
-fn ws_handshake(stream: &mut UnixStream) -> String {
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 1024];
-    let end = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+type ServerWs = tungstenite::WebSocket<UnixStream>;
+
+/// Accepts a WebSocket upgrade, echoing the subprotocol the client asked for,
+/// and returns the server's socket along with the request path.
+// tungstenite's callback type has a large error variant, which this never returns.
+#[allow(clippy::result_large_err)]
+fn ws_handshake(stream: UnixStream) -> (ServerWs, String) {
+    let mut path = String::new();
+    let ws = tungstenite::accept_hdr(stream, |req: &Request, mut resp: Response| {
+        path = req.uri().path().to_owned();
+        if let Some(protocol) = req.headers().get("Sec-WebSocket-Protocol") {
+            resp.headers_mut()
+                .insert("Sec-WebSocket-Protocol", protocol.clone());
         }
-        let n = stream.read(&mut buf).unwrap();
-        raw.extend_from_slice(&buf[..n]);
+        Ok(resp)
+    })
+    .unwrap();
+    (ws, path)
+}
+
+/// Sends a text (`0x1`), binary (`0x2`) or close (`0x8`) message.
+fn ws_send(ws: &mut ServerWs, opcode: u8, payload: &[u8]) {
+    let message = match opcode {
+        0x1 => Message::text(std::str::from_utf8(payload).unwrap()),
+        0x2 => Message::binary(payload.to_vec()),
+        0x8 => Message::Close(None),
+        other => panic!("unsupported opcode {other:#x}"),
     };
-    let req = String::from_utf8_lossy(&raw[..end]);
-    let path = req
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .to_string();
-    let key = req
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("sec-websocket-key")
-                .then(|| v.trim().to_string())
-        })
-        .unwrap();
-    let protocol = req
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("sec-websocket-protocol")
-                .then(|| v.trim().to_string())
-        })
-        .unwrap();
-    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Accept: {accept}\r\n\
-         Sec-WebSocket-Protocol: {protocol}\r\n\r\n"
-    );
-    stream.write_all(resp.as_bytes()).unwrap();
-    path
+    ws.send(message).unwrap();
 }
 
-fn ws_send(stream: &mut UnixStream, opcode: u8, payload: &[u8]) {
-    let mut out = vec![0x80 | opcode];
-    if payload.len() < 126 {
-        out.push(payload.len() as u8);
-    } else {
-        out.push(126);
-        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    }
-    out.extend_from_slice(payload);
-    stream.write_all(&out).unwrap();
-}
-
-fn ws_try_recv(stream: &mut UnixStream) -> Option<(u8, Vec<u8>)> {
-    let mut hdr = [0u8; 2];
-    stream.read_exact(&mut hdr).ok()?;
-    let opcode = hdr[0] & 0x0f;
-    let masked = hdr[1] & 0x80 != 0;
-    let mut len = (hdr[1] & 0x7f) as usize;
-    if len == 126 {
-        let mut ext = [0u8; 2];
-        stream.read_exact(&mut ext).ok()?;
-        len = u16::from_be_bytes(ext) as usize;
-    }
-    let mut mask = [0u8; 4];
-    if masked {
-        stream.read_exact(&mut mask).ok()?;
-    }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).ok()?;
-    if masked {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i & 3];
+/// Reads the next text (`0x1`), binary (`0x2`) or close (`0x8`) message, or
+/// returns `None` once the connection is gone.
+fn ws_try_recv(ws: &mut ServerWs) -> Option<(u8, Vec<u8>)> {
+    loop {
+        match ws.read().ok()? {
+            Message::Text(text) => return Some((0x1, text.as_bytes().to_vec())),
+            Message::Binary(data) => return Some((0x2, data.to_vec())),
+            Message::Close(_) => return Some((0x8, Vec::new())),
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
     }
-    Some((opcode, payload))
 }
 
-fn ws_recv(stream: &mut UnixStream) -> (u8, Vec<u8>) {
-    ws_try_recv(stream).unwrap()
+fn ws_recv(ws: &mut ServerWs) -> (u8, Vec<u8>) {
+    ws_try_recv(ws).unwrap()
 }
 
 #[test]
@@ -108,8 +68,8 @@ fn attach_exits_immediately_when_block_is_gone() {
     let listener = UnixListener::bind(&sock).unwrap();
 
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        ws_handshake(&mut stream);
+        let (stream, _) = listener.accept().unwrap();
+        let (mut stream, _) = ws_handshake(stream);
         let _ = ws_recv(&mut stream);
         ws_send(
             &mut stream,
@@ -157,8 +117,9 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
 
     let server = thread::spawn(move || {
         // 1. Control connection.
-        let (mut ctrl, _) = listener.accept().unwrap();
-        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let (ctrl, _) = listener.accept().unwrap();
+        let (mut ctrl, request_path) = ws_handshake(ctrl);
+        assert_eq!(request_path, "/api/control");
         let _ = ws_recv(&mut ctrl);
         ws_send(
             &mut ctrl,
@@ -166,7 +127,7 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
             br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
         );
 
-        let mut data_stream: Option<UnixStream> = None;
+        let mut data_stream: Option<ServerWs> = None;
         loop {
             let (op, raw) = ws_recv(&mut ctrl);
             if op == 0x8 {
@@ -208,8 +169,9 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
                     ws_send(&mut ctrl, 0x1, resp.to_string().as_bytes());
 
                     // Accept the data WebSocket right away.
-                    let (mut data, _) = listener.accept().unwrap();
-                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let (data, _) = listener.accept().unwrap();
+                    let (mut data, request_path) = ws_handshake(data);
+                    assert_eq!(request_path, "/api/data");
                     let (bin_op, hello) = ws_recv(&mut data);
                     assert_eq!(bin_op, 0x2);
                     assert_eq!(hello[0], 0x01);
@@ -335,8 +297,8 @@ fn ls_prints_sessions_and_blocks_as_json() {
     let listener = UnixListener::bind(&sock).unwrap();
 
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        ws_handshake(&mut stream);
+        let (stream, _) = listener.accept().unwrap();
+        let (mut stream, _) = ws_handshake(stream);
         let _ = ws_recv(&mut stream);
         ws_send(
             &mut stream,
@@ -450,8 +412,9 @@ esac
     let server = thread::spawn(move || {
         // Connection 1: `create_session`
         {
-            let (mut ctrl, _) = listener.accept().unwrap();
-            assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+            let (ctrl, _) = listener.accept().unwrap();
+            let (mut ctrl, request_path) = ws_handshake(ctrl);
+            assert_eq!(request_path, "/api/control");
             let _ = ws_recv(&mut ctrl);
             ws_send(
                 &mut ctrl,
@@ -479,15 +442,16 @@ esac
         }
 
         // Connection 2: `attach::run`
-        let (mut ctrl, _) = listener.accept().unwrap();
-        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let (ctrl, _) = listener.accept().unwrap();
+        let (mut ctrl, request_path) = ws_handshake(ctrl);
+        assert_eq!(request_path, "/api/control");
         let _ = ws_recv(&mut ctrl);
         ws_send(
             &mut ctrl,
             0x1,
             br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
         );
-        let mut data_stream: Option<UnixStream> = None;
+        let mut data_stream: Option<ServerWs> = None;
         loop {
             let (op, raw) = ws_recv(&mut ctrl);
             if op == 0x8 {
@@ -515,8 +479,9 @@ esac
                             .to_string()
                             .as_bytes(),
                     );
-                    let (mut data, _) = listener.accept().unwrap();
-                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let (data, _) = listener.accept().unwrap();
+                    let (mut data, request_path) = ws_handshake(data);
+                    assert_eq!(request_path, "/api/data");
                     let _ = ws_recv(&mut data);
                     let mut welcome = vec![0u8; 32];
                     welcome[0] = 0x81;
@@ -640,8 +605,9 @@ esac
     let server = thread::spawn(move || {
         // Connection 1: `session.new_split` anchored to sibling `block:b1` with command args.
         {
-            let (mut ctrl, _) = listener.accept().unwrap();
-            assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+            let (ctrl, _) = listener.accept().unwrap();
+            let (mut ctrl, request_path) = ws_handshake(ctrl);
+            assert_eq!(request_path, "/api/control");
             let _ = ws_recv(&mut ctrl);
             ws_send(
                 &mut ctrl,
@@ -684,15 +650,16 @@ esac
         }
 
         // Connection 2: `attach::run` with `session_hint = "session:s9"` MUST NOT call `session.list`!
-        let (mut ctrl, _) = listener.accept().unwrap();
-        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let (ctrl, _) = listener.accept().unwrap();
+        let (mut ctrl, request_path) = ws_handshake(ctrl);
+        assert_eq!(request_path, "/api/control");
         let _ = ws_recv(&mut ctrl);
         ws_send(
             &mut ctrl,
             0x1,
             br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
         );
-        let mut data_stream: Option<UnixStream> = None;
+        let mut data_stream: Option<ServerWs> = None;
         loop {
             let (op, raw) = ws_recv(&mut ctrl);
             if op == 0x8 {
@@ -722,8 +689,9 @@ esac
                             .to_string()
                             .as_bytes(),
                     );
-                    let (mut data, _) = listener.accept().unwrap();
-                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let (data, _) = listener.accept().unwrap();
+                    let (mut data, request_path) = ws_handshake(data);
+                    assert_eq!(request_path, "/api/data");
                     let _ = ws_recv(&mut data);
                     let mut welcome = vec![0u8; 32];
                     welcome[0] = 0x81;
@@ -797,8 +765,9 @@ fn attach_closes_block_immediately_on_child_exited_in_multi_block_session() {
     let listener = UnixListener::bind(&sock).unwrap();
 
     let server = thread::spawn(move || {
-        let (mut ctrl, _) = listener.accept().unwrap();
-        assert_eq!(ws_handshake(&mut ctrl), "/api/control");
+        let (ctrl, _) = listener.accept().unwrap();
+        let (mut ctrl, request_path) = ws_handshake(ctrl);
+        assert_eq!(request_path, "/api/control");
         let _ = ws_recv(&mut ctrl);
         ws_send(
             &mut ctrl,
@@ -806,7 +775,7 @@ fn attach_closes_block_immediately_on_child_exited_in_multi_block_session() {
             br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
         );
 
-        let mut data_stream: Option<UnixStream> = None;
+        let mut data_stream: Option<ServerWs> = None;
         let mut closed_block = false;
         loop {
             let (op, raw) = ws_recv(&mut ctrl);
@@ -840,8 +809,9 @@ fn attach_closes_block_immediately_on_child_exited_in_multi_block_session() {
                             .to_string()
                             .as_bytes(),
                     );
-                    let (mut data, _) = listener.accept().unwrap();
-                    assert_eq!(ws_handshake(&mut data), "/api/data");
+                    let (data, _) = listener.accept().unwrap();
+                    let (mut data, request_path) = ws_handshake(data);
+                    assert_eq!(request_path, "/api/data");
                     let _ = ws_recv(&mut data);
                     let mut welcome = vec![0u8; 32];
                     welcome[0] = 0x81;
@@ -957,9 +927,9 @@ fi
 
     let server = thread::spawn(move || {
         // Connection 1: `watch_sessions`
-        let (mut watch_stream, _) = listener.accept().unwrap();
+        let (watch_stream, _) = listener.accept().unwrap();
         let watch_thread = thread::spawn(move || {
-            ws_handshake(&mut watch_stream);
+            let (mut watch_stream, _) = ws_handshake(watch_stream);
             let _ = ws_recv(&mut watch_stream);
             ws_send(
                 &mut watch_stream,
@@ -995,8 +965,8 @@ fi
         });
 
         // Connection 2: `UndoCloser`
-        let (mut close_stream, _) = listener.accept().unwrap();
-        ws_handshake(&mut close_stream);
+        let (close_stream, _) = listener.accept().unwrap();
+        let (mut close_stream, _) = ws_handshake(close_stream);
         let _ = ws_recv(&mut close_stream);
         ws_send(
             &mut close_stream,
@@ -1113,9 +1083,9 @@ esac
 
     let server = thread::spawn(move || {
         // Connection 1: `watch_sessions`
-        let (mut watch_stream, _) = listener.accept().unwrap();
+        let (watch_stream, _) = listener.accept().unwrap();
         let watch_thread = thread::spawn(move || {
-            ws_handshake(&mut watch_stream);
+            let (mut watch_stream, _) = ws_handshake(watch_stream);
             let _ = ws_recv(&mut watch_stream);
             ws_send(
                 &mut watch_stream,
@@ -1160,8 +1130,8 @@ esac
         });
 
         // Connection 2: `transfer_block`
-        let (mut xfer_stream, _) = listener.accept().unwrap();
-        ws_handshake(&mut xfer_stream);
+        let (xfer_stream, _) = listener.accept().unwrap();
+        let (mut xfer_stream, _) = ws_handshake(xfer_stream);
         let _ = ws_recv(&mut xfer_stream);
         ws_send(
             &mut xfer_stream,

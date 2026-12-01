@@ -1,99 +1,57 @@
-use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use tungstenite::Message;
+use tungstenite::handshake::server::{Request, Response};
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_rex-attach")
 }
 
-fn server_handshake(stream: &mut UnixStream) -> String {
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 1024];
-    let end = loop {
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
+type ServerWs = tungstenite::WebSocket<UnixStream>;
+
+/// Accepts a WebSocket upgrade, echoing the subprotocol the client asked for,
+/// and returns the server's socket along with the request path.
+// tungstenite's callback type has a large error variant, which this never returns.
+#[allow(clippy::result_large_err)]
+fn server_handshake(stream: UnixStream) -> (ServerWs, String) {
+    let mut path = String::new();
+    let ws = tungstenite::accept_hdr(stream, |req: &Request, mut resp: Response| {
+        path = req.uri().path().to_owned();
+        if let Some(protocol) = req.headers().get("Sec-WebSocket-Protocol") {
+            resp.headers_mut()
+                .insert("Sec-WebSocket-Protocol", protocol.clone());
         }
-        let n = stream.read(&mut buf).unwrap();
-        raw.extend_from_slice(&buf[..n]);
+        Ok(resp)
+    })
+    .unwrap();
+    (ws, path)
+}
+
+/// Sends a text (`0x1`), binary (`0x2`) or close (`0x8`) message.
+fn server_send(ws: &mut ServerWs, opcode: u8, payload: &[u8]) {
+    let message = match opcode {
+        0x1 => Message::text(std::str::from_utf8(payload).unwrap()),
+        0x2 => Message::binary(payload.to_vec()),
+        0x8 => Message::Close(None),
+        other => panic!("unsupported opcode {other:#x}"),
     };
-    let req = String::from_utf8_lossy(&raw[..end]);
-    let path = req
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .to_string();
-    let key = req
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("sec-websocket-key")
-                .then(|| v.trim().to_string())
-        })
-        .unwrap();
-    let protocol = req
-        .lines()
-        .find_map(|l| {
-            let (k, v) = l.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("sec-websocket-protocol")
-                .then(|| v.trim().to_string())
-        })
-        .unwrap();
-    let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-    let resp = format!(
-        "HTTP/1.1 101 Switching Protocols\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Accept: {accept}\r\n\
-         Sec-WebSocket-Protocol: {protocol}\r\n\r\n"
-    );
-    stream.write_all(resp.as_bytes()).unwrap();
-    path
+    ws.send(message).unwrap();
 }
 
-fn server_send(stream: &mut UnixStream, opcode: u8, payload: &[u8]) {
-    let mut out = vec![0x80 | opcode];
-    if payload.len() < 126 {
-        out.push(payload.len() as u8);
-    } else {
-        out.push(126);
-        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    }
-    out.extend_from_slice(payload);
-    stream.write_all(&out).unwrap();
-}
-
-fn server_recv(stream: &mut UnixStream) -> (u8, Vec<u8>) {
-    let mut hdr = [0u8; 2];
-    stream.read_exact(&mut hdr).unwrap();
-    let opcode = hdr[0] & 0x0f;
-    let masked = hdr[1] & 0x80 != 0;
-    let mut len = (hdr[1] & 0x7f) as usize;
-    if len == 126 {
-        let mut ext = [0u8; 2];
-        stream.read_exact(&mut ext).unwrap();
-        len = u16::from_be_bytes(ext) as usize;
-    }
-    let mut mask = [0u8; 4];
-    if masked {
-        stream.read_exact(&mut mask).unwrap();
-    }
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).unwrap();
-    if masked {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i & 3];
+/// Reads the next text (`0x1`), binary (`0x2`) or close (`0x8`) message.
+fn server_recv(ws: &mut ServerWs) -> (u8, Vec<u8>) {
+    loop {
+        match ws.read().unwrap() {
+            Message::Text(text) => return (0x1, text.as_bytes().to_vec()),
+            Message::Binary(data) => return (0x2, data.to_vec()),
+            Message::Close(_) => return (0x8, Vec::new()),
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
         }
     }
-    (opcode, payload)
 }
 
 #[test]
@@ -103,8 +61,9 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
     let listener = UnixListener::bind(&sock).unwrap();
 
     let server = thread::spawn(move || {
-        let (mut ctrl, _) = listener.accept().unwrap();
-        assert_eq!(server_handshake(&mut ctrl), "/api/control");
+        let (ctrl, _) = listener.accept().unwrap();
+        let (mut ctrl, request_path) = server_handshake(ctrl);
+        assert_eq!(request_path, "/api/control");
         let _ = server_recv(&mut ctrl);
         server_send(
             &mut ctrl,
@@ -115,7 +74,7 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
         let ticket_bytes = [0x42u8; 16];
         let ticket_b64 = data_encoding::BASE64URL_NOPAD.encode(&ticket_bytes);
 
-        let mut data_stream: Option<UnixStream> = None;
+        let mut data_stream: Option<ServerWs> = None;
 
         loop {
             let (op, raw) = server_recv(&mut ctrl);
@@ -207,8 +166,9 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
                         "payload": { "ticket": ticket_b64 }
                     });
                     server_send(&mut ctrl, 0x1, resp.to_string().as_bytes());
-                    let (mut ds, _) = listener.accept().unwrap();
-                    assert_eq!(server_handshake(&mut ds), "/api/data");
+                    let (ds, _) = listener.accept().unwrap();
+                    let (mut ds, request_path) = server_handshake(ds);
+                    assert_eq!(request_path, "/api/data");
                     let (dop, dhello) = server_recv(&mut ds);
                     assert_eq!(dop, 0x2);
                     assert_eq!(dhello[0], 0x01);

@@ -14,9 +14,9 @@ use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rex_client::{
-    AttachLookup, CONTROL_TIMEOUT, Endpoint, OP_BINARY, OP_CLOSE, OP_TEXT, RexControl, close_block,
-    connect_for_attach, destroy_if_empty, find_block_session, open_terminal_stream, parse_file_uri,
-    session_is_listed, view_contains_block,
+    AttachLookup, CONTROL_TIMEOUT, Endpoint, Message, RexControl, close_block, connect_for_attach,
+    destroy_if_empty, find_block_session, open_terminal_stream, parse_file_uri, session_is_listed,
+    view_contains_block,
 };
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
@@ -319,13 +319,13 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
         if outcome.is_none() {
             'main: loop {
                 loop {
-                    match data_ws.try_pop_frame() {
+                    match data_ws.try_recv() {
                         Ok(None) => break,
-                        Ok(Some((OP_CLOSE, _))) => {
+                        Ok(Some(Message::Close { .. })) => {
                             outcome = Some(LoopOutcome::TransportDropped);
                             break 'main;
                         }
-                        Ok(Some((OP_BINARY, payload))) => {
+                        Ok(Some(Message::Binary(payload))) => {
                             if !forward_data(&mut skipper, &mut stripper, &mut queries, &payload) {
                                 outcome = Some(LoopOutcome::Exit(ExitReason::Hangup));
                                 break 'main;
@@ -339,13 +339,13 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     }
                 }
                 loop {
-                    match ctrl.ws.try_pop_frame() {
+                    match ctrl.ws.try_recv() {
                         Ok(None) => break,
-                        Ok(Some((OP_CLOSE, _))) => {
+                        Ok(Some(Message::Close { .. })) => {
                             outcome = Some(LoopOutcome::TransportDropped);
                             break 'main;
                         }
-                        Ok(Some((OP_TEXT, payload))) => {
+                        Ok(Some(Message::Text(payload))) => {
                             if let Some(exit) = handle_control_frame(&payload, &mut tracker, hooks)
                             {
                                 outcome = Some(LoopOutcome::from(exit));
@@ -443,7 +443,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     }
                 }
 
-                // Readable sockets are read by `try_pop_frame` at the top of
+                // Readable sockets are read by `try_recv` at the top of
                 // the loop, which also notices a dropped connection.
             }
         }
@@ -702,11 +702,11 @@ fn forward_data(
 }
 
 fn handle_control_frame(
-    payload: &[u8],
+    payload: &str,
     tracker: &mut BlockTracker,
     hooks: &mut dyn AttachHooks,
 ) -> Option<BlockExit> {
-    let Ok(ev) = serde_json::from_slice::<Value>(payload) else {
+    let Ok(ev) = serde_json::from_str::<Value>(payload) else {
         return None;
     };
     if ev.get("type").and_then(Value::as_str) != Some("event") {

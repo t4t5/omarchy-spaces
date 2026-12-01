@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::client::{CONTROL_TIMEOUT, RexControl};
 use crate::endpoint::Endpoint;
 use crate::error::{Error, IoContext, Result};
-use crate::ws::{OP_BINARY, WebSocket};
+use crate::ws::{Message, WebSocket};
 
 pub const FRAME_TAG_HELLO: u8 = 0x01;
 pub const FRAME_TAG_RESUME: u8 = 0x02;
@@ -159,13 +159,8 @@ pub fn open_terminal_stream(
     hello.extend_from_slice(&ticket);
     ws.send_binary(&hello).during("sending Rex data hello")?;
 
-    let (op, frame) = ws.recv_frame().during("reading Rex data stream welcome")?;
-    if op != OP_BINARY {
-        return Err(Error::protocol(format!(
-            "unexpected Rex data handshake opcode {op}"
-        )));
-    }
-    let welcome = decode_server_handshake(&frame)?;
+    let message = ws.recv().during("reading Rex data stream welcome")?;
+    let welcome = decode_server_handshake(&expect_binary(message)?)?;
     Ok(TerminalDataStream {
         ws,
         nonce: welcome.channel_nonce,
@@ -190,19 +185,25 @@ pub fn resume_terminal_stream(
     ws.send_binary(&encode_resume(reconnect_token, bytes_received))
         .during("sending Rex data resume")?;
 
-    let (op, frame) = ws.recv_frame().during("reading Rex data resume welcome")?;
-    if op != OP_BINARY {
-        return Err(Error::protocol(format!(
-            "unexpected Rex data resume opcode {op}"
-        )));
-    }
-    let welcome = decode_server_handshake(&frame)?;
+    let message = ws.recv().during("reading Rex data resume welcome")?;
+    let welcome = decode_server_handshake(&expect_binary(message)?)?;
     Ok(TerminalDataStream {
         ws,
         nonce: welcome.channel_nonce,
         reconnect_token: welcome.reconnect_token,
         resume_ttl_ms: welcome.resume_ttl_ms,
     })
+}
+
+/// The server's binary handshake reply, which must be the stream's first message.
+fn expect_binary(message: Message) -> Result<Vec<u8>> {
+    match message {
+        Message::Binary(frame) => Ok(frame),
+        Message::Close { .. } => Err(Error::Closed),
+        Message::Text(_) => Err(Error::protocol(
+            "unexpected text message in Rex data handshake",
+        )),
+    }
 }
 
 /// Decodes a `data.connect` ticket: base64url, with or without padding.

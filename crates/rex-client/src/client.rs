@@ -13,7 +13,7 @@ use crate::types::{
     ApiError, BlockProcess, LiveBlock, ProgramStatusRecord, RexEvent, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,
 };
-use crate::ws::{OP_CLOSE, OP_TEXT, WebSocket};
+use crate::ws::{Message, WebSocket};
 
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
@@ -65,16 +65,16 @@ impl RexControl {
         }
         ws.send_text(&hello.to_string())
             .during("sending Rex control hello")?;
-        let (op, data) = ws.recv_frame().during("reading Rex control welcome")?;
-        if op == OP_CLOSE {
-            return Err(Error::Closed);
-        }
-        if op != OP_TEXT {
-            return Err(Error::protocol(format!(
-                "unexpected Rex control handshake frame (op={op})"
-            )));
-        }
-        let raw: Value = serde_json::from_slice(&data)
+        let text = match ws.recv().during("reading Rex control welcome")? {
+            Message::Text(text) => text,
+            Message::Close { .. } => return Err(Error::Closed),
+            Message::Binary(_) => {
+                return Err(Error::protocol(
+                    "unexpected binary Rex control handshake message",
+                ));
+            }
+        };
+        let raw: Value = serde_json::from_str(&text)
             .map_err(|e| Error::protocol(format!("invalid Rex welcome JSON: {e}")))?;
         if raw.get("type").and_then(Value::as_str) != Some("welcome") {
             return Err(Error::protocol(format!(
@@ -134,14 +134,12 @@ impl RexControl {
             .send_text(&req.to_string())
             .during("sending Rex request")?;
         loop {
-            let (op, data) = self.ws.recv_frame().during("reading Rex response")?;
-            if op == OP_CLOSE {
-                return Err(Error::Closed);
-            }
-            if op != OP_TEXT {
-                continue;
-            }
-            let frame: Value = serde_json::from_slice(&data)
+            let text = match self.ws.recv().during("reading Rex response")? {
+                Message::Text(text) => text,
+                Message::Close { .. } => return Err(Error::Closed),
+                Message::Binary(_) => continue,
+            };
+            let frame: Value = serde_json::from_str(&text)
                 .map_err(|e| Error::protocol(format!("invalid Rex response JSON: {e}")))?;
             match frame.get("type").and_then(Value::as_str) {
                 Some("response") if frame.get("id").and_then(Value::as_str) == Some(&req_id) => {
@@ -884,14 +882,12 @@ pub fn watch_sessions<E: From<Error>>(
         for ev in ctrl.take_events() {
             handle_watch_event(&mut ctrl, all_attached, &mut tracked, &ev, emit)?;
         }
-        let (op, data) = ctrl.ws.recv_frame().during("reading Rex watch event")?;
-        if op == OP_CLOSE {
-            return Err(Error::Closed.into());
-        }
-        if op != OP_TEXT {
-            continue;
-        }
-        let Ok(frame) = serde_json::from_slice::<Value>(&data) else {
+        let text = match ctrl.ws.recv().during("reading Rex watch event")? {
+            Message::Text(text) => text,
+            Message::Close { .. } => return Err(Error::Closed.into()),
+            Message::Binary(_) => continue,
+        };
+        let Ok(frame) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
         if frame.get("type").and_then(Value::as_str) == Some("event") {
@@ -1507,8 +1503,8 @@ mod tests {
 
         let server = thread::spawn(move || {
             for idx in 0..3 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let path = server_handshake(&mut stream);
+                let (stream, _) = listener.accept().unwrap();
+                let (mut stream, path) = server_handshake(stream);
                 assert_eq!(path, "/api/control");
                 let (_, hello) = server_recv(&mut stream);
                 let hello: Value = serde_json::from_slice(&hello).unwrap();
@@ -1590,8 +1586,8 @@ mod tests {
         let sock = dir.path().join("server.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            server_handshake(&mut stream);
+            let (stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = server_handshake(stream);
             let _ = server_recv(&mut stream);
             server_send(
                 &mut stream,
@@ -1631,8 +1627,8 @@ mod tests {
         let sock = dir.path().join("server.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            server_handshake(&mut stream);
+            let (stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = server_handshake(stream);
             let _ = server_recv(&mut stream);
             server_send(
                 &mut stream,
@@ -1677,8 +1673,8 @@ mod tests {
         let server = thread::spawn(move || {
             // Connection 1: two closes (non-last block, then last block), then rollback of only the newer one.
             {
-                let (mut stream, _) = listener.accept().unwrap();
-                server_handshake(&mut stream);
+                let (stream, _) = listener.accept().unwrap();
+                let (mut stream, _) = server_handshake(stream);
                 let _ = server_recv(&mut stream);
                 server_send(
                     &mut stream,
@@ -1689,7 +1685,7 @@ mod tests {
                 let mut seen: Vec<(String, Value)> = Vec::new();
                 loop {
                     let (op, raw) = server_recv(&mut stream);
-                    if op == OP_CLOSE {
+                    if op == 0x8 {
                         break;
                     }
                     let req: Value = serde_json::from_slice(&raw).unwrap();
@@ -1756,8 +1752,8 @@ mod tests {
 
             // Connection 2: older server rejecting `undoable` falls back to plain close and disconnects.
             {
-                let (mut stream, _) = listener.accept().unwrap();
-                server_handshake(&mut stream);
+                let (stream, _) = listener.accept().unwrap();
+                let (mut stream, _) = server_handshake(stream);
                 let _ = server_recv(&mut stream);
                 server_send(
                     &mut stream,
@@ -1768,7 +1764,7 @@ mod tests {
                 let mut fallback_seen = false;
                 loop {
                     let (op, raw) = server_recv(&mut stream);
-                    if op == OP_CLOSE {
+                    if op == 0x8 {
                         break;
                     }
                     let req: Value = serde_json::from_slice(&raw).unwrap();

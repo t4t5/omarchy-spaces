@@ -17,15 +17,45 @@ use rustix::io::Errno;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::HandshakeError;
 use tungstenite::http::HeaderValue;
-use tungstenite::protocol::{Message, WebSocketConfig};
+use tungstenite::protocol::{Message as WsMessage, WebSocketConfig};
 
 use crate::endpoint::{Endpoint, check_ssh_socket, check_ssh_target};
 use crate::error::{Error, InvalidEndpoint, Result};
 
-/// Opcodes returned by [`WebSocket::recv_frame`] and [`WebSocket::try_pop_frame`].
-pub const OP_TEXT: u8 = 0x1;
-pub const OP_BINARY: u8 = 0x2;
-pub const OP_CLOSE: u8 = 0x8;
+/// A message received by [`WebSocket::recv`] or [`WebSocket::try_recv`].
+/// Fragmented messages arrive whole, and pings and pongs are answered and
+/// never returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Text(String),
+    Binary(Vec<u8>),
+    /// The peer is closing the connection. `code` is its close status code,
+    /// if it sent one.
+    Close {
+        code: Option<u16>,
+        reason: String,
+    },
+}
+
+impl Message {
+    fn from_ws(message: WsMessage) -> Option<Self> {
+        match message {
+            WsMessage::Text(text) => Some(Self::Text(text.as_str().to_owned())),
+            WsMessage::Binary(data) => Some(Self::Binary(data.to_vec())),
+            WsMessage::Close(frame) => Some(match frame {
+                Some(f) => Self::Close {
+                    code: Some(u16::from(f.code)),
+                    reason: f.reason.as_str().to_owned(),
+                },
+                None => Self::Close {
+                    code: None,
+                    reason: String::new(),
+                },
+            }),
+            WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_) => None,
+        }
+    }
+}
 
 /// Bidirectional byte stream backed by `ssh <target> rex __internal dial-stdio`.
 struct SshStream {
@@ -136,7 +166,7 @@ enum Stream {
 
 /// The byte stream under the WebSocket. While `nonblocking` is set, a read
 /// with nothing ready returns `WouldBlock` instead of waiting, so
-/// [`WebSocket::try_pop_frame`] never blocks a `poll()` loop.
+/// [`WebSocket::try_recv`] never blocks a `poll()` loop.
 struct Transport {
     stream: Stream,
     nonblocking: bool,
@@ -283,8 +313,8 @@ impl AsFd for Transport {
 
 /// Sync WebSocket client over Unix sockets, TCP, or SSH stdio.
 ///
-/// Frames come back as `(opcode, payload)` with [`OP_TEXT`], [`OP_BINARY`] or
-/// [`OP_CLOSE`]. Pings are answered automatically and never returned.
+/// Messages come back as [`Message`]s. Pings are answered automatically and
+/// never returned.
 pub struct WebSocket {
     inner: tungstenite::WebSocket<Transport>,
 }
@@ -355,25 +385,25 @@ impl WebSocket {
     }
 
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
-        self.send(Message::text(text))
+        self.send(WsMessage::text(text))
     }
 
     pub fn send_binary(&mut self, data: &[u8]) -> io::Result<()> {
-        self.send(Message::binary(data.to_vec()))
+        self.send(WsMessage::binary(data.to_vec()))
     }
 
-    fn send(&mut self, message: Message) -> io::Result<()> {
+    fn send(&mut self, message: WsMessage) -> io::Result<()> {
         self.inner.send(message).map_err(into_io)
     }
 
-    /// Waits for the next frame, up to the timeout set by
+    /// Waits for the next message, up to the timeout set by
     /// [`set_timeouts`](Self::set_timeouts).
-    pub fn recv_frame(&mut self) -> io::Result<(u8, Vec<u8>)> {
+    pub fn recv(&mut self) -> io::Result<Message> {
         loop {
             match self.inner.read() {
                 Ok(message) => {
-                    if let Some(frame) = into_frame(message) {
-                        return Ok(frame);
+                    if let Some(message) = Message::from_ws(message) {
+                        return Ok(message);
                     }
                 }
                 Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -387,17 +417,17 @@ impl WebSocket {
         }
     }
 
-    /// Returns the next frame if one can be had without waiting: from bytes
+    /// Returns the next message if one can be had without waiting: from bytes
     /// already buffered, or by reading what the socket has ready. Returns
     /// `Ok(None)` when more bytes are needed, so a `poll()` loop never blocks
     /// on keepalive pings or partial frames.
-    pub fn try_pop_frame(&mut self) -> io::Result<Option<(u8, Vec<u8>)>> {
+    pub fn try_recv(&mut self) -> io::Result<Option<Message>> {
         self.inner.get_mut().nonblocking = true;
         let result = loop {
             match self.inner.read() {
                 Ok(message) => {
-                    if let Some(frame) = into_frame(message) {
-                        break Ok(Some(frame));
+                    if let Some(message) = Message::from_ws(message) {
+                        break Ok(Some(message));
                     }
                 }
                 Err(tungstenite::Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -410,12 +440,12 @@ impl WebSocket {
         result
     }
 
-    /// Drains any buffered or currently readable frames without blocking,
+    /// Drains any buffered or currently readable messages without blocking,
     /// answering WebSocket Pings along the way. Returns `Ok(false)` if the
     /// peer sent a Close frame, or `Err` if the socket dropped.
     pub fn drain_nonblocking(&mut self) -> io::Result<bool> {
-        while let Some((op, _)) = self.try_pop_frame()? {
-            if op == OP_CLOSE {
+        while let Some(message) = self.try_recv()? {
+            if matches!(message, Message::Close { .. }) {
                 return Ok(false);
             }
         }
@@ -443,24 +473,6 @@ impl AsFd for WebSocket {
     }
 }
 
-fn into_frame(message: Message) -> Option<(u8, Vec<u8>)> {
-    match message {
-        Message::Text(text) => Some((OP_TEXT, text.as_bytes().to_vec())),
-        Message::Binary(data) => Some((OP_BINARY, data.to_vec())),
-        Message::Close(frame) => {
-            let payload = frame
-                .map(|f| {
-                    let mut out = u16::from(f.code).to_be_bytes().to_vec();
-                    out.extend_from_slice(f.reason.as_bytes());
-                    out
-                })
-                .unwrap_or_default();
-            Some((OP_CLOSE, payload))
-        }
-        Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => None,
-    }
-}
-
 fn into_io(err: tungstenite::Error) -> io::Error {
     match err {
         tungstenite::Error::Io(e) => e,
@@ -473,103 +485,63 @@ fn into_io(err: tungstenite::Error) -> io::Error {
 
 #[cfg(test)]
 pub(crate) mod test_helpers {
-    use super::*;
+    use std::os::unix::net::UnixStream;
 
-    pub fn server_handshake(stream: &mut UnixStream) -> String {
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 1024];
-        let end = loop {
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
+    use tungstenite::handshake::server::{Request, Response};
+
+    use super::WsMessage;
+
+    pub type ServerWs = tungstenite::WebSocket<UnixStream>;
+
+    /// Accepts a WebSocket upgrade, echoing the subprotocol the client asked
+    /// for, and returns the server's socket along with the request path.
+    // tungstenite's callback type has a large error variant, which this never returns.
+    #[allow(clippy::result_large_err)]
+    pub fn server_handshake(stream: UnixStream) -> (ServerWs, String) {
+        let mut path = String::new();
+        let ws = tungstenite::accept_hdr(stream, |req: &Request, mut resp: Response| {
+            path = req.uri().path().to_owned();
+            if let Some(protocol) = req.headers().get("Sec-WebSocket-Protocol") {
+                resp.headers_mut()
+                    .insert("Sec-WebSocket-Protocol", protocol.clone());
             }
-            let n = stream.read(&mut buf).unwrap();
-            raw.extend_from_slice(&buf[..n]);
+            Ok(resp)
+        })
+        .unwrap();
+        (ws, path)
+    }
+
+    /// Sends a text (`0x1`), binary (`0x2`) or close (`0x8`) message.
+    pub fn server_send(ws: &mut ServerWs, opcode: u8, payload: &[u8]) {
+        let message = match opcode {
+            0x1 => WsMessage::text(std::str::from_utf8(payload).unwrap()),
+            0x2 => WsMessage::binary(payload.to_vec()),
+            0x8 => WsMessage::Close(None),
+            other => panic!("unsupported opcode {other:#x}"),
         };
-        let req = String::from_utf8_lossy(&raw[..end]);
-        let path = req
-            .lines()
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .to_string();
-        let key = req
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case("sec-websocket-key")
-                    .then(|| v.trim().to_string())
-            })
-            .unwrap();
-        let protocol = req
-            .lines()
-            .find_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim()
-                    .eq_ignore_ascii_case("sec-websocket-protocol")
-                    .then(|| v.trim().to_string())
-            })
-            .unwrap();
-        let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Accept: {accept}\r\n\
-             Sec-WebSocket-Protocol: {protocol}\r\n\r\n"
-        );
-        stream.write_all(resp.as_bytes()).unwrap();
-        path
+        ws.send(message).unwrap();
     }
 
-    pub fn server_send(stream: &mut UnixStream, opcode: u8, payload: &[u8]) {
-        let mut out = vec![0x80 | opcode];
-        if payload.len() < 126 {
-            out.push(payload.len() as u8);
-        } else {
-            out.push(126);
-            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        }
-        out.extend_from_slice(payload);
-        stream.write_all(&out).unwrap();
-    }
-
-    pub fn server_recv(stream: &mut UnixStream) -> (u8, Vec<u8>) {
-        let mut hdr = [0u8; 2];
-        stream.read_exact(&mut hdr).unwrap();
-        let opcode = hdr[0] & 0x0f;
-        let masked = hdr[1] & 0x80 != 0;
-        let mut len = (hdr[1] & 0x7f) as usize;
-        if len == 126 {
-            let mut ext = [0u8; 2];
-            stream.read_exact(&mut ext).unwrap();
-            len = u16::from_be_bytes(ext) as usize;
-        }
-        let mut mask = [0u8; 4];
-        if masked {
-            stream.read_exact(&mut mask).unwrap();
-        }
-        let mut payload = vec![0u8; len];
-        stream.read_exact(&mut payload).unwrap();
-        if masked {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= mask[i & 3];
+    /// Reads the next text (`0x1`), binary (`0x2`) or close (`0x8`) message.
+    pub fn server_recv(ws: &mut ServerWs) -> (u8, Vec<u8>) {
+        loop {
+            match ws.read().unwrap() {
+                WsMessage::Text(text) => return (0x1, text.as_bytes().to_vec()),
+                WsMessage::Binary(data) => return (0x2, data.to_vec()),
+                WsMessage::Close(_) => return (0x8, Vec::new()),
+                WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_) => {}
             }
         }
-        (opcode, payload)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_helpers::*;
     use super::*;
 
     #[test]
-    fn try_pop_frame_answers_pings_and_handles_partial_and_fragmented_frames_without_blocking() {
-        let (mut server, client) = UnixStream::pair().unwrap();
+    fn try_recv_answers_pings_and_handles_partial_and_fragmented_frames_without_blocking() {
+        let (server, client) = UnixStream::pair().unwrap();
         let transport = Transport {
             stream: Stream::Unix(client),
             nonblocking: false,
@@ -581,53 +553,69 @@ mod tests {
                 Some(config()),
             ),
         };
+        let mut server = tungstenite::WebSocket::from_raw_socket(
+            server,
+            tungstenite::protocol::Role::Server,
+            None,
+        );
 
         // 0. Nothing sent yet: returns Ok(None) instead of blocking.
-        assert_eq!(ws.try_pop_frame().unwrap(), None);
+        assert_eq!(ws.try_recv().unwrap(), None);
 
         // 1. Standalone Ping: replies Pong and returns Ok(None) without blocking.
-        server_send(&mut server, 0x9, b"keepalive");
-        assert_eq!(ws.try_pop_frame().unwrap(), None);
-        assert_eq!(server_recv(&mut server), (0xA, b"keepalive".to_vec()));
+        server.send(WsMessage::Ping("keepalive".into())).unwrap();
+        assert_eq!(ws.try_recv().unwrap(), None);
+        assert_eq!(server.read().unwrap(), WsMessage::Pong("keepalive".into()));
 
         // 2. Standalone Pong: consumed cleanly without blocking.
-        server_send(&mut server, 0xA, b"");
-        assert_eq!(ws.try_pop_frame().unwrap(), None);
+        server.send(WsMessage::Pong("".into())).unwrap();
+        assert_eq!(ws.try_recv().unwrap(), None);
 
         // 3. Partial frame split across two reads.
         let full = [0x81u8, 5, b'h', b'e', b'l', b'l', b'o'];
-        server.write_all(&full[..3]).unwrap();
-        assert_eq!(ws.try_pop_frame().unwrap(), None);
-        server.write_all(&full[3..]).unwrap();
+        server.get_mut().write_all(&full[..3]).unwrap();
+        assert_eq!(ws.try_recv().unwrap(), None);
+        server.get_mut().write_all(&full[3..]).unwrap();
+        assert_eq!(ws.try_recv().unwrap(), Some(Message::Text("hello".into())));
+
+        // 4. Fragmented message with an interleaved Ping between fragments.
+        server
+            .get_mut()
+            .write_all(&[0x02, 3, b'f', b'o', b'o'])
+            .unwrap();
+        assert_eq!(ws.try_recv().unwrap(), None);
+
+        server.send(WsMessage::Ping("mid".into())).unwrap();
+        assert_eq!(ws.try_recv().unwrap(), None);
+        assert_eq!(server.read().unwrap(), WsMessage::Pong("mid".into()));
+
+        server
+            .get_mut()
+            .write_all(&[0x80, 3, b'b', b'a', b'r'])
+            .unwrap();
         assert_eq!(
-            ws.try_pop_frame().unwrap(),
-            Some((OP_TEXT, b"hello".to_vec()))
+            ws.try_recv().unwrap(),
+            Some(Message::Binary(b"foobar".to_vec()))
         );
 
-        // 4. Fragmented frame with an interleaved Ping between fragments.
-        server.write_all(&[0x02, 3, b'f', b'o', b'o']).unwrap();
-        assert_eq!(ws.try_pop_frame().unwrap(), None);
-
-        server_send(&mut server, 0x9, b"mid");
-        assert_eq!(ws.try_pop_frame().unwrap(), None);
-        assert_eq!(server_recv(&mut server), (0xA, b"mid".to_vec()));
-
-        server.write_all(&[0x80, 3, b'b', b'a', b'r']).unwrap();
+        // 5. Close from the peer is returned with its code and reason.
+        server
+            .close(Some(tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "bye".into(),
+            }))
+            .unwrap();
         assert_eq!(
-            ws.try_pop_frame().unwrap(),
-            Some((OP_BINARY, b"foobar".to_vec()))
-        );
-
-        // 5. Close from the peer is returned as a frame.
-        server_send(&mut server, 0x8, &[0x03, 0xe8]);
-        assert_eq!(
-            ws.try_pop_frame().unwrap(),
-            Some((OP_CLOSE, vec![0x03, 0xe8]))
+            ws.try_recv().unwrap(),
+            Some(Message::Close {
+                code: Some(1000),
+                reason: "bye".into(),
+            })
         );
     }
 
     #[test]
-    fn recv_frame_reports_timeouts() {
+    fn recv_reports_timeouts() {
         let (_server, client) = UnixStream::pair().unwrap();
         let mut transport = Transport {
             stream: Stream::Unix(client),
@@ -643,7 +631,7 @@ mod tests {
                 Some(config()),
             ),
         };
-        let err = ws.recv_frame().unwrap_err();
+        let err = ws.recv().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
