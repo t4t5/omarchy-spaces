@@ -20,10 +20,9 @@ required-features = ["cli"]
 anyhow = "1.0.105"
 bellwether = "0.1.2"
 clap = { version = "4.6.9", features = ["derive"], optional = true }
-libc = "0.2"
 osc7577 = { path = "../osc7577" }
 rex-client = { path = "../rex-client" }
-rustix = { version = "1.1.6", features = ["termios"] }
+rustix = { version = "1.1.6", features = ["event", "termios"] }
 serde_json = "1.0.154"
 signal-hook = { version = "0.4.6", default-features = false }
 

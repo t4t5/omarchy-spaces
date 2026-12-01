@@ -1,7 +1,7 @@
 //! Low-level POSIX TTY, signal self-pipe, and fd I/O helpers for `rex-attach`.
 
 use std::io::{self, Read};
-use std::os::fd::{AsFd, AsRawFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 
 use rustix::termios::{self, OptionalActions, Termios};
@@ -91,12 +91,14 @@ impl WinchPipe {
         SignalPipe::install(&[SIGWINCH]).map(Self)
     }
 
-    pub fn read_fd(&self) -> RawFd {
-        self.0.read.as_raw_fd()
-    }
-
     pub fn drain(&self) {
         self.0.drain();
+    }
+}
+
+impl AsFd for WinchPipe {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.read.as_fd()
     }
 }
 
@@ -107,9 +109,11 @@ impl HupPipe {
     pub fn install() -> io::Result<Self> {
         SignalPipe::install(&[SIGHUP, SIGTERM]).map(Self)
     }
+}
 
-    pub fn read_fd(&self) -> RawFd {
-        self.0.read.as_raw_fd()
+impl AsFd for HupPipe {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.read.as_fd()
     }
 }
 

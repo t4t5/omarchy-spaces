@@ -19,10 +19,19 @@ use rex_client::{
     connect_for_attach, destroy_if_empty, find_block_session, open_terminal_stream, parse_file_uri,
     session_is_listed, view_contains_block,
 };
+use rustix::event::{self, PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
 use serde_json::{Value, json};
 
 use crate::queries::{ApcStripper, QueryFilter, SnapshotSkipper};
 use crate::tty::{ExitReason, HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
+
+/// Which of the attach loop's inputs `poll()` found ready.
+struct Ready {
+    hup: bool,
+    stdin: bool,
+    winch: bool,
+}
 
 const RECONNECT_DELAYS: &[Duration] = &[
     Duration::from_millis(200),
@@ -189,6 +198,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
     let mut stdin_open = true;
     let mut utf8_carry = Vec::new();
     let mut in_buf = [0u8; 4096];
+    let stdin = io::stdin();
 
     'reconnect: loop {
         // Seed process, cwd, and status before opening the data stream.
@@ -345,51 +355,45 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     }
                 }
 
-                let winch_fd = winch.as_ref().map_or(-1, WinchPipe::read_fd);
-                let mut fds = [
-                    libc::pollfd {
-                        fd: data_ws.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: ctrl.ws.as_raw_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: if stdin_open { libc::STDIN_FILENO } else { -1 },
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: winch_fd,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: hup.read_fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-
-                let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-                if ready < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
+                let ready = {
+                    let mut fds = vec![
+                        PollFd::new(&data_ws, PollFlags::IN),
+                        PollFd::new(&ctrl.ws, PollFlags::IN),
+                        PollFd::new(&hup, PollFlags::IN),
+                    ];
+                    let stdin_at = stdin_open.then(|| {
+                        fds.push(PollFd::new(&stdin, PollFlags::IN));
+                        fds.len() - 1
+                    });
+                    let winch_at = winch.as_ref().map(|w| {
+                        fds.push(PollFd::new(w, PollFlags::IN));
+                        fds.len() - 1
+                    });
+                    match event::poll(&mut fds, None) {
+                        Ok(_) => Ready {
+                            hup: fds[2].revents().contains(PollFlags::IN),
+                            stdin: stdin_at.is_some_and(|i| {
+                                fds[i]
+                                    .revents()
+                                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                            }),
+                            winch: winch_at
+                                .is_some_and(|i| fds[i].revents().contains(PollFlags::IN)),
+                        },
+                        Err(Errno::INTR) => continue,
+                        Err(_) => {
+                            outcome = Some(LoopOutcome::TransportDropped);
+                            break;
+                        }
                     }
-                    outcome = Some(LoopOutcome::TransportDropped);
-                    break;
-                }
+                };
 
-                if fds[4].revents & libc::POLLIN != 0 {
+                if ready.hup {
                     outcome = Some(LoopOutcome::Exit(ExitReason::Hangup));
                     break;
                 }
 
-                if fds[3].revents & libc::POLLIN != 0
+                if ready.winch
                     && let Some(winch) = &winch
                 {
                     winch.drain();
@@ -402,12 +406,10 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     );
                 }
 
-                if fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                    let n = unsafe {
-                        libc::read(libc::STDIN_FILENO, in_buf.as_mut_ptr().cast(), in_buf.len())
-                    };
-                    if n > 0 {
-                        let raw = &in_buf[..n as usize];
+                if ready.stdin {
+                    let read = rustix::io::read(&stdin, &mut in_buf[..]);
+                    if let Ok(n @ 1..) = read {
+                        let raw = &in_buf[..n];
                         // Ctrl+\ detaches cleanly unless `--close-on-hangup` is set.
                         if is_tty && !opts.close_on_hangup && raw == [0x1c] {
                             outcome = Some(LoopOutcome::Exit(ExitReason::Detach));
@@ -427,9 +429,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                             outcome = Some(LoopOutcome::TransportDropped);
                             break;
                         }
-                    } else if n == 0
-                        || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
-                    {
+                    } else if read != Err(Errno::INTR) {
                         if is_tty {
                             outcome = Some(LoopOutcome::Exit(ExitReason::Hangup));
                             break;
@@ -650,33 +650,29 @@ fn wait_for_retry_or_exit(
     close_on_hangup: bool,
     duration: Duration,
 ) -> bool {
-    let mut fds = [
-        libc::pollfd {
-            fd: hup.read_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: if is_tty { libc::STDIN_FILENO } else { -1 },
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    let ms = i32::try_from(duration.as_millis()).unwrap_or(i32::MAX);
-    let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
-    if ready <= 0 {
+    let stdin = io::stdin();
+    let mut fds = vec![PollFd::new(hup, PollFlags::IN)];
+    if is_tty {
+        fds.push(PollFd::new(&stdin, PollFlags::IN));
+    }
+    let timeout = Timespec::try_from(duration).ok();
+    if !matches!(event::poll(&mut fds, timeout.as_ref()), Ok(1..)) {
         return false;
     }
-    if fds[0].revents & libc::POLLIN != 0 {
+    if fds[0].revents().contains(PollFlags::IN) {
         return true;
     }
-    if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+    let stdin_ready = fds.get(1).is_some_and(|fd| {
+        fd.revents()
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+    });
+    drop(fds);
+    if stdin_ready {
         let mut buf = [0u8; 64];
-        let n = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
-        if n <= 0 {
+        let Ok(n @ 1..) = rustix::io::read(&stdin, &mut buf[..]) else {
             return true;
-        }
-        if !close_on_hangup && buf[..n as usize].contains(&0x1c) {
+        };
+        if !close_on_hangup && buf[..n].contains(&0x1c) {
             return true;
         }
     }

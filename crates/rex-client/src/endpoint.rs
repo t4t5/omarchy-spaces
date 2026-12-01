@@ -205,7 +205,7 @@ pub fn discover_socket(explicit: Option<&Path>) -> PathBuf {
         return primary;
     }
 
-    let uid = unsafe { libc::geteuid() };
+    let uid = rustix::process::geteuid().as_raw();
     let mut candidates = vec![PathBuf::from(format!("/run/user/{uid}/rex/server.sock"))];
     if let Some(state) = env::var_os("XDG_STATE_HOME")
         .filter(|s| !s.is_empty())

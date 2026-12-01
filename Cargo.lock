@@ -402,7 +402,6 @@ dependencies = [
  "bellwether",
  "clap",
  "data-encoding",
- "libc",
  "osc7577",
  "rex-client",
  "rustix",
@@ -418,7 +417,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "data-encoding",
- "libc",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

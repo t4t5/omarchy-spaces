@@ -6,13 +6,15 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use rustix::event::{self, PollFd, PollFlags, Timespec};
+use rustix::io::Errno;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::HandshakeError;
 use tungstenite::http::HeaderValue;
@@ -76,28 +78,20 @@ impl SshStream {
 
     fn read_with_timeout(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if let Some(timeout) = self.read_timeout {
-            let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+            let timeout = Timespec::try_from(timeout).ok();
+            let mut fds = [PollFd::new(&self.stdout, PollFlags::IN)];
             loop {
-                let mut pfd = libc::pollfd {
-                    fd: self.stdout.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
-                if ready < 0 {
-                    let err = io::Error::last_os_error();
-                    if err.kind() == io::ErrorKind::Interrupted {
-                        continue;
+                match event::poll(&mut fds, timeout.as_ref()) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "SSH WebSocket read timed out",
+                        ));
                     }
-                    return Err(err);
+                    Ok(_) => break,
+                    Err(Errno::INTR) => {}
+                    Err(err) => return Err(err.into()),
                 }
-                if ready == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "SSH WebSocket read timed out",
-                    ));
-                }
-                break;
             }
         }
         self.stdout.read(buf)
@@ -204,31 +198,15 @@ impl Transport {
         }
     }
 
-    fn as_raw_fd(&self) -> RawFd {
-        match &self.stream {
-            Stream::Unix(s) => s.as_raw_fd(),
-            Stream::Tcp(s) => s.as_raw_fd(),
-            Stream::Ssh(s) => s.stdout.as_raw_fd(),
-        }
-    }
-
     /// Whether a read would return without waiting (data, EOF, or an error).
     fn readable_now(&self) -> io::Result<bool> {
+        let mut fds = [PollFd::new(self, PollFlags::IN)];
         loop {
-            let mut pfd = libc::pollfd {
-                fd: self.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if ready < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
+            match event::poll(&mut fds, Some(&Timespec::default())) {
+                Ok(ready) => return Ok(ready > 0),
+                Err(Errno::INTR) => {}
+                Err(err) => return Err(err.into()),
             }
-            return Ok(ready > 0);
         }
     }
 
@@ -278,6 +256,16 @@ impl Write for Transport {
             Stream::Unix(s) => s.flush(),
             Stream::Tcp(s) => s.flush(),
             Stream::Ssh(s) => s.stdin.flush(),
+        }
+    }
+}
+
+impl AsFd for Transport {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match &self.stream {
+            Stream::Unix(s) => s.as_fd(),
+            Stream::Tcp(s) => s.as_fd(),
+            Stream::Ssh(s) => s.stdout.as_fd(),
         }
     }
 }
@@ -337,11 +325,6 @@ impl WebSocket {
 
     pub fn set_timeouts(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.get_mut().set_timeouts(timeout)
-    }
-
-    /// The descriptor to `poll()` for incoming frames.
-    pub fn as_raw_fd(&self) -> RawFd {
-        self.inner.get_ref().as_raw_fd()
     }
 
     pub fn send_text(&mut self, text: &str) -> io::Result<()> {
@@ -424,6 +407,13 @@ fn config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(None)
         .max_frame_size(None)
+}
+
+/// The descriptor to `poll()` for incoming frames.
+impl AsFd for WebSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.inner.get_ref().as_fd()
+    }
 }
 
 fn into_frame(message: Message) -> Option<(u8, Vec<u8>)> {
