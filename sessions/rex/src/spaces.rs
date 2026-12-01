@@ -156,6 +156,17 @@ pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn remove_meta(space: &str, key: &str) -> Result<()> {
+    let _ = run_space(&["meta", "rm", "-s", space, key])?;
+    Ok(())
+}
+
+/// Closes space `space` and whatever is still open in it.
+pub fn close_space(space: &str) -> Result<()> {
+    let _ = run_space(&["close", "--", space])?;
+    Ok(())
+}
+
 pub fn spawn_events() -> Result<(Child, impl Iterator<Item = Result<SpaceEvent>>)> {
     let mut child = Command::new(space_bin())
         .arg("events")

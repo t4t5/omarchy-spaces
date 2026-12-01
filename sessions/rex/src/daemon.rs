@@ -32,6 +32,9 @@ use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
 const CLOSE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// How long the windows of a session destroyed in Rex get to close before
+/// its space is closed, or let go of it, all the same.
+const ENDED_SETTLE: Duration = Duration::from_secs(3);
 /// How long a newly announced block is left alone before it can be adopted.
 /// `space-rex shell` claims its block in a report file as soon as Rex returns
 /// it, so this only has to cover Rex announcing the block to the daemon
@@ -143,6 +146,26 @@ enum Action {
     DestroySession {
         session_id: String,
     },
+    /// Closes a space whose Rex session was destroyed in Rex, with nothing
+    /// else left in it.
+    CloseSpace {
+        space_id: String,
+    },
+    /// Lets go of a space's Rex session, destroyed in Rex, as the space holds
+    /// other windows too.
+    UnlinkSpace {
+        space_id: String,
+    },
+}
+
+/// The Rex session of a space, destroyed in Rex, whose windows are closing.
+#[derive(Debug)]
+struct EndedSession {
+    session_id: String,
+    /// Its blocks, as they were: their windows go with it.
+    blocks: HashSet<String>,
+    /// When to stop waiting for them.
+    until: Instant,
 }
 
 /// Pure reconciliation state machine driving `space-rex daemon`.
@@ -182,6 +205,10 @@ struct Reconciler {
     /// (`session_id -> deadline`). A space outlives its last window, so its
     /// session does too, until the space itself goes.
     ending: HashMap<String, Instant>,
+    /// Spaces whose Rex session was destroyed in Rex (`space_id ->
+    /// EndedSession`): once its windows have gone, the space goes too, or
+    /// lets go of it when it holds other windows.
+    ended: HashMap<String, EndedSession>,
     /// Blocks we just asked Rex to close, suppressed from re-adoption until
     /// Rex confirms `RexEvent::Down` (or the TTL expires).
     closed_in_flight: HashMap<String, Instant>,
@@ -297,6 +324,7 @@ impl Reconciler {
             adopted_sessions: HashMap::new(),
             closing: HashMap::new(),
             ending: HashMap::new(),
+            ended: HashMap::new(),
             closed_in_flight: HashMap::new(),
             mismatch_since: HashMap::new(),
             transfer_cooldown: HashMap::new(),
@@ -361,6 +389,7 @@ impl Reconciler {
                 self.restoring = true;
                 self.closing.clear();
                 self.ending.clear();
+                self.ended.clear();
                 self.mismatch_since.clear();
                 self.transfer_cooldown.clear();
             }
@@ -387,6 +416,8 @@ impl Reconciler {
     fn on_rex_event(&mut self, event: RexEvent, now: Instant) {
         match event {
             RexEvent::Up(block) => {
+                // Back, as an undone destroy brings it.
+                self.ended.retain(|_, e| e.session_id != block.session_id);
                 self.first_seen.entry(block.block_id.clone()).or_insert(now);
                 self.rex_blocks.insert(block.block_id.clone(), block);
             }
@@ -450,6 +481,34 @@ impl Reconciler {
                     self.synced_window_labels.insert(window_id, label);
                 } else {
                     self.synced_window_labels.remove(&window_id);
+                }
+            }
+            RexEvent::SessionEnded { session_id } => {
+                // One `space-rex` destroyed itself, for a closed space, has no
+                // space by now.
+                let linked = self
+                    .spaces
+                    .keys()
+                    .find(|id| self.space_rex_session(id) == Some(session_id.as_str()))
+                    .cloned();
+                if let Some(space_id) = linked
+                    && self.close_enabled
+                    && !self.restoring
+                {
+                    let blocks = self
+                        .rex_blocks
+                        .values()
+                        .filter(|b| b.session_id == session_id)
+                        .map(|b| b.block_id.clone())
+                        .collect();
+                    self.ended.insert(
+                        space_id,
+                        EndedSession {
+                            session_id,
+                            blocks,
+                            until: now + ENDED_SETTLE,
+                        },
+                    );
                 }
             }
             RexEvent::Ready => {
@@ -894,7 +953,41 @@ impl Reconciler {
             }
         }
 
-        // 6. Inbound silent adoption (Rex -> Spaces).
+        // 6. Spaces whose Rex session was destroyed in Rex (Rex -> Spaces),
+        //    once its windows have closed: one left empty closes, one with
+        //    other windows lets go of the session.
+        let ended: Vec<String> = self.ended.keys().cloned().collect();
+        for space_id in ended {
+            let Some(space) = self.spaces.get(&space_id) else {
+                self.ended.remove(&space_id);
+                continue;
+            };
+            let entry = &self.ended[&space_id];
+            let closing = space.windows.iter().any(|w| {
+                w.session
+                    .as_ref()
+                    .is_some_and(|s| s.provider == "rex" && entry.blocks.contains(&s.token))
+            });
+            if closing && now < entry.until {
+                continue;
+            }
+            if !desktop_healthy {
+                self.ended.clear();
+                break;
+            }
+            let empty = space.windows.is_empty();
+            let entry = self.ended.remove(&space_id).expect("listed");
+            self.meta_pushed.remove(&space_id);
+            self.adopted_sessions
+                .retain(|sid, _| *sid != entry.session_id);
+            actions.push(if empty {
+                Action::CloseSpace { space_id }
+            } else {
+                Action::UnlinkSpace { space_id }
+            });
+        }
+
+        // 7. Inbound silent adoption (Rex -> Spaces).
         //    By default, adopt only into spaces already linked via `rex.session`;
         //    creating new spaces for unlinked sessions is opt-in (`--adopt-new-spaces`).
         if self.adopt_enabled && desktop_healthy {
@@ -1062,6 +1155,7 @@ impl Reconciler {
         self.closing
             .values()
             .chain(self.ending.values())
+            .chain(self.ended.values().map(|e| &e.until))
             .copied()
             .chain(
                 self.mismatch_since
@@ -1417,6 +1511,18 @@ fn execute_action(
                     "space-rex: failed to close {block_id}: {:#}",
                     anyhow::Error::from(err)
                 );
+            }
+            false
+        }
+        Action::CloseSpace { space_id } => {
+            if let Err(err) = spaces::close_space(&space_id) {
+                eprintln!("space-rex: failed to close {space_id}: {err:#}");
+            }
+            false
+        }
+        Action::UnlinkSpace { space_id } => {
+            if let Err(err) = spaces::remove_meta(&space_id, REX_SESSION_META_KEY) {
+                eprintln!("space-rex: failed to unlink {space_id}: {err:#}");
             }
             false
         }
@@ -2243,6 +2349,140 @@ mod tests {
                 .any(|a| matches!(a, Action::DestroySession { .. })),
             "{actions:?}"
         );
+    }
+
+    /// A reconciler with space `s1` linked to session `r1`, holding its block
+    /// `b1` in window `0x1`.
+    fn draft_space(t0: Instant) -> Reconciler {
+        let mut rec = Reconciler::new(true, false, true, Duration::from_millis(150));
+        rec.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![
+                    space_with("home", "home", None, &[]),
+                    space_with("s1", "draft", Some("session:r1"), &[("0x1", "block:b1")]),
+                ],
+            },
+            t0,
+        );
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:r1",
+                Some("win:1"),
+                Some("draft"),
+            )),
+            t0,
+        );
+        rec.on_rex_event(RexEvent::Ready, t0);
+        assert!(rec.plan(t0, &HashSet::new(), true).is_empty());
+        rec
+    }
+
+    /// Rex destroying session `r1`, as `watch_sessions` reports it.
+    fn destroy_r1(rec: &mut Reconciler, now: Instant) {
+        rec.on_rex_event(
+            RexEvent::SessionEnded {
+                session_id: "session:r1".into(),
+            },
+            now,
+        );
+        rec.on_rex_event(
+            RexEvent::Down {
+                session_id: "session:r1".into(),
+                block_id: "block:b1".into(),
+            },
+            now,
+        );
+    }
+
+    #[test]
+    fn a_session_destroyed_in_rex_closes_its_space_once_its_windows_have() {
+        let live = HashSet::new();
+        let t0 = Instant::now();
+        let mut rec = draft_space(t0);
+        destroy_r1(&mut rec, t0);
+        // Its window is still closing.
+        assert!(rec.plan(t0, &live, true).is_empty());
+
+        let gone = t0 + Duration::from_millis(100);
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space: space_with("s1", "draft", Some("session:r1"), &[]),
+                changed: vec!["windows".into()],
+            },
+            gone,
+        );
+        assert_eq!(
+            rec.plan(gone, &live, true),
+            vec![Action::CloseSpace {
+                space_id: "s1".into()
+            }]
+        );
+        assert!(rec.plan(gone + ENDED_SETTLE, &live, true).is_empty());
+    }
+
+    #[test]
+    fn a_session_destroyed_in_rex_lets_go_of_a_space_with_other_windows() {
+        let live = HashSet::new();
+        let t0 = Instant::now();
+        let mut rec = draft_space(t0);
+        destroy_r1(&mut rec, t0);
+
+        let mut space = space_with("s1", "draft", Some("session:r1"), &[]);
+        space.windows.push(WindowInfo {
+            address: "0x2".into(),
+            tab: None,
+            class: "chromium".into(),
+            session: None,
+            terminal: None,
+        });
+        let gone = t0 + Duration::from_millis(100);
+        rec.on_space_event(
+            SpaceEvent::SpaceChanged {
+                space,
+                changed: vec!["windows".into()],
+            },
+            gone,
+        );
+        assert_eq!(
+            rec.plan(gone, &live, true),
+            vec![Action::UnlinkSpace {
+                space_id: "s1".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_session_destroyed_for_a_closed_space_or_undone_closes_nothing() {
+        let live = HashSet::new();
+        let t0 = Instant::now();
+
+        // `space-rex` destroying it, as its space was closed.
+        let mut rec = draft_space(t0);
+        rec.on_space_event(SpaceEvent::SpaceRemoved { id: "s1".into() }, t0);
+        destroy_r1(&mut rec, t0);
+        let actions = rec.plan(t0 + ENDED_SETTLE, &live, true);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::CloseSpace { .. } | Action::UnlinkSpace { .. })),
+            "{actions:?}"
+        );
+
+        // Destroyed and brought back before its window closed.
+        let mut rec = draft_space(t0);
+        destroy_r1(&mut rec, t0);
+        rec.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:r1",
+                Some("win:1"),
+                Some("draft"),
+            )),
+            t0 + Duration::from_millis(50),
+        );
+        assert!(rec.plan(t0 + ENDED_SETTLE, &live, true).is_empty());
     }
 
     #[test]

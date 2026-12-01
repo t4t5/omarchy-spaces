@@ -41,6 +41,11 @@ pub enum RexEvent {
         session_id: String,
         block_id: String,
     },
+    /// A session was destroyed, by any client. Comes before the `Down` of
+    /// each of its blocks.
+    SessionEnded {
+        session_id: String,
+    },
     SessionLabelChanged {
         session_id: String,
         label: Option<String>,
@@ -373,6 +378,9 @@ fn handle_watch_event(
             )?;
         }
         Event::SessionDestroyed { session_id } => {
+            emit(RexEvent::SessionEnded {
+                session_id: session_id.clone(),
+            })?;
             if let Some((_, blocks)) = tracked.remove(&session_id) {
                 for block_id in blocks {
                     emit(RexEvent::Down {
