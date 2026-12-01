@@ -212,7 +212,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
             .block_program_status(&session_id, &block_id)
             .map(|records| osc_7501_from_snapshot(&records))
             .unwrap_or_default();
-        hooks.on_block_state(&tracker.state());
+        hooks.on_block_state(&tracker.state);
 
         if is_tty {
             let (cols, rows) = get_winsize();
@@ -293,7 +293,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
             }
         }
         if state_dirty {
-            hooks.on_block_state(&tracker.state());
+            hooks.on_block_state(&tracker.state);
         }
 
         if outcome.is_none() {
@@ -406,8 +406,8 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     ctrl.find_block_session(&block_id, Some(&session_id))
                 {
                     session_id = new_session_id;
-                    tracker.session_id = session_id.clone();
-                    hooks.on_block_state(&tracker.state());
+                    tracker.state.session_id = session_id.clone();
+                    hooks.on_block_state(&tracker.state);
                     continue 'reconnect;
                 }
                 if matches!(outcome, Some(LoopOutcome::BlockClosed)) {
@@ -559,8 +559,8 @@ fn reconnect_loop(
                     next_ctrl.find_block_session(block_id, Some(session_id))
                 {
                     *session_id = new_session_id;
-                    tracker.session_id = session_id.clone();
-                    hooks.on_block_state(&tracker.state());
+                    tracker.state.session_id = session_id.clone();
+                    hooks.on_block_state(&tracker.state);
                     return ReconnectResult::Connected(Box::new(next_ctrl));
                 }
                 next_ctrl.close();
@@ -571,8 +571,8 @@ fn reconnect_loop(
                     next_ctrl.find_block_session(block_id, Some(session_id))
                 {
                     *session_id = new_session_id;
-                    tracker.session_id = session_id.clone();
-                    hooks.on_block_state(&tracker.state());
+                    tracker.state.session_id = session_id.clone();
+                    hooks.on_block_state(&tracker.state);
                     return ReconnectResult::Connected(Box::new(next_ctrl));
                 }
                 let gone = next_ctrl
@@ -732,7 +732,7 @@ fn handle_event(
         let _ = write_all_fd(io::stdout(), &outcome.osc_7501);
     }
     if outcome.changed {
-        hooks.on_block_state(&tracker.state());
+        hooks.on_block_state(&tracker.state);
     }
     outcome.exit
 }
@@ -853,13 +853,8 @@ fn is_known_shell_path(path: &str, known_shells: &[String]) -> bool {
 }
 
 struct BlockTracker {
-    session_id: String,
-    block_id: String,
+    state: BlockState,
     known_shells: Vec<String>,
-    child_pid: Option<u32>,
-    foreground_pid: Option<u32>,
-    folder: Option<String>,
-    program: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -872,66 +867,47 @@ struct EventOutcome {
 impl BlockTracker {
     fn new(session_id: &str, block_id: &str, etc_shells: &str) -> Self {
         Self {
-            session_id: session_id.to_string(),
-            block_id: block_id.to_string(),
+            state: BlockState {
+                session_id: session_id.to_string(),
+                block_id: block_id.to_string(),
+                child_pid: None,
+                foreground_pid: None,
+                folder: None,
+                program: None,
+            },
             known_shells: parse_etc_shells(etc_shells),
-            child_pid: None,
-            foreground_pid: None,
-            folder: None,
-            program: None,
         }
-    }
-
-    fn state(&self) -> BlockState {
-        BlockState {
-            session_id: self.session_id.clone(),
-            block_id: self.block_id.clone(),
-            child_pid: self.child_pid,
-            foreground_pid: self.foreground_pid,
-            folder: self.folder.clone(),
-            program: self.program.clone(),
-        }
-    }
-
-    /// What [`BlockState`] reports, to tell whether an update changed it.
-    fn snapshot(&self) -> (Option<u32>, Option<u32>, Option<String>, Option<String>) {
-        (
-            self.child_pid,
-            self.foreground_pid,
-            self.folder.clone(),
-            self.program.clone(),
-        )
     }
 
     fn apply_process(&mut self, process: &BlockProcess) -> bool {
-        let before = self.snapshot();
+        let before = self.state.clone();
         if let Some(child) = &process.child {
             if let Some(pid) = child.pid {
-                self.child_pid = Some(pid);
+                self.state.child_pid = Some(pid);
             }
             if let Some(cwd) = child.cwd.as_deref().filter(|c| !c.is_empty()) {
-                self.folder = Some(cwd.to_string());
+                self.state.folder = Some(cwd.to_string());
             }
         }
         if let Some(fg) = &process.foreground {
             self.apply_foreground(fg);
         }
-        before != self.snapshot()
+        before != self.state
     }
 
     fn apply_foreground(&mut self, fg: &ProcessInfo) {
-        self.foreground_pid = fg.pid;
-        if self.folder.is_none()
+        self.state.foreground_pid = fg.pid;
+        if self.state.folder.is_none()
             && let Some(cwd) = fg.cwd.as_deref().filter(|c| !c.is_empty())
         {
-            self.folder = Some(cwd.to_string());
+            self.state.folder = Some(cwd.to_string());
         }
         let path_is_shell = fg
             .path
             .as_deref()
             .is_some_and(|p| is_known_shell_path(p, &self.known_shells));
-        let is_prompt = (fg.pid.is_some() && fg.pid == self.child_pid) || path_is_shell;
-        self.program = if is_prompt {
+        let is_prompt = (fg.pid.is_some() && fg.pid == self.state.child_pid) || path_is_shell;
+        self.state.program = if is_prompt {
             None
         } else {
             fg.name
@@ -944,10 +920,10 @@ impl BlockTracker {
 
     fn apply_pwd(&mut self, pwd: &Path) -> bool {
         let pwd = pwd.to_string_lossy();
-        if self.folder.as_deref() == Some(&*pwd) {
+        if self.state.folder.as_deref() == Some(&*pwd) {
             return false;
         }
-        self.folder = Some(pwd.into_owned());
+        self.state.folder = Some(pwd.into_owned());
         true
     }
 
@@ -955,7 +931,7 @@ impl BlockTracker {
         let mut outcome = EventOutcome::default();
         let (session_id, event) = match event {
             Event::SessionDestroyed { session_id } => {
-                if *session_id == self.session_id {
+                if *session_id == self.state.session_id {
                     outcome.exit = Some(BlockExit::SessionDestroyed);
                 }
                 return outcome;
@@ -963,38 +939,40 @@ impl BlockTracker {
             Event::Session { session_id, event } => (session_id, event),
             _ => return outcome,
         };
-        if *session_id != self.session_id {
+        if *session_id != self.state.session_id {
             return outcome;
         }
         match event {
             SessionEvent::Destroyed => {
                 outcome.exit = Some(BlockExit::SessionDestroyed);
             }
-            SessionEvent::BlockClosed { block_id } if *block_id == self.block_id => {
+            SessionEvent::BlockClosed { block_id } if *block_id == self.state.block_id => {
                 outcome.exit = Some(BlockExit::BlockClosed);
             }
-            SessionEvent::Block { block_id, event } if *block_id == self.block_id => match event {
-                BlockEvent::ChildExited => {
-                    outcome.exit = Some(BlockExit::ChildExited);
-                }
-                BlockEvent::PwdChanged(pwd) => {
-                    outcome.changed = self.apply_pwd(pwd);
-                }
-                BlockEvent::ProcessChanged(process) => {
-                    outcome.changed = self.apply_process(process);
-                }
-                BlockEvent::ProgramStatusChanged(record) => {
-                    if let Some(state) = &record.state {
-                        append_osc_7501(&mut outcome.osc_7501, state, &record.id);
+            SessionEvent::Block { block_id, event } if *block_id == self.state.block_id => {
+                match event {
+                    BlockEvent::ChildExited => {
+                        outcome.exit = Some(BlockExit::ChildExited);
                     }
-                }
-                BlockEvent::ProgramStatusRemoved { ids } => {
-                    for id in ids {
-                        append_osc_7501(&mut outcome.osc_7501, "clear", id);
+                    BlockEvent::PwdChanged(pwd) => {
+                        outcome.changed = self.apply_pwd(pwd);
                     }
+                    BlockEvent::ProcessChanged(process) => {
+                        outcome.changed = self.apply_process(process);
+                    }
+                    BlockEvent::ProgramStatusChanged(record) => {
+                        if let Some(state) = &record.state {
+                            append_osc_7501(&mut outcome.osc_7501, state, &record.id);
+                        }
+                    }
+                    BlockEvent::ProgramStatusRemoved { ids } => {
+                        for id in ids {
+                            append_osc_7501(&mut outcome.osc_7501, "clear", id);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             _ => {}
         }
         outcome
@@ -1032,7 +1010,7 @@ mod tests {
             child: Some(zsh.clone()),
             foreground: Some(zsh),
         });
-        let s = t.state();
+        let s = &t.state;
         assert_eq!(s.session_id, "session:s1");
         assert_eq!(s.block_id, "block:b1");
         assert_eq!(s.child_pid, Some(100));
@@ -1044,12 +1022,12 @@ mod tests {
             foreground: Some(process(200, "claude", "/usr/bin/claude", "/p/app/src")),
         })));
         assert!(out.changed && out.exit.is_none());
-        assert_eq!(t.program.as_deref(), Some("claude"));
-        assert_eq!(t.folder.as_deref(), Some("/p/app/src"));
+        assert_eq!(t.state.program.as_deref(), Some("claude"));
+        assert_eq!(t.state.folder.as_deref(), Some("/p/app/src"));
 
         let out = t.apply_event(&in_block(BlockEvent::PwdChanged("/p/other".into())));
         assert!(out.changed);
-        assert_eq!(t.folder.as_deref(), Some("/p/other"));
+        assert_eq!(t.state.folder.as_deref(), Some("/p/other"));
 
         let out = t.apply_event(&in_block(BlockEvent::ProgramStatusChanged(
             ProgramStatusRecord {
