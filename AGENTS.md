@@ -17,6 +17,18 @@ A space is a visual group of windows, not a mirror of a session server, a multip
 - Each system owns its own lifecycle. Spaces manages desktop windows, tabs and layouts; companions and remote servers own remote sessions, paths, reconnection and close behavior. A window can report what it is and how to reopen it (`restore`) without Spaces knowing what runs behind it.
 - When a companion workflow is missing something, add the smallest general primitive on windows, spaces or events rather than teaching Spaces to supervise external processes or mirror remote state.
 
+## Reusable crates and workspace boundaries
+
+When building a protocol parser, wire client, terminal utility or state machine that isn't specific to Hyprland or Omarchy Spaces, prefer reusing or publishing a small standalone crate over burying it in `src/`.
+
+- **Check existing crates first.** Before writing a new library or protocol implementation, check crates.io and GitHub. Prefer an existing crate when it fits our scope and dependency budget; build our own only when nothing exists, the spec coverage is incomplete, or existing options pull in a heavy runtime we don't need.
+- **Respect the three workspace layers:**
+  - `crates/` holds standalone, Spaces-agnostic libraries and CLIs (`osc7501`, `osc7577`, `rex-client`, `rex-attach`) that could live in their own repo or on crates.io.
+  - `sessions/` holds the Spaces companion SDK (`space-session`) and Spaces-specific companions (`space-rex`) that bridge external systems to Spaces' public primitives.
+  - `src/`, `omarchy/` and `hypr/` hold Omarchy Spaces itself.
+- **Keep `crates/` cleanly extractable.** Nothing in `crates/` may depend on `omarchy-spaces`, `space-session`, Hyprland or Omarchy, or assume Linux when the logic is portable. Push OS- or desktop-specific glue (like `/proc` inspection or window reporting) to the caller via a small trait or hook (`ProcessInspector`, `AttachHooks`). Keep dependencies minimal—protocol crates should aim for zero dependencies—and give every crate its own `README.md` and `LICENSE`.
+- **Don't extract prematurely.** Only promote something to `crates/` when it has a clear, self-contained boundary another project on another OS or window manager could actually use. Internal helpers stay in `src/` or `sessions/`.
+
 ## Checking visual changes
 
 After changing anything you can see (the QML in `omarchy/`), check it on screen before calling it done:
