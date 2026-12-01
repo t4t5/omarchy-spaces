@@ -20,6 +20,7 @@ required-features = ["cli"]
 anyhow = "1.0.105"
 clap = { version = "4.6.9", features = ["derive"], optional = true }
 libc = "0.2"
+osc7501 = { path = "../osc7501" }
 osc7577 = { path = "../osc7577" }
 rex-client = { path = "../rex-client" }
 serde_json = "1.0.154"

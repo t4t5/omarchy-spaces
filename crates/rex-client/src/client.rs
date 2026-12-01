@@ -1,16 +1,19 @@
-//! Rex control protocol (`rex.control.v1`, revision 23), socket discovery,
-//! and session/window/block operations.
+//! Rex control protocol (`rex.control.v1`, revision 23+) and session, window,
+//! and block operations.
 
 use std::collections::{HashMap, HashSet};
-use std::env;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::ws::UnixWebSocket;
+use crate::endpoint::{Endpoint, percent_decode};
+use crate::types::{
+    ApiError, BlockProcess, LiveBlock, ProgramStatusRecord, RexEvent, RexSession,
+    ShellBlockOptions, ViewBlock, Welcome,
+};
+use crate::ws::WebSocket;
 
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
@@ -18,63 +21,12 @@ pub const SHELL_FLAVOR: &str = "com.superlogical.terminal.shell";
 /// revision 23; `api_min_revision` stays 0 for older Rex servers).
 pub const REX_API_REVISION: u32 = 23;
 
-/// Summary of one Rex session from `session.list`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RexSession {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-}
-
-/// Summary of one live shell block inside a Rex session view.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ViewBlock {
-    pub block_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub window_label: Option<String>,
-}
-
-/// One live shell block announced by [`watch_sessions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveBlock {
-    pub block_id: String,
-    pub session_id: String,
-    pub session_label: Option<String>,
-    pub window_id: Option<String>,
-    pub window_label: Option<String>,
-    pub dir: Option<PathBuf>,
-}
-
-/// Events produced by [`watch_sessions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RexEvent {
-    Up(LiveBlock),
-    Down {
-        session_id: String,
-        block_id: String,
-    },
-    SessionLabelChanged {
-        session_id: String,
-        label: Option<String>,
-    },
-    /// A Rex window (a tab in the Rex apps) was relabeled. `label` is `None`
-    /// when Rex fell back to its default `Window <id>` label.
-    WindowLabelChanged {
-        session_id: String,
-        window_id: String,
-        label: Option<String>,
-    },
-    Ready,
-}
-
 /// Result of resolving an attach target against Rex. Distinguishes "block is
 /// genuinely gone" from "server can't be reached right now" so `attach` can
 /// exit immediately on gone panes while staying open to reconnect when offline.
 pub enum AttachLookup {
     Found {
-        ctrl: RexControl,
+        ctrl: Box<RexControl>,
         session_id: String,
         block_id: String,
     },
@@ -82,123 +34,83 @@ pub enum AttachLookup {
     Unreachable(anyhow::Error),
 }
 
-/// Options for launching a `com.superlogical.terminal.shell` block.
-#[derive(Debug, Clone, Default)]
-pub struct ShellBlockOptions<'a> {
-    pub cwd: Option<&'a Path>,
-    pub command: &'a [String],
-    pub interactive: bool,
-    pub env: &'a [(&'a str, &'a str)],
-}
-
-/// Discovers the local Rex server Unix socket.
-///
-/// Lookup order:
-/// 1. Explicit `--socket <path>`
-/// 2. `REX_SERVER` (absolute path or `unix:///path`)
-/// 3. `$REX_RUNTIME_DIR/server.sock`
-/// 4. First existing path among `$XDG_RUNTIME_DIR/rex/server.sock`,
-///    `/run/user/<uid>/rex/server.sock`, `$XDG_STATE_HOME/rex/run/server.sock`,
-///    `/run/rex/server.sock`
-/// 5. Default fallback `$XDG_RUNTIME_DIR/rex/server.sock`
-pub fn discover_socket(explicit: Option<&Path>) -> PathBuf {
-    if let Some(path) = explicit {
-        return path.to_path_buf();
-    }
-    if let Some(raw) = env::var("REX_SERVER").ok().filter(|s| !s.is_empty())
-        && let Some(path) = parse_socket_address(&raw)
-    {
-        return path;
-    }
-    if let Some(dir) = env::var_os("REX_RUNTIME_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir).join("server.sock");
-    }
-
-    let primary = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join("rex/server.sock");
-    if primary.exists() {
-        return primary;
-    }
-
-    let uid = unsafe { libc::geteuid() };
-    let mut candidates = vec![PathBuf::from(format!("/run/user/{uid}/rex/server.sock"))];
-    if let Some(state) = env::var_os("XDG_STATE_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|h| PathBuf::from(h).join(".local/state"))
-        })
-    {
-        candidates.push(state.join("rex/run/server.sock"));
-    }
-    candidates.push(PathBuf::from("/run/rex/server.sock"));
-
-    candidates
-        .into_iter()
-        .find(|p| p.exists())
-        .unwrap_or(primary)
-}
-
-pub fn parse_socket_address(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('/') {
-        return Some(PathBuf::from(trimmed));
-    }
-    if let Some(rest) = trimmed.strip_prefix("unix://") {
-        let decoded = percent_decode(rest);
-        if decoded.starts_with('/') {
-            return Some(PathBuf::from(decoded));
-        }
-    }
-    None
-}
-
 pub struct RexControl {
-    pub ws: UnixWebSocket,
+    pub ws: WebSocket,
+    welcome: Welcome,
     next_id: u64,
     pending_events: Vec<Value>,
 }
 
 impl RexControl {
-    pub fn connect(socket: &Path, timeout: Option<Duration>) -> Result<Self> {
-        Self::connect_named(socket, "rex-client", timeout)
+    pub fn connect(endpoint: &Endpoint, timeout: Option<Duration>) -> Result<Self> {
+        Self::connect_named(endpoint, "rex-client", None, timeout)
     }
 
     pub fn connect_named(
-        socket: &Path,
+        endpoint: &Endpoint,
         client_name: &str,
+        reconnect_token: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        let mut ws = UnixWebSocket::connect(socket, "/api/control", "rex.control.v1", timeout)
-            .with_context(|| format!("can't connect to Rex server at {}", socket.display()))?;
-        ws.send_text(
-            &json!({
-                "type": "hello",
-                "protocol_version": 1,
-                "api_revision": REX_API_REVISION,
-                "api_min_revision": 0,
-                "client": { "kind": "app", "name": client_name },
-            })
-            .to_string(),
-        )?;
+        let mut ws = WebSocket::connect(endpoint, "/api/control", "rex.control.v1", timeout)
+            .with_context(|| format!("can't connect to Rex server at {endpoint}"))?;
+        let mut hello = json!({
+            "type": "hello",
+            "protocol_version": 1,
+            "api_revision": REX_API_REVISION,
+            "api_min_revision": 0,
+            "client": { "kind": "app", "name": client_name },
+        });
+        if let Some(tok) = reconnect_token.filter(|t| !t.is_empty()) {
+            hello["reconnect_token"] = json!(tok);
+        }
+        ws.send_text(&hello.to_string())?;
         let (op, data) = ws.recv_frame().context("reading Rex control welcome")?;
         if op != 0x1 {
             bail!("unexpected Rex control handshake frame (op={op})");
         }
-        let welcome: Value = serde_json::from_slice(&data).context("invalid Rex welcome JSON")?;
-        if welcome.get("type").and_then(Value::as_str) != Some("welcome") {
-            bail!("Rex control handshake failed: {welcome}");
+        let raw: Value = serde_json::from_slice(&data).context("invalid Rex welcome JSON")?;
+        if raw.get("type").and_then(Value::as_str) != Some("welcome") {
+            bail!("Rex control handshake failed: {raw}");
         }
+        let welcome = Welcome {
+            protocol: raw
+                .get("protocol")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            api_revision: raw
+                .get("api_revision")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0),
+            client_id: raw
+                .get("client")
+                .and_then(|c| c.get("id"))
+                .and_then(Value::as_str)
+                .map(String::from),
+            reconnect_token: raw
+                .get("client")
+                .and_then(|c| c.get("reconnect_token"))
+                .and_then(Value::as_str)
+                .map(String::from),
+            resumed: raw
+                .get("client")
+                .and_then(|c| c.get("resumed"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
         Ok(Self {
             ws,
+            welcome,
             next_id: 0,
             pending_events: Vec::new(),
         })
+    }
+
+    /// Server handshake metadata from `welcome`.
+    pub fn welcome(&self) -> &Welcome {
+        &self.welcome
     }
 
     pub fn call(&mut self, method: &str, payload: Value) -> Result<Value> {
@@ -223,12 +135,28 @@ impl RexControl {
             match frame.get("type").and_then(Value::as_str) {
                 Some("response") if frame.get("id").and_then(Value::as_str) == Some(&req_id) => {
                     if let Some(err) = frame.get("error").filter(|e| !e.is_null()) {
-                        let msg = err
+                        let code = err
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .unwrap_or("error")
+                            .to_string();
+                        let status = err
+                            .get("status")
+                            .and_then(Value::as_u64)
+                            .and_then(|s| u16::try_from(s).ok())
+                            .unwrap_or(0);
+                        let message = err
                             .get("message")
                             .and_then(Value::as_str)
                             .map(String::from)
                             .unwrap_or_else(|| err.to_string());
-                        bail!("Rex {method} failed: {msg}");
+                        return Err(ApiError {
+                            method: method.to_string(),
+                            code,
+                            status,
+                            message,
+                        }
+                        .into());
                     }
                     return Ok(frame.get("payload").cloned().unwrap_or_else(|| json!({})));
                 }
@@ -279,16 +207,96 @@ impl RexControl {
         Ok(())
     }
 
+    /// Lists all live sessions (`session.list`).
+    pub fn list_sessions(&mut self) -> Result<Vec<RexSession>> {
+        let resp = self.call("session.list", json!({}))?;
+        Ok(parse_session_list(&resp))
+    }
+
+    /// Reads the process snapshot of a terminal block (`process`).
+    pub fn block_process(&mut self, session_id: &str, block_id: &str) -> Result<BlockProcess> {
+        let resp = self.block_method(session_id, block_id, "process", json!({}))?;
+        Ok(serde_json::from_value(resp)?)
+    }
+
+    /// Reads the working directory of a terminal block (`pwd`).
+    pub fn block_pwd(&mut self, session_id: &str, block_id: &str) -> Result<Option<PathBuf>> {
+        let resp = self.block_method(session_id, block_id, "pwd", json!({}))?;
+        Ok(resp
+            .get("pwd")
+            .and_then(Value::as_str)
+            .and_then(parse_file_uri)
+            .map(PathBuf::from))
+    }
+
+    /// Reads the active OSC 7501 status records of a terminal block (`program_status`).
+    pub fn block_program_status(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+    ) -> Result<Vec<ProgramStatusRecord>> {
+        let resp = self.block_method(session_id, block_id, "program_status", json!({}))?;
+        let Some(arr) = resp.get("records").and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        Ok(arr
+            .iter()
+            .filter_map(|v| serde_json::from_value(v.clone()).ok())
+            .collect())
+    }
+
+    /// Captures the current terminal screen as VT escape sequences (`format: "vt"`).
+    pub fn block_format_vt(&mut self, session_id: &str, block_id: &str) -> Result<String> {
+        let resp = self.block_method(
+            session_id,
+            block_id,
+            "format",
+            json!({
+                "format": "vt",
+                "extra_cursor": true,
+                "extra_modes": true,
+                "extra_style": true,
+            }),
+        )?;
+        Ok(resp
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string())
+    }
+
+    /// Resizes a terminal block (`resize`).
+    pub fn block_resize(
+        &mut self,
+        session_id: &str,
+        block_id: &str,
+        columns: u16,
+        rows: u16,
+    ) -> Result<()> {
+        let _ = self.block_method(
+            session_id,
+            block_id,
+            "resize",
+            json!({ "columns": columns, "rows": rows }),
+        )?;
+        Ok(())
+    }
+
+    /// Writes UTF-8 input into a terminal block (`write`).
+    pub fn block_write(&mut self, session_id: &str, block_id: &str, data: &str) -> Result<()> {
+        let _ = self.block_method(session_id, block_id, "write", json!({ "data": data }))?;
+        Ok(())
+    }
+
     pub fn take_events(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.pending_events)
     }
 }
 
 /// Lists all sessions along with their live shell blocks.
-pub fn list_sessions_with_blocks(socket: &Path) -> Result<Vec<(RexSession, Vec<ViewBlock>)>> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
-    let resp = ctrl.call("session.list", json!({}))?;
-    let sessions = parse_session_list(&resp);
+pub fn list_sessions_with_blocks(endpoint: &Endpoint) -> Result<Vec<(RexSession, Vec<ViewBlock>)>> {
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
+    let sessions = ctrl.list_sessions()?;
     let mut out = Vec::with_capacity(sessions.len());
     for session in sessions {
         let blocks = fetch_session_blocks(&mut ctrl, &session.id, false);
@@ -302,11 +310,11 @@ pub fn list_sessions_with_blocks(socket: &Path) -> Result<Vec<(RexSession, Vec<V
 /// for a `block:...` target, attaches to that session directly without listing
 /// every session first.
 pub fn connect_for_attach(
-    socket: &Path,
+    endpoint: &Endpoint,
     target: Option<&str>,
     session_hint: Option<&str>,
 ) -> AttachLookup {
-    let mut ctrl = match RexControl::connect(socket, Some(CONTROL_TIMEOUT)) {
+    let mut ctrl = match RexControl::connect(endpoint, Some(CONTROL_TIMEOUT)) {
         Ok(ctrl) => ctrl,
         Err(err) => return AttachLookup::Unreachable(err),
     };
@@ -318,7 +326,7 @@ pub fn connect_for_attach(
         && view_contains_block(&view, tok)
     {
         return AttachLookup::Found {
-            ctrl,
+            ctrl: Box::new(ctrl),
             session_id: hint.to_string(),
             block_id: tok.to_string(),
         };
@@ -338,7 +346,7 @@ pub fn connect_for_attach(
                 && view_contains_block(&view, tok)
             {
                 return AttachLookup::Found {
-                    ctrl,
+                    ctrl: Box::new(ctrl),
                     session_id: session.id.clone(),
                     block_id: tok.to_string(),
                 };
@@ -354,7 +362,7 @@ pub fn connect_for_attach(
     match ctrl.call("session.attach", json!({ "session_id": session_id })) {
         Ok(view) => match first_block(&view) {
             Some(block_id) => AttachLookup::Found {
-                ctrl,
+                ctrl: Box::new(ctrl),
                 session_id,
                 block_id,
             },
@@ -402,11 +410,11 @@ fn resolve_session_from_list(
 /// Creates a new Rex session with one shell window and returns
 /// `(session_id, block_id)`.
 pub fn create_session(
-    socket: &Path,
+    endpoint: &Endpoint,
     label: Option<&str>,
     shell: &ShellBlockOptions<'_>,
 ) -> Result<(String, String)> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let options = build_shell_options(shell);
     let mut payload = Map::new();
     if let Some(label) = label.filter(|l| !l.is_empty()) {
@@ -442,12 +450,12 @@ pub fn create_session(
 /// Opens a new window/block inside an existing Rex session and returns its
 /// `block_id`.
 pub fn new_window(
-    socket: &Path,
+    endpoint: &Endpoint,
     session_id: &str,
     window_label: Option<&str>,
     shell: &ShellBlockOptions<'_>,
 ) -> Result<String> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
     let options = build_shell_options(shell);
     let mut payload = Map::new();
@@ -476,12 +484,12 @@ pub fn new_window(
 /// Opens a new split beside `anchor_id` in an existing Rex session/window and
 /// returns its `block_id`.
 pub fn new_split(
-    socket: &Path,
+    endpoint: &Endpoint,
     session_id: &str,
     anchor_id: &str,
     shell: &ShellBlockOptions<'_>,
 ) -> Result<String> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
     let options = build_shell_options(shell);
     let resp = ctrl.call(
@@ -509,8 +517,8 @@ pub fn new_split(
 }
 
 /// Sets or clears a Rex session's display label.
-pub fn set_session_label(socket: &Path, session_id: &str, label: Option<&str>) -> Result<()> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+pub fn set_session_label(endpoint: &Endpoint, session_id: &str, label: Option<&str>) -> Result<()> {
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
     let _ = ctrl.call(
         "session.set_label",
@@ -524,12 +532,12 @@ pub fn set_session_label(socket: &Path, session_id: &str, label: Option<&str>) -
 
 /// Sets a Rex window's label, which the Rex apps show as its tab name.
 pub fn set_window_label(
-    socket: &Path,
+    endpoint: &Endpoint,
     session_id: &str,
     window_id: &str,
     label: &str,
 ) -> Result<()> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
     let _ = ctrl.call(
         "session.set_window_label",
@@ -544,8 +552,8 @@ pub fn set_window_label(
 
 /// Closes one Rex block and destroys its session if no other blocks remain.
 /// Idempotent when the session or block is already gone.
-pub fn close_block(socket: &Path, session_hint: Option<&str>, block_id: &str) -> Result<()> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+pub fn close_block(endpoint: &Endpoint, session_hint: Option<&str>, block_id: &str) -> Result<()> {
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let found = match session_hint {
         Some(hint) => match ctrl.call("session.attach", json!({ "session_id": hint })) {
             Ok(view) if view_contains_block(&view, block_id) => Some((hint.to_string(), view)),
@@ -568,20 +576,20 @@ pub fn close_block(socket: &Path, session_hint: Option<&str>, block_id: &str) ->
 /// with `undoable: true` so other Rex clients (such as Rex for iOS) update at
 /// once, while holding the connection open for the rollback grace window so
 /// `client.undo_close` can restore recent closes on logout, shutdown, or
-/// Hyprland crash/restart.
+/// compositor crash/restart.
 ///
 /// When idle (no uncommitted closes), no extra connection is kept open.
 pub struct UndoCloser {
-    socket: PathBuf,
+    endpoint: Endpoint,
     ctrl: Option<RexControl>,
     /// LIFO stack of undoable closes held by `ctrl`.
     stack: Vec<Instant>,
 }
 
 impl UndoCloser {
-    pub fn new(socket: PathBuf) -> Self {
+    pub fn new(endpoint: impl Into<Endpoint>) -> Self {
         Self {
-            socket,
+            endpoint: endpoint.into(),
             ctrl: None,
             stack: Vec::new(),
         }
@@ -625,7 +633,7 @@ impl UndoCloser {
     ) -> Result<()> {
         self.poll_connection();
         if self.ctrl.is_none() {
-            self.ctrl = Some(RexControl::connect(&self.socket, Some(CONTROL_TIMEOUT))?);
+            self.ctrl = Some(RexControl::connect(&self.endpoint, Some(CONTROL_TIMEOUT))?);
         }
         let ctrl = self.ctrl.as_mut().expect("connected");
         let found = match session_hint {
@@ -744,19 +752,19 @@ impl UndoCloser {
 }
 
 fn is_protocol_error(err: &anyhow::Error) -> bool {
-    err.to_string().starts_with("Rex ")
+    err.downcast_ref::<ApiError>().is_some()
 }
 
 /// Transfers the Rex window holding `block_id` into `dest_session_id` (creating
 /// a new Rex session with `dest_label` when `dest_session_id` is `None`).
 /// Returns the destination `session_id`.
 pub fn transfer_block(
-    socket: &Path,
+    endpoint: &Endpoint,
     block_id: &str,
     dest_session_id: Option<&str>,
     dest_label: Option<&str>,
 ) -> Result<Option<String>> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let Some((source_session, source_view)) = find_block_session(&mut ctrl, block_id, None) else {
         return Ok(None);
     };
@@ -814,8 +822,11 @@ pub fn transfer_block(
 
 /// Streams live Rex shell block events (`Up`, `Down`, `SessionLabelChanged`,
 /// `Ready`) over a persistent control WebSocket (`session.attach_all`).
-pub fn watch_sessions(socket: &Path, emit: &mut dyn FnMut(RexEvent) -> Result<()>) -> Result<()> {
-    let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
+pub fn watch_sessions(
+    endpoint: &Endpoint,
+    emit: &mut dyn FnMut(RexEvent) -> Result<()>,
+) -> Result<()> {
+    let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let (initial_sessions, all_attached) =
         match ctrl.call("session.attach_all", json!({ "event_scope": "session" })) {
             Ok(resp) => (parse_session_list(&resp), true),
@@ -1385,40 +1396,14 @@ pub fn parse_file_uri(raw: &str) -> Option<String> {
     Some(percent_decode(path_part))
 }
 
-fn percent_decode(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixListener;
+    use std::path::Path;
     use std::thread;
 
     use super::*;
+    use crate::endpoint::parse_socket_address;
     use crate::ws::test_helpers::*;
 
     #[test]
@@ -1555,25 +1540,26 @@ mod tests {
             }
         });
 
+        let ep = Endpoint::Unix(sock);
         let opts = ShellBlockOptions {
             cwd: Some(Path::new("/tmp")),
             ..Default::default()
         };
-        let (sid, bid) = create_session(&sock, Some("demo"), &opts).unwrap();
+        let (sid, bid) = create_session(&ep, Some("demo"), &opts).unwrap();
         assert_eq!(sid, "session:s1");
         assert_eq!(bid, "block:b1");
 
-        let b2 = new_window(&sock, &sid, Some("tab2"), &opts).unwrap();
+        let b2 = new_window(&ep, &sid, Some("tab2"), &opts).unwrap();
         assert_eq!(b2, "block:b2");
 
-        set_session_label(&sock, &sid, Some("renamed")).unwrap();
+        set_session_label(&ep, &sid, Some("renamed")).unwrap();
         server.join().unwrap();
     }
 
     #[test]
     fn connect_for_attach_distinguishes_not_found_from_unreachable() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("missing.sock");
+        let missing = Endpoint::Unix(dir.path().join("missing.sock"));
         assert!(matches!(
             connect_for_attach(&missing, Some("block:b1"), None),
             AttachLookup::Unreachable(_)
@@ -1602,7 +1588,7 @@ mod tests {
         });
 
         assert!(matches!(
-            connect_for_attach(&sock, Some("block:gone"), None),
+            connect_for_attach(&Endpoint::Unix(sock), Some("block:gone"), None),
             AttachLookup::NotFound(_)
         ));
         server.join().unwrap();

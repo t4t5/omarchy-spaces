@@ -19,7 +19,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::paths;
-use crate::status::{self, Input};
+use crate::status;
+use space_session::osc7501;
 
 /// Escape-framed `ls` command in Kitty's remote-control wire protocol.
 const LS_REQUEST: &[u8] = b"\x1bP@kitty-cmd{\"cmd\":\"ls\",\"version\":[0,50,0]}\x1b\\";
@@ -212,8 +213,13 @@ fn parse_ls(os_windows: &Value) -> Option<Entry> {
 /// JSON field (`[{ "state": "working", ... }, ...]`, or a single object).
 fn pick_word(raw: &Value) -> Option<&'static str> {
     let from_record = |record: &Value| -> Option<&'static str> {
-        let state = record.get("state")?.as_str()?;
-        Input::parse(state).ok()?.word()
+        let state = osc7501::State::parse(record.get("state")?.as_str()?)?;
+        Some(match state {
+            osc7501::State::Idle => "idle",
+            osc7501::State::Working => "working",
+            osc7501::State::Done => "done",
+            osc7501::State::Blocked | osc7501::State::Error => "waiting",
+        })
     };
     match raw {
         Value::Array(records) => records

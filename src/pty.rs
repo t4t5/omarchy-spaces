@@ -13,46 +13,32 @@
 //! stdout) and `OSC 7577` sequences (consumed by this adapter, which owns the
 //! child's `OSC7577_TOKEN`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use space_session::osc7577::{self, Outcome as ResumeOutcome, Report as ResumeReport};
+use space_session::osc7501;
+use space_session::osc7577::{self, ActiveRecord, ProcessInspector, Tracker as ResumeStore};
 use space_session::{
     RawGuard, ReportGuard, Restore, WinchPipe, WindowReport, process_started, write_all_fd,
     write_window_report,
 };
 
 use crate::paths;
-use crate::status::{self, Input, Target};
+use crate::status::{self, Target};
 
 /// Guard environment variable preventing nested `space shell` proxies.
 pub const GUARD_ENV: &str = "SPACES_PTY";
 
-/// Spec response to `OSC 7501 ; ? ST`.
-const QUERY_RESPONSE: &[u8] =
-    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
-
 /// Cap on buffered OSC payload bytes so malformed sequences can't grow forever.
 /// OSC 7577 requires at least 2048 bytes total sequence length.
 const MAX_OSC_LEN: usize = 8192;
-
-/// Cap on simultaneously tracked OSC 7501 child records.
-const MAX_RECORDS: usize = 256;
-
-/// Cap on simultaneously tracked OSC 7577 owner records.
-const MAX_RESUME_RECORDS: usize = 64;
-
-/// How long an OSC 7577 record lingers after its owning process exits before
-/// being cleared (so programs exiting right before the terminal at logout still
-/// stay saved).
-const RESUME_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 /// Poll interval while OSC 7577 records are active, to expire records whose
 /// owners exited without sending `clear=1`.
@@ -371,7 +357,7 @@ fn sync_adapter_report(
     adapter_pid: u32,
     adapter_started: &str,
     local_folder: Option<&str>,
-    preferred: Option<&ResumeRecord>,
+    preferred: Option<&ActiveRecord>,
     report_written: &mut bool,
 ) {
     if local_folder.is_none() && preferred.is_none() {
@@ -383,7 +369,11 @@ fn sync_adapter_report(
     }
     let mut report = WindowReport::new(adapter_pid, adapter_started);
     report.folder = local_folder.map(String::from);
-    report.restore = preferred.map(|rec| rec.restore.clone());
+    report.restore = preferred.map(|rec| Restore {
+        argv: rec.argv.clone(),
+        in_shell: rec.in_shell,
+        cwd: rec.cwd.clone(),
+    });
     if write_window_report(report_path, &report).is_ok() {
         *report_written = true;
     }
@@ -405,32 +395,6 @@ fn local_hostname() -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
-/// Process inspection abstraction so OSC 7577 PID validation and ancestor
-/// precedence are unit-tested without real process trees.
-trait ProcessInspector {
-    fn uid(&self, pid: u32) -> Option<u32>;
-    fn started(&self, pid: u32) -> Option<String>;
-    fn parent(&self, pid: u32) -> Option<u32>;
-
-    fn is_same_or_descendant(&self, pid: u32, ancestor: u32) -> bool {
-        let mut cur = pid;
-        let mut seen = HashSet::new();
-        for _ in 0..64 {
-            if cur == ancestor {
-                return true;
-            }
-            if cur <= 1 || !seen.insert(cur) {
-                break;
-            }
-            let Some(ppid) = self.parent(cur) else {
-                break;
-            };
-            cur = ppid;
-        }
-        false
-    }
-}
-
 struct ProcInspector;
 
 impl ProcessInspector for ProcInspector {
@@ -449,170 +413,6 @@ impl ProcessInspector for ProcInspector {
         let (_, rest) = stat.rsplit_once(") ")?;
         let ppid: i64 = rest.split_whitespace().nth(1)?.parse().ok()?;
         u32::try_from(ppid).ok().filter(|&p| p > 0)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ResumeRecord {
-    pid: u32,
-    started: String,
-    /// What the adapter reports as its window's `restore`: `in_shell` unless
-    /// its owner is the adapter's first process.
-    restore: Restore,
-    seq: u64,
-    exited_at: Option<Instant>,
-}
-
-struct ResumeStore {
-    child_pid: u32,
-    uid: u32,
-    next_seq: u64,
-    records: BTreeMap<u32, ResumeRecord>,
-    last_accepted_time: HashMap<u32, u64>,
-}
-
-impl ResumeStore {
-    fn new(child_pid: u32, uid: u32) -> Self {
-        Self {
-            child_pid,
-            uid,
-            next_seq: 0,
-            records: BTreeMap::new(),
-            last_accepted_time: HashMap::new(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
-    /// Processes one raw OSC 7577 payload. Returns `true` if the stored records
-    /// changed.
-    fn apply_payload(
-        &mut self,
-        payload: &[u8],
-        token: &str,
-        now_unix: u64,
-        proc: &impl ProcessInspector,
-    ) -> bool {
-        if self.uid == 0 {
-            return false;
-        }
-        let outcome = osc7577::parse_and_verify(payload, token, now_unix, |pid| {
-            self.last_accepted_time.get(&pid).copied()
-        });
-        match outcome {
-            ResumeOutcome::Ignore => false,
-            ResumeOutcome::Reject { owner_pid } => {
-                owner_pid.is_some_and(|pid| self.records.remove(&pid).is_some())
-            }
-            ResumeOutcome::Accept(ResumeReport::Clear { pid, time }) => {
-                // Verify owner matches live process or existing record before clearing.
-                if let Some(rec) = self.records.get(&pid) {
-                    if let Some(cur_started) = proc.started(pid)
-                        && cur_started != rec.started
-                    {
-                        // PID was recycled; old record is already stale.
-                        self.records.remove(&pid);
-                        return true;
-                    }
-                    self.last_accepted_time.insert(pid, time);
-                    self.records.remove(&pid);
-                    true
-                } else {
-                    self.last_accepted_time.insert(pid, time);
-                    false
-                }
-            }
-            ResumeOutcome::Accept(ResumeReport::Set {
-                pid,
-                time,
-                argv,
-                cwd,
-            }) => {
-                let Some(started) = self.validate_owner(pid, proc) else {
-                    // Reject: remove any stale record owned by this pid.
-                    return self.records.remove(&pid).is_some();
-                };
-                self.last_accepted_time.insert(pid, time);
-                if !self.records.contains_key(&pid)
-                    && self.records.len() >= MAX_RESUME_RECORDS
-                    && let Some((&oldest_pid, _)) = self.records.iter().min_by_key(|(_, r)| r.seq)
-                {
-                    self.records.remove(&oldest_pid);
-                }
-                self.next_seq += 1;
-                let rec = ResumeRecord {
-                    pid,
-                    started,
-                    restore: Restore {
-                        argv,
-                        in_shell: pid != self.child_pid,
-                        cwd: cwd.map(PathBuf::from),
-                    },
-                    seq: self.next_seq,
-                    exited_at: None,
-                };
-                let changed = self
-                    .records
-                    .get(&pid)
-                    .is_none_or(|prev| prev.restore != rec.restore || prev.started != rec.started);
-                self.records.insert(pid, rec);
-                changed
-            }
-        }
-    }
-
-    fn validate_owner(&self, pid: u32, proc: &impl ProcessInspector) -> Option<String> {
-        let uid = proc.uid(pid)?;
-        if uid != self.uid {
-            return None;
-        }
-        let started = proc.started(pid)?;
-        if !proc.is_same_or_descendant(pid, self.child_pid) {
-            return None;
-        }
-        Some(started)
-    }
-
-    /// Marks exited owners and removes records whose owner has been gone for
-    /// at least `RESUME_EXIT_GRACE`. Returns `true` if any record was removed.
-    fn reap_exited(&mut self, now: Instant, proc: &impl ProcessInspector) -> bool {
-        let mut to_remove = Vec::new();
-        for (&pid, rec) in &mut self.records {
-            let alive = proc.started(pid).as_deref() == Some(rec.started.as_str());
-            if alive {
-                rec.exited_at = None;
-            } else {
-                let since = *rec.exited_at.get_or_insert(now);
-                if now.saturating_duration_since(since) >= RESUME_EXIT_GRACE {
-                    to_remove.push(pid);
-                }
-            }
-        }
-        let removed = !to_remove.is_empty();
-        for pid in to_remove {
-            self.records.remove(&pid);
-            self.last_accepted_time.remove(&pid);
-        }
-        removed
-    }
-
-    /// Picks the active record to publish: prefers any ancestor's record over
-    /// its descendants, breaking ties among non-ancestors by newest report.
-    fn preferred(&self, proc: &impl ProcessInspector) -> Option<&ResumeRecord> {
-        if self.records.is_empty() {
-            return None;
-        }
-        let pids: Vec<u32> = self.records.keys().copied().collect();
-        self.records
-            .values()
-            .filter(|rec| {
-                !pids
-                    .iter()
-                    .any(|&other| other != rec.pid && proc.is_same_or_descendant(rec.pid, other))
-            })
-            .max_by_key(|rec| rec.seq)
     }
 }
 
@@ -743,7 +543,7 @@ pub(crate) struct FeedEvents {
 pub(crate) struct OscTracker {
     state: ScanState,
     buf: Vec<u8>,
-    records: BTreeMap<String, &'static str>,
+    records: osc7501::RecordTable,
     osc7577_token: Option<String>,
     hostname: String,
 }
@@ -842,10 +642,12 @@ impl OscTracker {
 
     /// Highest-urgency Spaces status word across all live OSC 7501 records.
     pub fn word(&self) -> Option<&'static str> {
-        self.records
-            .values()
-            .copied()
-            .max_by_key(|word| status::rank(word))
+        self.records.highest_urgency().map(|state| match state {
+            osc7501::State::Idle => "idle",
+            osc7501::State::Working => "working",
+            osc7501::State::Done => "done",
+            osc7501::State::Blocked | osc7501::State::Error => "waiting",
+        })
     }
 
     fn flush_osc(&mut self, to_stdout: &mut Vec<u8>) {
@@ -862,14 +664,18 @@ impl OscTracker {
         events: &mut FeedEvents,
     ) {
         let swallow = if let Some(payload) = self.buf.strip_prefix(b"7501;") {
-            if payload == b"?" {
-                to_master.extend_from_slice(QUERY_RESPONSE);
-                true
-            } else {
-                if apply_7501(&mut self.records, payload) {
-                    events.explicit_done = true;
+            match osc7501::parse_payload(payload) {
+                Some(osc7501::Command::Query) => {
+                    to_master.extend_from_slice(osc7501::QUERY_RESPONSE.as_bytes());
+                    true
                 }
-                false
+                Some(cmd) => {
+                    if self.records.apply(cmd) == Some(osc7501::State::Done) {
+                        events.explicit_done = true;
+                    }
+                    false
+                }
+                None => false,
             }
         } else if let Some(payload) = self.buf.strip_prefix(b"7577;") {
             if self.osc7577_token.is_some() {
@@ -883,7 +689,7 @@ impl OscTracker {
             // statuses left behind by a program that exited without clearing.
             // Never touches OSC 7577 records.
             if payload == b"A" || payload.starts_with(b"A;") {
-                self.records.retain(|_, word| *word == "done");
+                self.records.on_prompt_or_exit(true);
             }
             false
         } else if let Some(payload) = self.buf.strip_prefix(b"7;") {
@@ -957,48 +763,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn apply_7501(records: &mut BTreeMap<String, &'static str>, payload: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(payload) else {
-        return false;
-    };
-    let mut state: Option<Input> = None;
-    let mut id = "";
-    for part in text.split(':') {
-        let Some((key, value)) = part.split_once('=') else {
-            continue;
-        };
-        match key {
-            "state" => state = Input::parse(value).ok(),
-            "id" => id = value,
-            _ => {}
-        }
-    }
-    let Some(input) = state else {
-        return false;
-    };
-    match input.word() {
-        None => {
-            if id.is_empty() {
-                records.clear();
-            } else {
-                let prefix = format!("{id}/");
-                records.retain(|key, _| key != id && !key.starts_with(&prefix));
-            }
-            false
-        }
-        Some(word) => {
-            if !records.contains_key(id)
-                && records.len() >= MAX_RECORDS
-                && let Some(first) = records.keys().next().cloned()
-            {
-                records.remove(&first);
-            }
-            records.insert(id.to_string(), word);
-            word == "done"
-        }
-    }
-}
-
 /// Whether `buf` (bytes seen after `ESC ]`) could still be a watched OSC
 /// (`7501;`, `7577;`, `133;`, or `7;`). Anything else is flushed immediately so
 /// large unrelated OSCs never buffer.
@@ -1016,41 +780,6 @@ fn could_be_watched(buf: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct FakeProc {
-        /// `pid -> (uid, ppid, started)`
-        procs: HashMap<u32, (u32, u32, String)>,
-    }
-
-    impl FakeProc {
-        fn new() -> Self {
-            Self {
-                procs: HashMap::new(),
-            }
-        }
-
-        fn add(&mut self, pid: u32, uid: u32, ppid: u32, started: &str) {
-            self.procs.insert(pid, (uid, ppid, started.into()));
-        }
-
-        fn remove(&mut self, pid: u32) {
-            self.procs.remove(&pid);
-        }
-    }
-
-    impl ProcessInspector for FakeProc {
-        fn uid(&self, pid: u32) -> Option<u32> {
-            self.procs.get(&pid).map(|(u, _, _)| *u)
-        }
-
-        fn started(&self, pid: u32) -> Option<String> {
-            self.procs.get(&pid).map(|(_, _, s)| s.clone())
-        }
-
-        fn parent(&self, pid: u32) -> Option<u32> {
-            self.procs.get(&pid).map(|(_, p, _)| *p)
-        }
-    }
 
     #[test]
     fn passes_normal_output_and_unrelated_oscs_untouched() {
@@ -1082,7 +811,7 @@ mod tests {
             t.feed(chunk, &mut out, &mut reply);
         }
         assert_eq!(out, b"beforeafter", "query is swallowed before stdout");
-        assert_eq!(reply, QUERY_RESPONSE);
+        assert_eq!(reply, osc7501::QUERY_RESPONSE.as_bytes());
     }
 
     #[test]
@@ -1168,102 +897,6 @@ mod tests {
         let ev = t.feed(remote, &mut out, &mut reply);
         assert_eq!(ev.local_folder, None);
         assert_eq!(out, remote);
-    }
-
-    #[test]
-    fn resume_store_validates_pid_prefers_ancestor_and_applies_exit_grace() {
-        let token = "dummy-token-replace-me";
-        let now_unix = 1_795_543_200u64;
-        let mut proc = FakeProc::new();
-        proc.add(100, 1000, 1, "10"); // shell (first process)
-        proc.add(200, 1000, 100, "20"); // nvim (child of shell)
-        proc.add(300, 1000, 200, "30"); // child of nvim
-        proc.add(400, 1000, 1, "40"); // unrelated process (not descendant of 100)
-        proc.add(500, 0, 100, "50"); // different uid (root child)
-
-        let mut store = ResumeStore::new(100, 1000);
-
-        let payload_of = |pid: u32, argv: &[&str], cwd: Option<&str>| -> Vec<u8> {
-            let args: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
-            let seq = osc7577::format_report(pid, now_unix, &args, cwd, token).unwrap();
-            seq.strip_prefix("\x1b]7577;")
-                .unwrap()
-                .strip_suffix("\x1b\\")
-                .unwrap()
-                .as_bytes()
-                .to_vec()
-        };
-
-        // Untrusted output (wrong token) creates no record.
-        let bad_seq =
-            osc7577::format_report(200, now_unix, &["nvim".into()], None, "other-token").unwrap();
-        let bad_payload = bad_seq
-            .strip_prefix("\x1b]7577;")
-            .unwrap()
-            .strip_suffix("\x1b\\")
-            .unwrap()
-            .as_bytes();
-        assert!(!store.apply_payload(bad_payload, token, now_unix, &proc));
-        assert!(store.preferred(&proc).is_none());
-
-        // Unrelated PID or different UID is rejected.
-        assert!(!store.apply_payload(&payload_of(400, &["nvim"], None), token, now_unix, &proc));
-        assert!(!store.apply_payload(&payload_of(500, &["nvim"], None), token, now_unix, &proc));
-        assert!(store.preferred(&proc).is_none());
-
-        // Descendant (300) reports first -> accepted (`in_shell = true`).
-        assert!(store.apply_payload(
-            &payload_of(300, &["lazygit"], Some("/home/u/proj")),
-            token,
-            now_unix,
-            &proc
-        ));
-        let pref = store.preferred(&proc).unwrap();
-        assert_eq!(pref.pid, 300);
-        assert!(pref.restore.in_shell);
-        assert_eq!(pref.restore.cwd.as_deref(), Some(Path::new("/home/u/proj")));
-
-        // Ancestor (200) reports -> ancestor wins over descendant 300!
-        assert!(store.apply_payload(&payload_of(200, &["nvim"], None), token, now_unix, &proc));
-        assert_eq!(store.preferred(&proc).unwrap().pid, 200);
-
-        // First process (100) reports -> `in_shell = false`, and wins as top ancestor!
-        assert!(store.apply_payload(
-            &payload_of(100, &["/usr/bin/space-rex", "attach", "block:1"], None),
-            token,
-            now_unix,
-            &proc
-        ));
-        let pref = store.preferred(&proc).unwrap();
-        assert_eq!(pref.pid, 100);
-        assert!(!pref.restore.in_shell);
-
-        // Clear for 100 falls back to 200.
-        let clear100 = osc7577::format_clear(100, now_unix, token);
-        let clear100_payload = clear100
-            .strip_prefix("\x1b]7577;")
-            .unwrap()
-            .strip_suffix("\x1b\\")
-            .unwrap()
-            .as_bytes();
-        assert!(store.apply_payload(clear100_payload, token, now_unix, &proc));
-        assert_eq!(store.preferred(&proc).unwrap().pid, 200);
-
-        // Owner 200 exits -> stays during 2s grace, removed after 2s, revealing 300.
-        proc.remove(200);
-        let t0 = Instant::now();
-        assert!(!store.reap_exited(t0, &proc));
-        assert_eq!(store.preferred(&proc).unwrap().pid, 200);
-        assert!(!store.reap_exited(t0 + Duration::from_secs(1), &proc));
-        assert_eq!(store.preferred(&proc).unwrap().pid, 200);
-        assert!(store.reap_exited(t0 + Duration::from_secs(2), &proc));
-        assert_eq!(store.preferred(&proc).unwrap().pid, 300);
-
-        // PID 300 recycled with different start time -> treated as gone after 2s.
-        proc.add(300, 1000, 100, "999");
-        assert!(!store.reap_exited(t0 + Duration::from_secs(3), &proc));
-        assert!(store.reap_exited(t0 + Duration::from_secs(5), &proc));
-        assert!(store.preferred(&proc).is_none());
     }
 
     #[test]

@@ -228,6 +228,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "osc7501"
+version = "0.1.0"
+
+[[package]]
 name = "osc7577"
 version = "0.1.0"
 
@@ -262,6 +266,7 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "osc7501",
  "osc7577",
  "rex-client",
  "serde_json",
@@ -365,6 +370,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "libc",
+ "osc7501",
  "osc7577",
  "serde",
  "serde_json",

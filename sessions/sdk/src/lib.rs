@@ -2,6 +2,7 @@
 //! Omarchy Spaces and its companions (`space-rex`, `space-herdr`, `space-tmux`,
 //! and SSH wrappers).
 
+pub use osc7501;
 pub use osc7577;
 pub mod protocol;
 pub mod runtime;

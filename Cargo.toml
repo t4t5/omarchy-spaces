@@ -1,13 +1,14 @@
 [workspace]
 members = [
     ".",
+    "crates/osc7501",
     "crates/osc7577",
     "crates/rex-client",
     "crates/rex-attach",
     "sessions/sdk",
     "sessions/rex",
 ]
-default-members = [".", "crates/osc7577", "sessions/sdk"]
+default-members = [".", "crates/osc7501", "crates/osc7577", "sessions/sdk"]
 resolver = "3"
 
 [package]

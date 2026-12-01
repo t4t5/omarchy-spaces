@@ -2,8 +2,14 @@
 //! parsing.
 //!
 //! Covers both the terminal side (token generation, MAC/timestamp verification,
-//! and strict parsing via [`parse_and_verify`]) and the program side
-//! ([`format_report`] and [`format_clear`]).
+//! strict parsing via [`parse_and_verify`], and record lifecycle tracking via
+//! [`Tracker`]) and the program side ([`format_report`] and [`format_clear`]).
+
+pub mod tracker;
+
+pub use tracker::{
+    ActiveRecord, DEFAULT_EXIT_GRACE, MAX_TRACKED_RECORDS, ProcessInspector, Tracker,
+};
 
 use std::collections::HashSet;
 use std::fs::File;

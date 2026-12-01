@@ -41,7 +41,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use rex_client::{self as client, LiveBlock, RexEvent, UndoCloser};
+use rex_client::{self as client, Endpoint, LiveBlock, RexEvent, UndoCloser};
 use space_session::{hyprland_alive, list_live_reports, shutting_down, windows_dir};
 
 use crate::attach::restore_argv;
@@ -1196,11 +1196,11 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
 
     // Thread 2: watch Rex control socket (auto-reconnects with backoff).
     let rex_tx = tx;
-    let watch_socket = opts.socket.clone();
+    let watch_endpoint = Endpoint::Unix(opts.socket.clone());
     thread::spawn(move || {
         let mut backoff = RECONNECT_MIN;
         loop {
-            let res = client::watch_sessions(&watch_socket, &mut |ev| {
+            let res = client::watch_sessions(&watch_endpoint, &mut |ev| {
                 backoff = RECONNECT_MIN;
                 rex_tx
                     .send(DaemonMsg::Rex(ev))
@@ -1402,7 +1402,8 @@ fn execute_action(
             false
         }
         Action::SyncLabel { session_id, label } => {
-            if let Err(err) = client::set_session_label(&opts.socket, &session_id, Some(&label)) {
+            let ep = Endpoint::Unix(opts.socket.clone());
+            if let Err(err) = client::set_session_label(&ep, &session_id, Some(&label)) {
                 eprintln!("space-rex: failed to rename {session_id}: {err:#}");
                 reconciler.synced_labels.remove(&session_id);
             }
@@ -1413,9 +1414,8 @@ fn execute_action(
             window_id,
             label,
         } => {
-            if let Err(err) =
-                client::set_window_label(&opts.socket, &session_id, &window_id, &label)
-            {
+            let ep = Endpoint::Unix(opts.socket.clone());
+            if let Err(err) = client::set_window_label(&ep, &session_id, &window_id, &label) {
                 eprintln!("space-rex: failed to rename {window_id}: {err:#}");
                 reconciler.synced_window_labels.remove(&window_id);
             }
@@ -1443,8 +1443,9 @@ fn execute_action(
             dest_session_id,
             dest_label,
         } => {
+            let ep = Endpoint::Unix(opts.socket.clone());
             match client::transfer_block(
-                &opts.socket,
+                &ep,
                 &block_id,
                 dest_session_id.as_deref(),
                 Some(&dest_label),

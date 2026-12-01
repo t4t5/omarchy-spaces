@@ -1,45 +1,260 @@
-//! Minimal RFC 6455 WebSocket client over Unix domain sockets.
+//! Minimal RFC 6455 WebSocket client over Unix sockets, TCP, and SSH stdio.
 //!
 //! Kept self-contained with zero async/TLS dependencies so `rex-client` stays
-//! tiny and fast to compile. The framing logic operates over `UnixStream` now
-//! and is structured so remote TCP/SSH transports can be plugged in later.
+//! tiny and fast to compile.
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+
+use crate::endpoint::{Endpoint, check_ssh_socket, check_ssh_target};
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-pub struct UnixWebSocket {
-    stream: UnixStream,
+/// Bidirectional byte stream backed by `ssh <target> rex __internal dial-stdio`.
+struct SshStream {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    read_timeout: Option<Duration>,
+}
+
+impl SshStream {
+    fn connect(
+        target: &str,
+        port: Option<u16>,
+        socket: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<Self> {
+        check_ssh_target(target)?;
+        if let Some(s) = socket {
+            check_ssh_socket(s)?;
+        }
+        let ssh = std::env::var("REX_SSH").unwrap_or_else(|_| "ssh".into());
+        let mut cmd = Command::new(&ssh);
+        cmd.arg("-T")
+            .args(["-o", "BatchMode=yes"])
+            .args(["-o", "ServerAliveInterval=15"]);
+        if let Some(p) = port {
+            if p == 0 {
+                bail!("SSH port must be non-zero");
+            }
+            cmd.args(["-p", &p.to_string()]);
+        }
+        cmd.arg("--")
+            .arg(target)
+            .arg(remote_dial_command(socket))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("can't spawn `{ssh}` to reach {target}"))?;
+        let stdin = child.stdin.take().context("ssh stdin missing")?;
+        let stdout = child.stdout.take().context("ssh stdout missing")?;
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            read_timeout: timeout,
+        })
+    }
+
+    fn read_with_timeout(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(timeout) = self.read_timeout {
+            let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd: self.stdout.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if ready == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "SSH WebSocket read timed out",
+                    ));
+                }
+                break;
+            }
+        }
+        self.stdout.read(buf)
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for SshStream {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn remote_dial_command(socket: Option<&str>) -> String {
+    const SCRIPT: &str = "if command -v rex >/dev/null 2>&1; then exec rex __internal dial-stdio \"$@\"; \
+                          else exec \"$HOME/.local/bin/rex\" __internal dial-stdio \"$@\"; fi";
+    let mut cmd = format!("sh -c {} rex-dial", shell_quote(SCRIPT));
+    if let Some(s) = socket {
+        cmd.push(' ');
+        cmd.push_str(&shell_quote(s));
+    }
+    cmd
+}
+
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+enum TransportStream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+    Ssh(SshStream),
+}
+
+impl TransportStream {
+    fn connect(endpoint: &Endpoint, timeout: Option<Duration>) -> Result<Self> {
+        match endpoint {
+            Endpoint::Unix(socket) => {
+                let stream = UnixStream::connect(socket)?;
+                stream.set_read_timeout(timeout)?;
+                stream.set_write_timeout(timeout)?;
+                Ok(Self::Unix(stream))
+            }
+            Endpoint::Tcp { host, port, .. } => {
+                let stream = TcpStream::connect((host.as_str(), *port))?;
+                let _ = stream.set_nodelay(true);
+                stream.set_read_timeout(timeout)?;
+                stream.set_write_timeout(timeout)?;
+                Ok(Self::Tcp(stream))
+            }
+            Endpoint::Ssh {
+                target,
+                port,
+                socket,
+            } => Ok(Self::Ssh(SshStream::connect(
+                target,
+                *port,
+                socket.as_deref(),
+                timeout,
+            )?)),
+        }
+    }
+
+    fn set_timeouts(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => {
+                s.set_read_timeout(timeout)?;
+                s.set_write_timeout(timeout)
+            }
+            Self::Tcp(s) => {
+                s.set_read_timeout(timeout)?;
+                s.set_write_timeout(timeout)
+            }
+            Self::Ssh(s) => {
+                s.read_timeout = timeout;
+                Ok(())
+            }
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Tcp(s) => s.read(buf),
+            Self::Ssh(s) => s.read_with_timeout(buf),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Unix(s) => s.write_all(data),
+            Self::Tcp(s) => s.write_all(data),
+            Self::Ssh(s) => {
+                s.stdin.write_all(data)?;
+                s.stdin.flush()
+            }
+        }
+    }
+
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Unix(s) => s.as_raw_fd(),
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Ssh(s) => s.stdout.as_raw_fd(),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        match self {
+            Self::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Self::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            Self::Ssh(s) => s.shutdown(),
+        }
+    }
+}
+
+/// Sync RFC 6455 WebSocket client over Unix sockets, TCP, or SSH stdio.
+pub struct WebSocket {
+    stream: TransportStream,
     buf: VecDeque<u8>,
     frag_opcode: Option<u8>,
     frag_buf: Vec<u8>,
 }
 
-impl UnixWebSocket {
+/// Backwards-compatible alias for [`WebSocket`].
+pub type UnixWebSocket = WebSocket;
+
+impl WebSocket {
+    /// Connects to `endpoint` and performs a WebSocket upgrade to `api_path`
+    /// requesting `protocol`.
     pub fn connect(
-        socket: &Path,
-        path: &str,
+        endpoint: &Endpoint,
+        api_path: &str,
         protocol: &str,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        let mut stream = UnixStream::connect(socket)?;
-        stream.set_read_timeout(timeout)?;
-        stream.set_write_timeout(timeout)?;
+        let mut stream = TransportStream::connect(endpoint, timeout)?;
+        let (host_header, req_path) = endpoint.ws_request_target(api_path);
 
         let mut key_bytes = [0u8; 16];
         fill_random(&mut key_bytes);
         let key = base64_encode(&key_bytes);
         let req = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: localhost\r\n\
+            "GET {req_path} HTTP/1.1\r\n\
+             Host: {host_header}\r\n\
              Upgrade: websocket\r\n\
              Connection: Upgrade\r\n\
              Sec-WebSocket-Key: {key}\r\n\
@@ -90,9 +305,23 @@ impl UnixWebSocket {
         })
     }
 
-    pub fn set_timeouts(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.stream.set_read_timeout(timeout)?;
-        self.stream.set_write_timeout(timeout)
+    /// Convenience wrapper for connecting to a local Unix socket path.
+    pub fn connect_unix(
+        socket: &Path,
+        path: &str,
+        protocol: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Self> {
+        Self::connect(
+            &Endpoint::Unix(socket.to_path_buf()),
+            path,
+            protocol,
+            timeout,
+        )
+    }
+
+    pub fn set_timeouts(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_timeouts(timeout)
     }
 
     pub fn as_raw_fd(&self) -> RawFd {
@@ -284,7 +513,7 @@ impl UnixWebSocket {
 
     pub fn close(mut self) {
         let _ = self.send_frame(0x8, &[]);
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        self.stream.shutdown();
     }
 }
 
@@ -535,8 +764,8 @@ mod tests {
     fn try_pop_frame_answers_pings_and_handles_partial_and_fragmented_frames_without_blocking() {
         let (mut server, client) = UnixStream::pair().unwrap();
         client.set_read_timeout(None).unwrap();
-        let mut ws = UnixWebSocket {
-            stream: client,
+        let mut ws = WebSocket {
+            stream: TransportStream::Unix(client),
             buf: VecDeque::new(),
             frag_opcode: None,
             frag_buf: Vec::new(),
@@ -575,5 +804,12 @@ mod tests {
         server.write_all(&[0x80, 3, b'b', b'a', b'r']).unwrap();
         ws.read_more().unwrap();
         assert_eq!(ws.try_pop_frame().unwrap(), Some((0x2, b"foobar".to_vec())));
+    }
+
+    #[test]
+    fn quotes_remote_ssh_dial_command_safely() {
+        let cmd = remote_dial_command(Some("/tmp/my 'rex'/server.sock"));
+        assert!(cmd.contains("dial-stdio"));
+        assert!(cmd.ends_with("'/tmp/my '\\''rex'\\''/server.sock'"));
     }
 }

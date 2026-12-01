@@ -12,13 +12,12 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use rex_client::{
-    AttachLookup, CONTROL_TIMEOUT, RexControl, close_block, connect_for_attach, destroy_if_empty,
-    find_block_session, open_terminal_stream, parse_file_uri, session_is_listed,
+    AttachLookup, CONTROL_TIMEOUT, Endpoint, RexControl, close_block, connect_for_attach,
+    destroy_if_empty, find_block_session, open_terminal_stream, parse_file_uri, session_is_listed,
     view_contains_block,
 };
 use serde_json::{Value, json};
@@ -36,7 +35,7 @@ const RECONNECT_DELAYS: &[Duration] = &[
 /// Configuration for [`run`] and [`run_with_hooks`].
 #[derive(Debug, Clone)]
 pub struct AttachOptions {
-    pub socket: PathBuf,
+    pub endpoint: Endpoint,
     /// Target `block:...`, `session:...`, session label, or `None` for the
     /// first live session.
     pub target: Option<String>,
@@ -166,7 +165,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
     // Initial connection: exit at once if Rex says the block is gone; wait and
     // retry if an explicit `block:...` target can't reach Rex yet.
     let (mut ctrl, mut session_id, block_id) = match initial_connect(
-        &opts.socket,
+        &opts.endpoint,
         opts.target.as_deref(),
         opts.session_hint.as_deref(),
         opts.reconnect && explicit_block.is_some(),
@@ -220,12 +219,12 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
 
         // Connect terminal data WebSocket.
         let data_stream =
-            match open_terminal_stream(&opts.socket, &mut ctrl, &session_id, &block_id) {
+            match open_terminal_stream(&opts.endpoint, &mut ctrl, &session_id, &block_id) {
                 Ok(stream) => stream,
                 Err(_) if opts.reconnect => {
                     ctrl.ws.close();
                     match reconnect_loop(
-                        &opts.socket,
+                        &opts.endpoint,
                         &mut session_id,
                         &block_id,
                         &mut tracker,
@@ -235,7 +234,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                         &hup,
                     ) {
                         ReconnectResult::Connected(next_ctrl) => {
-                            ctrl = next_ctrl;
+                            ctrl = *next_ctrl;
                             continue 'reconnect;
                         }
                         ReconnectResult::Done => return Ok(()),
@@ -485,7 +484,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
             Some(LoopOutcome::TransportDropped) if opts.reconnect => {
                 ctrl.ws.close();
                 match reconnect_loop(
-                    &opts.socket,
+                    &opts.endpoint,
                     &mut session_id,
                     &block_id,
                     &mut tracker,
@@ -495,7 +494,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     &hup,
                 ) {
                     ReconnectResult::Connected(next_ctrl) => {
-                        ctrl = next_ctrl;
+                        ctrl = *next_ctrl;
                         continue 'reconnect;
                     }
                     ReconnectResult::Done => return Ok(()),
@@ -544,7 +543,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
 
 #[allow(clippy::too_many_arguments)]
 fn initial_connect(
-    socket: &Path,
+    endpoint: &Endpoint,
     target: Option<&str>,
     session_hint: Option<&str>,
     wait_when_offline: bool,
@@ -556,20 +555,18 @@ fn initial_connect(
     let mut attempt = 0usize;
     let mut announced = false;
     loop {
-        match connect_for_attach(socket, target, session_hint) {
+        match connect_for_attach(endpoint, target, session_hint) {
             AttachLookup::Found {
                 ctrl,
                 session_id,
                 block_id,
-            } => return Ok(Some((ctrl, session_id, block_id))),
+            } => return Ok(Some((*ctrl, session_id, block_id))),
             AttachLookup::NotFound(msg) => bail!("{msg}"),
             AttachLookup::Unreachable(err) if !wait_when_offline => return Err(err),
             AttachLookup::Unreachable(_) => {
                 if !announced && is_tty {
-                    let msg = format!(
-                        "\r\n[{client_label}] waiting for Rex server at {}...\r\n",
-                        socket.display()
-                    );
+                    let msg =
+                        format!("\r\n[{client_label}] waiting for Rex server at {endpoint}...\r\n");
                     let _ = write_all_fd(libc::STDOUT_FILENO, msg.as_bytes());
                     announced = true;
                 }
@@ -584,13 +581,13 @@ fn initial_connect(
 }
 
 enum ReconnectResult {
-    Connected(RexControl),
+    Connected(Box<RexControl>),
     Done,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn reconnect_loop(
-    socket: &Path,
+    endpoint: &Endpoint,
     session_id: &mut String,
     block_id: &str,
     tracker: &mut BlockTracker,
@@ -606,11 +603,11 @@ fn reconnect_loop(
         attempt = attempt.saturating_add(1);
         if wait_for_retry_or_exit(hup, is_tty, close_on_hangup, delay) {
             if close_on_hangup && hooks.should_close_on_hangup() {
-                let _ = close_block(socket, Some(session_id), block_id);
+                let _ = close_block(endpoint, Some(session_id), block_id);
             }
             return ReconnectResult::Done;
         }
-        let Ok(mut next_ctrl) = RexControl::connect(socket, Some(CONTROL_TIMEOUT)) else {
+        let Ok(mut next_ctrl) = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT)) else {
             if !announced && is_tty && attempt >= 2 {
                 let msg = format!(
                     "\r\n[{}] connection lost, reconnecting...\r\n",
@@ -623,7 +620,7 @@ fn reconnect_loop(
         };
         match next_ctrl.call("session.attach", json!({ "session_id": *session_id })) {
             Ok(view) if view_contains_block(&view, block_id) => {
-                return ReconnectResult::Connected(next_ctrl);
+                return ReconnectResult::Connected(Box::new(next_ctrl));
             }
             Ok(_) => {
                 if let Some((new_session_id, _)) =
@@ -632,7 +629,7 @@ fn reconnect_loop(
                     *session_id = new_session_id;
                     tracker.session_id = session_id.clone();
                     hooks.on_block_state(&tracker.state());
-                    return ReconnectResult::Connected(next_ctrl);
+                    return ReconnectResult::Connected(Box::new(next_ctrl));
                 }
                 next_ctrl.ws.close();
                 return ReconnectResult::Done;
@@ -644,7 +641,7 @@ fn reconnect_loop(
                     *session_id = new_session_id;
                     tracker.session_id = session_id.clone();
                     hooks.on_block_state(&tracker.state());
-                    return ReconnectResult::Connected(next_ctrl);
+                    return ReconnectResult::Connected(Box::new(next_ctrl));
                 }
                 let gone =
                     session_is_listed(&mut next_ctrl, session_id).is_ok_and(|listed| !listed);
@@ -759,21 +756,17 @@ fn emit_osc_7577_clear(pid: u32, token: &str) {
 
 /// Formats an OSC 7501 sequence for the outer terminal or PTY proxy.
 fn append_osc_7501(out: &mut Vec<u8>, state: &str, id: &str) {
-    if !is_safe_osc_value(state) || !is_safe_osc_value(id) {
-        return;
+    let id = (!id.is_empty()).then_some(id);
+    let seq = if state == "clear" {
+        osc7501::format_clear(id)
+    } else if let Some(parsed) = osc7501::State::parse(state) {
+        osc7501::format_set(id, &osc7501::Record::new(parsed))
+    } else {
+        None
+    };
+    if let Some(seq) = seq {
+        out.extend_from_slice(seq.as_bytes());
     }
-    out.extend_from_slice(b"\x1b]7501;state=");
-    out.extend_from_slice(state.as_bytes());
-    if !id.is_empty() {
-        out.extend_from_slice(b":id=");
-        out.extend_from_slice(id.as_bytes());
-    }
-    out.extend_from_slice(b"\x1b\\");
-}
-
-fn is_safe_osc_value(s: &str) -> bool {
-    s.bytes()
-        .all(|b| b >= 0x20 && b != 0x7f && b != b';' && b != b':' && b != b'=')
 }
 
 fn osc_7501_from_snapshot(resp: &Value) -> Vec<u8> {

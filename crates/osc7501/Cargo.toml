@@ -1,0 +1,8 @@
+[package]
+name = "osc7501"
+version = "0.1.0"
+edition = "2024"
+description = "Program Status Protocol (OSC 7501) parsing, encoding, and terminal record tracking"
+license = "MIT"
+repository = "https://github.com/t4t5/omarchy-spaces"
+publish = false

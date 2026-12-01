@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
-use rex_client::{self as client, ShellBlockOptions};
+use rex_client::{self as client, Endpoint, ShellBlockOptions};
 use serde::Serialize;
 use space_session::{build_interactive_argv, user_shell, windows_dir};
 
@@ -151,13 +151,14 @@ fn open_block_for_shell(
         interactive: !command.is_empty(),
         env: env_pairs,
     };
+    let endpoint = Endpoint::Unix(socket.to_path_buf());
     if let Some(session_id) = space.and_then(spaces::rex_session) {
         if let Some(anchor) = split_anchor
-            && let Ok(block_id) = client::new_split(socket, session_id, anchor, &shell_opts)
+            && let Ok(block_id) = client::new_split(&endpoint, session_id, anchor, &shell_opts)
         {
             return Ok((session_id.to_string(), block_id, false));
         }
-        if let Ok(block_id) = client::new_window(socket, session_id, None, &shell_opts) {
+        if let Ok(block_id) = client::new_window(&endpoint, session_id, None, &shell_opts) {
             return Ok((session_id.to_string(), block_id, false));
         }
     }
@@ -169,7 +170,7 @@ fn open_block_for_shell(
                 .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
         });
-    let (session_id, block_id) = client::create_session(socket, label, &shell_opts)?;
+    let (session_id, block_id) = client::create_session(&endpoint, label, &shell_opts)?;
     Ok((session_id, block_id, true))
 }
 
@@ -198,7 +199,7 @@ struct ListedSession {
 }
 
 pub fn ls(socket: &Path, json_output: bool) -> Result<()> {
-    let sessions = client::list_sessions_with_blocks(socket)?;
+    let sessions = client::list_sessions_with_blocks(&Endpoint::Unix(socket.to_path_buf()))?;
     let mut out = std::io::stdout().lock();
     if json_output {
         let items: Vec<ListedSession> = sessions

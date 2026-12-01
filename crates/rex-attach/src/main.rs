@@ -1,13 +1,12 @@
 //! Standalone `rex-attach` CLI for attaching any Unix terminal to a Rex shell
-//! block.
+//! block over a local Unix socket, SSH (`ssh://`), or TCP (`http://`/`ws://`/`tcp://`).
 
 use std::env;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use rex_attach::{AttachHooks, AttachOptions, run_with_hooks};
-use rex_client::discover_socket;
+use rex_client::Endpoint;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -16,9 +15,15 @@ use rex_client::discover_socket;
     about = "Attach any Unix terminal directly to a Rex shell block"
 )]
 struct Cli {
-    /// Path to the Rex server Unix socket (overrides auto-discovery).
-    #[arg(long, value_name = "PATH")]
-    socket: Option<PathBuf>,
+    /// Rex server endpoint: Unix socket path, `unix://...`, `ssh://[user@]host[:port][/socket]`,
+    /// or `http://`/`ws://`/`tcp://` address (overrides auto-discovery).
+    #[arg(
+        short = 'S',
+        long = "server",
+        alias = "socket",
+        value_name = "ENDPOINT"
+    )]
+    server: Option<String>,
 
     /// Rex `block:...` ID, `session:...` ID, or session label (defaults to first session).
     target: Option<String>,
@@ -34,7 +39,7 @@ struct Cli {
 }
 
 struct CliHooks {
-    explicit_socket: Option<PathBuf>,
+    explicit_server: Option<String>,
 }
 
 impl AttachHooks for CliHooks {
@@ -45,9 +50,9 @@ impl AttachHooks for CliHooks {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "rex-attach".into());
         let mut argv = vec![exe];
-        if let Some(ref sock) = self.explicit_socket {
-            argv.push("--socket".into());
-            argv.push(sock.to_string_lossy().into_owned());
+        if let Some(ref server) = self.explicit_server {
+            argv.push("--server".into());
+            argv.push(server.clone());
         }
         argv.push(block_id.to_string());
         Some(argv)
@@ -56,13 +61,19 @@ impl AttachHooks for CliHooks {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let socket = discover_socket(cli.socket.as_deref());
+    let endpoint = match Endpoint::discover(cli.server.as_deref()) {
+        Ok(ep) => ep,
+        Err(err) => {
+            eprintln!("rex-attach: {err:#}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut hooks = CliHooks {
-        explicit_socket: cli.socket,
+        explicit_server: cli.server,
     };
     let result = run_with_hooks(
         AttachOptions {
-            socket,
+            endpoint,
             target: cli.target,
             session_hint: None,
             close_on_hangup: cli.close_on_hangup,

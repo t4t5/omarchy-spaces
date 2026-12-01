@@ -153,7 +153,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
     let mut hooks = SpacesAttachHooks::new(&opts.state_dir, opts.explicit_socket);
     rex_attach::run_with_hooks(
         rex_attach::AttachOptions {
-            socket: opts.socket,
+            endpoint: rex_client::Endpoint::Unix(opts.socket),
             target: opts.target,
             session_hint: opts.session_hint,
             close_on_hangup: opts.close_on_hangup,
