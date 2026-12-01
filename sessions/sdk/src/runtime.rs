@@ -220,7 +220,9 @@ fn hyprland_socket_alive(signature: &str) -> bool {
     let runtime = env::var_os("XDG_RUNTIME_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() })));
+        .unwrap_or_else(|| {
+            PathBuf::from(format!("/run/user/{}", rustix::process::geteuid().as_raw()))
+        });
     let socket = runtime.join("hypr").join(signature).join(".socket.sock");
     let Ok(mut stream) = UnixStream::connect(&socket) else {
         return false;

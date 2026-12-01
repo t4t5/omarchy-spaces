@@ -552,10 +552,11 @@ name = "space-session"
 version = "0.3.1"
 dependencies = [
  "anyhow",
- "libc",
  "osc7577",
+ "rustix",
  "serde",
  "serde_json",
+ "signal-hook",
  "tempfile",
 ]
 

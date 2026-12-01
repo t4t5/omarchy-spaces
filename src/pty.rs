@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -75,7 +75,7 @@ pub fn run(mut command: Command) -> Result<ExitStatus> {
             &mut master_fd,
             &mut slave_fd,
             std::ptr::null_mut(),
-            raw_guard.orig() as *const libc::termios as *mut libc::termios,
+            std::ptr::null_mut(),
             if has_ws {
                 &mut ws
             } else {
@@ -88,6 +88,9 @@ pub fn run(mut command: Command) -> Result<ExitStatus> {
     }
     let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
     let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+    raw_guard
+        .copy_original_to(&slave)
+        .context("can't set pty attributes")?;
     set_cloexec(master.as_raw_fd());
     set_cloexec(slave.as_raw_fd());
 
@@ -184,7 +187,7 @@ pub fn run(mut command: Command) -> Result<ExitStatus> {
                 revents: 0,
             },
             libc::pollfd {
-                fd: winch.read_fd(),
+                fd: winch.as_fd().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -340,10 +343,10 @@ pub fn run(mut command: Command) -> Result<ExitStatus> {
     drop(stdout_nb);
     let (front, back) = out_queue.as_slices();
     if !front.is_empty() {
-        let _ = write_all_fd(libc::STDOUT_FILENO, front);
+        let _ = write_all_fd(io::stdout(), front);
     }
     if !back.is_empty() {
-        let _ = write_all_fd(libc::STDOUT_FILENO, back);
+        let _ = write_all_fd(io::stdout(), back);
     }
 
     if last_published.is_some() {
