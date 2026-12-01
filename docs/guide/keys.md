@@ -38,6 +38,7 @@ Bind these actions rather than `space` commands: they stay the same if the comma
 | `spaces.next_space()` / `spaces.prev_space()` | Next / previous space, down and up the sidebar. They wrap around, with `home` at the top |
 | `spaces.go_to_space(n)` | The space `n` places down the sidebar, `home` being 0. A key for a place with no space yet does nothing |
 | `spaces.new_space()` | New space, with a terminal in the folder you are in (or what `[new_space]` says) |
+| `spaces.close_space()` | Close the space you are in and its windows, going back to the space you were in before. Does nothing in `home` |
 | `spaces.rename_space()` | Rename the space you are in: type over its name in the sidebar, Enter to keep it, Escape to stop. An empty name has it called after its folder again |
 
 For a key per space, as `super+F1` for `home` and `super+F2` onwards for the spaces below it:
