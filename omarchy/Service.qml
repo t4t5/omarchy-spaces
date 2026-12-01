@@ -40,13 +40,12 @@ Item {
 
   readonly property string pluginId: (root.manifest && root.manifest.id) || "com.t4t5.spaces"
   // The sidebar's settings, from `sidebar` on Spaces' entry in the bar's
-  // layout: its width, vertical blocks, replacement widget, and per-space
-  // widgets.
+  // layout: its width, its blocks, and the widgets under each space's name.
   readonly property var sidebarSlot: Spaces.sidebarSlot(
     Spaces.pluginSettings(root.shell ? root.shell.barConfig : null, root.pluginId), root.pluginId)
   function checkSidebarSlot() {
     if (root.sidebarSlot.misplaced)
-      console.warn("omarchy-spaces: `sidebar` holds the sidebar's settings; put a replacement widget in `sidebar.widget`, sidebar blocks in `sidebar.widgets`, or per-space widgets in `sidebar.space.widgets`")
+      console.warn("omarchy-spaces: `sidebar` holds the sidebar's settings; put widgets in `sidebar.widgets`, or under each space's name in `sidebar.space.widgets`")
   }
   onSidebarSlotChanged: root.checkSidebarSlot()
 
@@ -54,8 +53,6 @@ Item {
     var out = []
     var slot = root.sidebarSlot
     if (!slot) return out
-    if (slot.widget && slot.widget.id && !Spaces.customModuleUrl(slot.widget, "/"))
-      out.push({ id: slot.widget.id, where: "sidebar.widget" })
     slot.blocks.forEach(function(entry) {
       if (entry.id && !Spaces.isBuiltinSidebarBlock(entry) && !Spaces.customModuleUrl(entry, "/"))
         out.push({ id: entry.id, where: "sidebar.widgets" })

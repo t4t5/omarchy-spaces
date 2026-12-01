@@ -88,7 +88,6 @@ function parseTerminals(list) {
       label: typeof t.label === "string" ? t.label : "",
       title: typeof t.title === "string" ? t.title : "",
       status: status(t.status),
-      focused: t.focused === true,
       statusChangedAt: number(t.status_changed_at !== undefined ? t.status_changed_at : t.statusChangedAt),
     }))
 }
@@ -624,9 +623,9 @@ export function pluginSettings(config, id) {
   return {}
 }
 
-// The sidebar's built-in blocks, when not shadowed by a custom module (`type:
-// "qml"` or `source`).
-export const BUILTIN_SIDEBAR_BLOCKS = ["header", "spaces", "agents", "search"]
+// The sidebar's own blocks, unless an entry with `type: "qml"` or `source`
+// names a module of yours instead.
+export const BUILTIN_SIDEBAR_BLOCKS = ["header", "spaces", "search"]
 
 export function isBuiltinSidebarBlock(entry) {
   if (!entry || !entry.id) return false
@@ -635,21 +634,15 @@ export function isBuiltinSidebarBlock(entry) {
   return BUILTIN_SIDEBAR_BLOCKS.includes(entry.id)
 }
 
-export const DEFAULT_SIDEBAR_BLOCKS = [
-  { id: "spaces", settings: {} },
-  { id: "search", settings: {} },
-]
+export const DEFAULT_SIDEBAR_BLOCKS = ["header", "spaces", "search"]
 
-// The sidebar's settings, from `sidebar` on Spaces' entry:
-// `{ width, spaceWidgets, blocks, widget, header, tooltips, misplaced }`.
-// `width` is the expanded width (0 for the default); `spaceWidgets` are the
-// inline widgets under each space's name (`sidebar.space.widgets`); `blocks`
-// are the vertical blocks composing the sidebar (`sidebar.widgets`, defaulting
-// to `["spaces", "search"]`); `widget` is an optional full-sidebar replacement
-// (`sidebar.widget`, mirroring `tabsWidget`); `header` controls the automatic
-// header when not on the bar (`sidebar.header !== false`). Spaces' own id is
-// left out everywhere, as it can't hold itself. `misplaced` says `sidebar`
-// looks like a widget entry, which goes in `sidebar.widget` or
+// The sidebar's settings, from `sidebar` on Spaces' entry: `{ width,
+// blocks, spaceWidgets, tooltips, misplaced }`. `width` is the expanded width
+// (0 for the default); `blocks` the bar widget entries in `sidebar.widgets`,
+// stacked down the sidebar in order (by default its header, the spaces and
+// the search); `spaceWidgets` those in `sidebar.space.widgets`, shown under
+// each space's name. Spaces' own id is left out, as it can't hold itself.
+// `misplaced` says `sidebar` looks like a widget entry, which goes in
 // `sidebar.widgets`.
 export function sidebarSlot(settings, ownId) {
   const sidebar = settings ? settings.sidebar : undefined
@@ -661,17 +654,13 @@ export function sidebarSlot(settings, ownId) {
   const spaceWidgets = (Array.isArray(space.widgets) ? space.widgets : [])
     .map(parseBarEntry)
     .filter((entry) => entry && entry.id !== ownId)
-  const blocks = plain && Array.isArray(sidebar.widgets)
-    ? sidebar.widgets.map(parseBarEntry).filter((entry) => entry && entry.id !== ownId)
-    : DEFAULT_SIDEBAR_BLOCKS.map((entry) => ({ id: entry.id, settings: {} }))
-  const rawWidget = plain ? parseBarEntry(sidebar.widget) : null
-  const widget = rawWidget && rawWidget.id !== ownId ? rawWidget : null
+  const blocks = (plain && Array.isArray(sidebar.widgets) ? sidebar.widgets : DEFAULT_SIDEBAR_BLOCKS)
+    .map(parseBarEntry)
+    .filter((entry) => entry && entry.id !== ownId)
   return {
     width,
-    spaceWidgets,
     blocks,
-    widget,
-    header: !(plain && sidebar.header === false),
+    spaceWidgets,
     tooltips: !(plain && sidebar.tooltips === false),
     misplaced: typeof sidebar === "string" || (plain && ("id" in sidebar || "source" in sidebar || "type" in sidebar)),
   }
@@ -858,101 +847,8 @@ export function publicTerminal(t) {
     label: String(t && t.label || ""),
     title: String(t && t.title || ""),
     status: status(t && t.status),
-    focused: !!(t && t.focused === true),
     statusChangedAt: number(t && (t.statusChangedAt !== undefined ? t.statusChangedAt : t.status_changed_at)),
   }
-}
-
-const STATUS_RANK = { waiting: 3, done: 2, working: 1 }
-
-// Every terminal reporting an active agent status across all spaces, as a
-// widget sees it.
-export function publicAgents(rows, palette) {
-  const out = []
-  const pal = palette && palette.length > 0 ? palette : DEFAULT_PALETTE
-  for (const row of (rows || [])) {
-    if (!row || !Array.isArray(row.terminals)) continue
-    const color = row.id === "home" ? "" : badgeColor(row.label, pal)
-    for (const t of row.terminals) {
-      const s = status(t && t.status)
-      if (!s) continue
-      out.push({
-        address: String(t.address || ""),
-        space: String(row.id || ""),
-        spaceLabel: row.label ? String(row.label) : String(row.id || ""),
-        spaceIcon: typeof row.icon === "string" ? row.icon : "",
-        spaceColor: color,
-        tab: String(t.tab || ""),
-        folder: String(t.folder || ""),
-        program: String(t.program || ""),
-        label: String(t.label || ""),
-        title: String(t.title || ""),
-        status: s,
-        focused: t.focused === true,
-        statusChangedAt: number(t.statusChangedAt !== undefined ? t.statusChangedAt : t.status_changed_at),
-      })
-    }
-  }
-  return out
-}
-
-// Sorts agents by urgency (`waiting` > `done` > `working`) and recency
-// (`priority`, default), or preserves space/terminal order (`space`).
-export function sortAgents(agents, mode) {
-  const list = (agents || []).slice()
-  if (mode === "space") return list
-  return list
-    .map((agent, index) => ({ agent, index }))
-    .sort((a, b) => {
-      const ra = STATUS_RANK[a.agent.status] || 0
-      const rb = STATUS_RANK[b.agent.status] || 0
-      if (rb !== ra) return rb - ra
-      const ta = number(a.agent.statusChangedAt)
-      const tb = number(b.agent.statusChangedAt)
-      if (tb !== ta) return tb - ta
-      return a.index - b.index
-    })
-    .map((entry) => entry.agent)
-}
-
-// The most urgent status among `agents` (`waiting` > `done` > `working`), or "".
-export function urgentStatus(agents) {
-  let best = ""
-  let rank = 0
-  for (const a of (agents || [])) {
-    const r = STATUS_RANK[a && a.status] || 0
-    if (r > rank) {
-      rank = r
-      best = a.status
-    }
-  }
-  return best
-}
-
-// A concise human-readable title for an agent row: cleans leading status
-// spinners/glyphs from the window title, ignores bare paths or redundant
-// program/host titles, and falls back to program, label, or space name.
-export function agentTitle(agent) {
-  if (!agent) return ""
-  const fallback = agent.program || agent.label || agent.spaceLabel || ""
-  const raw = String(agent.title || "").trim()
-  if (!raw) return fallback
-  const stripped = raw.replace(/^(?:\[ [!.] \] |[\u2800-\u28ff\u2733\u2734\u2726\u2727\u25cf\u25cb\u23f3\u270b\u26a1*•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+\s*[-–—:]?\s*)+/, "").trim()
-  if (!stripped) return fallback
-  if (/^[~/]|^[A-Za-z]:\\/.test(stripped)) return fallback
-  if (stripped.includes("@") && stripped.includes(":")) return fallback
-  return stripped
-}
-
-// Formats an elapsed duration in milliseconds as `<1m`, `4m`, `2h`, `3d`.
-export function formatDuration(ms) {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return ""
-  const mins = Math.floor(ms / 60000)
-  if (mins < 1) return "<1m"
-  if (mins < 60) return mins + "m"
-  const hours = Math.floor(mins / 60)
-  if (hours < 24) return hours + "h"
-  return Math.floor(hours / 24) + "d"
 }
 
 // The space shown on a monitor as a widget in a slot sees it, apart from

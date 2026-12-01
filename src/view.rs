@@ -76,8 +76,6 @@ struct Terminal<'a> {
     title: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<Status>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    focused: bool,
     #[serde(skip_serializing_if = "is_zero")]
     status_changed_at: u64,
 }
@@ -109,7 +107,6 @@ pub(crate) fn state<'a>(
     snapshot: &'a Snapshot,
     live: &Live,
     rows: &'a [Row],
-    focused_window: Option<&str>,
     status_changed_at: &HashMap<String, u64>,
 ) -> State<'a> {
     let focused = snapshot.screens.iter().find(|screen| screen.focused);
@@ -124,7 +121,7 @@ pub(crate) fn state<'a>(
             .collect(),
         spaces: rows
             .iter()
-            .map(|row| space(row, focused_window, status_changed_at))
+            .map(|row| space(row, status_changed_at))
             .collect(),
     }
 }
@@ -160,7 +157,6 @@ fn monitor<'a>(screen: &'a Screen, snapshot: &Snapshot, live: &Live, rows: &[Row
 fn terminal<'a>(
     space: &str,
     t: &'a TerminalRow,
-    focused_window: Option<&str>,
     status_changed_at: &HashMap<String, u64>,
 ) -> Terminal<'a> {
     Terminal {
@@ -171,7 +167,6 @@ fn terminal<'a>(
         label: &t.label,
         title: &t.title,
         status: t.status,
-        focused: focused_window == Some(t.address.as_str()),
         status_changed_at: t
             .status
             .and_then(|_| status_changed_at.get(&t.address).copied())
@@ -179,11 +174,7 @@ fn terminal<'a>(
     }
 }
 
-fn space<'a>(
-    row: &'a Row,
-    focused_window: Option<&str>,
-    status_changed_at: &HashMap<String, u64>,
-) -> Space<'a> {
+fn space<'a>(row: &'a Row, status_changed_at: &HashMap<String, u64>) -> Space<'a> {
     Space {
         id: &row.id,
         label: &row.label,
@@ -198,7 +189,7 @@ fn space<'a>(
         terminals: row
             .terminals
             .iter()
-            .map(|t| terminal(&row.id, t, focused_window, status_changed_at))
+            .map(|t| terminal(&row.id, t, status_changed_at))
             .collect(),
     }
 }
@@ -218,7 +209,7 @@ mod tests {
             shows: name::locate(-5, "chat"),
         });
         let live = Live::default();
-        let state = state(&snapshot, &live, &[], None, &HashMap::new());
+        let state = state(&snapshot, &live, &[], &HashMap::new());
         assert_eq!(state.focused, Some("eDP-1"));
         assert_eq!(state.monitors[0].space, HOME);
         assert_eq!(state.monitors[0].tab, None);

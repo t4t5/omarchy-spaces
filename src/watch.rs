@@ -312,13 +312,7 @@ pub fn watch(sounds: bool) -> Result<()> {
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows, restoring));
         }
-        let json = serde_json::to_string(&view::state(
-            &snapshot,
-            &live,
-            &rows,
-            focused.as_deref(),
-            &status_changed,
-        ))?;
+        let json = serde_json::to_string(&view::state(&snapshot, &live, &rows, &status_changed))?;
         if json != printed {
             // Nobody reading any more: done.
             if writeln!(out, "{json}").and_then(|()| out.flush()).is_err() {
@@ -575,12 +569,21 @@ mod tests {
     fn tracks_when_each_window_status_changed() {
         let mut since = HashMap::new();
         let mut statuses = HashMap::from([("0x1".into(), status::Status::Working)]);
-        assert_eq!(update_status_since(&mut since, &statuses, 1000).get("0x1"), Some(&1000));
+        assert_eq!(
+            update_status_since(&mut since, &statuses, 1000).get("0x1"),
+            Some(&1000)
+        );
         // Same status keeps its original timestamp.
-        assert_eq!(update_status_since(&mut since, &statuses, 2000).get("0x1"), Some(&1000));
+        assert_eq!(
+            update_status_since(&mut since, &statuses, 2000).get("0x1"),
+            Some(&1000)
+        );
         // Status change updates the timestamp.
         statuses.insert("0x1".into(), status::Status::Waiting);
-        assert_eq!(update_status_since(&mut since, &statuses, 3000).get("0x1"), Some(&3000));
+        assert_eq!(
+            update_status_since(&mut since, &statuses, 3000).get("0x1"),
+            Some(&3000)
+        );
         // Cleared status is pruned.
         statuses.clear();
         assert!(update_status_since(&mut since, &statuses, 4000).is_empty());
@@ -592,7 +595,11 @@ mod tests {
         let mut snapshot = live::Snapshot::default();
         snapshot.space_windows.push(live::SpaceWindow {
             address: "0x55a4".into(),
-            place: terminal::Place { pid: 1, nth: 0, of: 1 },
+            place: terminal::Place {
+                pid: 1,
+                nth: 0,
+                of: 1,
+            },
             space: "s1".into(),
             tab: Some(1),
             class: "kitty".into(),

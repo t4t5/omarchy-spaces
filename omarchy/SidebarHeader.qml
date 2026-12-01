@@ -3,9 +3,11 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import qs.Commons
 
-// The built-in sidebar header block: title and collapse toggle. Used at the
-// top of the sidebar when its header is not on the bar (or wherever placed as
-// `"header"` in `sidebar.widgets`).
+// The sidebar's header (`"header"` in `sidebar.widgets`): its title, then the
+// toggle. On the rail the toggle takes the icon column; as the sidebar
+// expands it rides the cut to the right, where a row's highlight ends, and
+// the title shows in the room it leaves, starting in line with the badges.
+// It hides, taking no room, while the header is on the bar (TabsWidget.qml).
 Item {
   id: root
 
@@ -25,6 +27,7 @@ Item {
   readonly property string fontFamily: Style.font.family
   readonly property string titleText: root.settings && typeof root.settings.title === "string" ? root.settings.title : "Spaces"
 
+  visible: !!root.sidebar && !root.sidebar.headerOnBar
   implicitHeight: root.slot
 
   Item {

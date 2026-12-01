@@ -6,11 +6,13 @@ import qs.Commons
 import qs.Commons as Commons
 import "Spaces.mjs" as Spaces
 
-// Composes the sidebar's content inside `Base.qml`'s `sidebarPart`: either a
-// full-replacement widget (`sidebar.widget`, mirroring `tabsWidget`), or a
-// vertical stack of blocks (`sidebar.widgets`, defaulting to `["spaces",
-// "search"]`) where built-in blocks (`header`, `spaces`, `agents`, `search`)
-// and custom QML / plugin widgets share one layout and one public API.
+// The sidebar's blocks, stacked down it in the order `sidebar.widgets` gives
+// (by default its header, the spaces and the search), drawn on the base by
+// the left edge (Base.qml). Spaces' own blocks and widgets of yours share
+// the column: each block is as tall as its widget would be, or `height`, and
+// those with a `weight` (the spaces, by default) share what's left. A widget
+// of yours gets `spaces` (SpacesApi.qml), as a tabs widget does, and
+// `sidebar`, how far the sidebar is expanded on its screen.
 Item {
   id: root
 
@@ -25,12 +27,10 @@ Item {
   readonly property string home: Quickshell.env("HOME") || ""
   readonly property var now: root.sidebar ? root.sidebar.now : Spaces.EMPTY
   readonly property string screenName: root.screen ? root.screen.name : ""
-  readonly property var live: Spaces.monitorNamed(root.now, root.screenName)
   readonly property color accent: Commons.Color.accent
   readonly property color selectedBackground: Commons.Color.menu.selectedBackground
   readonly property color hoverBackground: Qt.rgba(selectedBackground.r, selectedBackground.g, selectedBackground.b, selectedBackground.a * 0.6)
   readonly property var statusColors: root.controller ? root.controller.statusColors : null
-  readonly property var palette: root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE
 
   readonly property int margin: root.sidebar ? root.sidebar.inset : Style.spacing.sm
   readonly property int slot: root.sidebar ? root.sidebar.cell : 0
@@ -47,127 +47,48 @@ Item {
   readonly property var slotConfig: root.sidebarSlot || Spaces.sidebarSlot({}, "com.t4t5.spaces")
   readonly property var spaceWidgets: root.slotConfig.spaceWidgets || []
 
-  readonly property var effectiveBlocks: {
-    var list = (root.slotConfig.blocks || []).slice()
-    var hasHeader = list.some(function(entry) { return Spaces.isBuiltinSidebarBlock(entry) && entry.id === "header" })
-    if (root.sidebar && !root.sidebar.headerOnBar && root.slotConfig.header !== false && !hasHeader) {
-      list.unshift({ id: "header", settings: {} })
-    }
-    return list
-  }
-
-  function run(args) {
-    Quickshell.execDetached(args)
-  }
-
-  // Unified public Spaces API injected as `spaces` into sidebar widgets
-  // (built-in `agents`, custom blocks in `sidebar.widgets`, and full
-  // replacements in `sidebar.widget`).
-  QtObject {
+  SpacesApi {
     id: spacesApi
-    readonly property int version: 1
-    readonly property var space: Spaces.publicSpace(root.now, root.live.space)
-    readonly property var spaces: root.now.spaces.map(Spaces.publicSpaceRow)
-    readonly property var agents: Spaces.publicAgents(root.now.spaces, root.palette)
-    readonly property var tabs: root.live.tabs.map(Spaces.publicTab)
-    readonly property string focusedMonitor: root.now.focused
-    readonly property var monitors: root.now.monitors.map(function(m) {
-      return {
-        name: m.name,
-        space: m.space,
-        tab: m.tab,
-        tabs: m.tabs.map(Spaces.publicTab),
-      }
-    })
-    readonly property bool sidebarOpen: root.expandedHere
-
-    function goToSpace(id) { root.run(["space", "go", "--no-warp", String(id)]) }
-    function goToTab(target) { root.run(["space", "tab", "go", "--no-warp", String(target)]) }
-    function goToWindow(address) { root.run(["space", "window", "go", String(address)]) }
-    function newSpace() { if (root.sidebar) root.sidebar.newSpace(); else root.run(["space", "new"]) }
-    function newTab() { root.run(["space", "tab", "new"]) }
-    function reorderSpace(id, position) { root.run(["space", "reorder", String(id), String(position)]) }
-    function renameSpace(id) {
-      if (!root.controller) return
-      var target = String(id || "")
-      if (!target) {
-        root.controller.renameSpace()
-        return
-      }
-      var row = root.now.spaces.find(function(r) { return r.id === target })
-      if (row) root.controller.startRename(row)
-    }
-    function openSpaceMenu(id, x, y) {
-      if (root.controller) root.controller.openMenu(String(id), x, y, root.screen)
-    }
-    function toggleSidebar() { if (root.sidebar) root.sidebar.toggleSidebar(root.screen) }
-    function search() { if (root.sidebar) root.sidebar.search() }
-    function run(args) {
-      if (Array.isArray(args) && args.length > 0) root.run(args)
-    }
+    now: root.now
+    screenName: root.screenName
+    sidebar: root.sidebar
+    controller: root.controller
+    screenOf: function() { return root.screen }
+    // The base's window covers its screen.
+    windowTop: function() { return 0 }
   }
 
-  // Per-screen sidebar geometry and focus helpers injected as `sidebar` into
-  // public sidebar widgets so they can adapt smoothly between collapsed rail
-  // and expanded panel.
+  // What a widget of yours gets as `sidebar`: whether the sidebar is expanded
+  // on its screen, how far (from 0 on the rail to 1), how wide the rail's
+  // column of icons is, and how much of the block shows as it slides.
   QtObject {
     id: sidebarApi
     readonly property bool opened: root.expandedHere
-    readonly property real shownWidth: root.shownWidth
-    readonly property int panelWidth: root.sidebar ? root.sidebar.panelWidth : 0
-    readonly property int railWidth: root.sidebar ? root.sidebar.railWidth : 0
-    readonly property bool railHidden: !!root.sidebar && root.sidebar.railHidden
     readonly property real expansion: root.expansion
-    readonly property real textShown: root.textShown
     readonly property int slot: root.slot
-    readonly property int margin: root.margin
-    readonly property int badgeSize: root.sidebar ? root.sidebar.badgeSize : 0
-    readonly property int badgeRadius: root.sidebar ? root.sidebar.badgeRadius : 0
-    readonly property int controlSize: root.sidebar ? root.sidebar.controlSize : 0
-    readonly property real highlightWidth: root.highlightWidth
-    readonly property int textX: root.slot + (root.sidebar ? root.sidebar.textGap : 0)
-    readonly property string screen: root.screenName
-    readonly property bool tooltips: !root.sidebar || root.sidebar.tooltips
-
-    function requestKeys(handler, onRelease) {
-      if (root.controller) root.controller.requestKeys(handler, onRelease)
-    }
-    function releaseKeys(handler) {
-      if (root.controller) root.controller.releaseKeys(handler || null)
-    }
+    readonly property real visibleWidth: root.highlightWidth
   }
 
-  // Shared helper for hosting a public sidebar widget: either a built-in
-  // component (like `AgentsWidget`), a registered bar widget by id, or a
-  // custom QML module (`{ id, type: "qml" }` or `{ source }`).
-  component PublicWidgetHost: Item {
+  // A widget of yours: a plugin's bar widget by its id, or a QML module of
+  // your own (`{ id, type: "qml" }` or `{ source }`), handed what it has
+  // properties for once it loads, and again as they change.
+  component WidgetHost: Item {
     id: host
     property var entry: null
-    property Component builtinComponent: null
     property real maxHeight: 0
-    readonly property string customUrl: host.builtinComponent ? "" : Spaces.customModuleUrl(host.entry, root.home)
+    readonly property string customUrl: Spaces.customModuleUrl(host.entry, root.home)
     readonly property var registered: {
       var registry = root.widgetRegistry
-      if (host.builtinComponent || !host.entry || !host.entry.id || host.customUrl || !registry) return null
+      if (!host.entry || !host.entry.id || host.customUrl || !registry) return null
       var revision = registry.revision
       var widgets = registry.widgets
       return widgets && widgets[host.entry.id] ? widgets[host.entry.id].component : null
     }
-    readonly property var item: builtinLoader.item || registryLoader.item || moduleLoader.item
-    readonly property bool found: !!host.item
-
-    Loader {
-      id: builtinLoader
-      active: !!host.builtinComponent
-      sourceComponent: host.builtinComponent
-      width: host.width
-      height: host.height
-      onLoaded: host.inject()
-    }
+    readonly property var item: registryLoader.item || moduleLoader.item
 
     Loader {
       id: registryLoader
-      active: !host.builtinComponent && !!host.registered
+      active: !!host.registered
       sourceComponent: host.registered
       width: host.width
       height: host.height
@@ -176,7 +97,7 @@ Item {
 
     Loader {
       id: moduleLoader
-      active: !host.builtinComponent && !!host.entry && host.customUrl !== ""
+      active: !!host.entry && host.customUrl !== ""
       source: active ? host.customUrl : ""
       width: host.width
       height: host.height
@@ -190,10 +111,7 @@ Item {
       target: root
       function onForegroundChanged() { host.give("foreground", root.foreground) }
       function onAccentChanged() { host.give("accent", root.accent) }
-      function onHoverBackgroundChanged() { host.give("hoverBackground", root.hoverBackground) }
-      function onSelectedBackgroundChanged() { host.give("selectedBackground", root.selectedBackground) }
       function onStatusColorsChanged() { host.give("statusColors", root.statusColors) }
-      function onPaletteChanged() { host.give("palette", root.palette) }
     }
 
     function give(name, value) {
@@ -207,32 +125,13 @@ Item {
       host.give("sidebar", sidebarApi)
       host.give("foreground", root.foreground)
       host.give("accent", root.accent)
-      host.give("hoverBackground", root.hoverBackground)
-      host.give("selectedBackground", root.selectedBackground)
       host.give("statusColors", root.statusColors)
-      host.give("palette", root.palette)
       host.give("maxHeight", host.maxHeight)
     }
   }
 
-  Component {
-    id: agentsComponent
-    AgentsWidget {}
-  }
-
-  // Full-sidebar replacement (`sidebar.widget`). Falls back to the composed
-  // block stack until it loads (or if it never does).
-  PublicWidgetHost {
-    id: replacementHost
-    anchors.fill: parent
-    entry: root.slotConfig.widget
-    maxHeight: root.height
-  }
-
-  // Composed vertical block stack (`sidebar.widgets`).
   Item {
     id: stack
-    visible: !replacementHost.found
     anchors.fill: parent
     anchors.margins: root.margin
 
@@ -258,7 +157,7 @@ Item {
 
     Repeater {
       id: blocks
-      model: root.effectiveBlocks
+      model: root.slotConfig.blocks || []
       onItemAdded: stack.revision++
       onItemRemoved: stack.revision++
 
@@ -271,30 +170,15 @@ Item {
         readonly property var entrySettings: (entry && entry.settings) || {}
         readonly property bool isBuiltin: Spaces.isBuiltinSidebarBlock(entry)
         readonly property string builtinId: isBuiltin ? entry.id : ""
-        // Built-in `agents` uses the public widget host directly so it runs on
-        // the exact same API as external sidebar widgets.
-        readonly property bool isPublic: !isBuiltin || builtinId === "agents"
-        readonly property var item: isPublic ? publicHost.item : (headerLoader.item || spacesLoader.item || searchLoader.item)
+        readonly property var item: isBuiltin ? (headerLoader.item || spacesLoader.item || searchLoader.item) : widgetHost.item
 
         readonly property bool shown: !!item && item.visible
         readonly property real natural: shown ? Math.max(0, Number(item.implicitHeight) || 0) : 0
         readonly property real explicitHeight: typeof entrySettings.height === "number" && entrySettings.height > 0 ? entrySettings.height : 0
-        readonly property real weight: {
-          if (typeof entrySettings.weight === "number") return Math.max(0, entrySettings.weight)
-          if (item && typeof item.sidebarWeight === "number") return Math.max(0, item.sidebarWeight)
-          if (item && item.fillHeight === true) return 1
-          return builtinId === "spaces" ? 1 : 0
-        }
-        readonly property real minHeight: {
-          if (typeof entrySettings.minHeight === "number") return Math.max(0, entrySettings.minHeight)
-          if (item && typeof item.sidebarMinHeight === "number") return Math.max(0, item.sidebarMinHeight)
-          return 0
-        }
-        readonly property real maxHeightLimit: {
-          if (typeof entrySettings.maxHeight === "number") return Math.max(0, entrySettings.maxHeight)
-          if (item && typeof item.sidebarMaxHeight === "number") return Math.max(0, item.sidebarMaxHeight)
-          return 0
-        }
+        readonly property real weight: typeof entrySettings.weight === "number"
+          ? Math.max(0, entrySettings.weight) : builtinId === "spaces" ? 1 : 0
+        readonly property real minHeight: typeof entrySettings.minHeight === "number" ? Math.max(0, entrySettings.minHeight) : 0
+        readonly property real maxHeightLimit: typeof entrySettings.maxHeight === "number" ? Math.max(0, entrySettings.maxHeight) : 0
         readonly property real budgetHeight: {
           var limit = blockHost.maxHeightLimit
           if (limit > 0) return limit <= 1 ? Math.round(stack.height * limit) : Math.round(limit)
@@ -313,11 +197,11 @@ Item {
         }
         clip: true
 
-        // Internal built-in blocks (`header`, `spaces`, `search`). Each has
-        // its own Loader so bindings are set before creation.
+        // Spaces' own blocks, each in a Loader of its own so its bindings are
+        // set as it's made.
         Loader {
           id: headerLoader
-          active: !blockHost.isPublic && blockHost.builtinId === "header"
+          active: blockHost.builtinId === "header"
           anchors.fill: parent
           sourceComponent: SidebarHeader {
             sidebar: root.sidebar
@@ -333,7 +217,7 @@ Item {
 
         Loader {
           id: spacesLoader
-          active: !blockHost.isPublic && blockHost.builtinId === "spaces"
+          active: blockHost.builtinId === "spaces"
           anchors.fill: parent
           sourceComponent: SidebarList {
             sidebar: root.sidebar
@@ -349,7 +233,7 @@ Item {
 
         Loader {
           id: searchLoader
-          active: !blockHost.isPublic && blockHost.builtinId === "search"
+          active: blockHost.builtinId === "search"
           anchors.fill: parent
           sourceComponent: SidebarSearch {
             sidebar: root.sidebar
@@ -362,13 +246,11 @@ Item {
           }
         }
 
-        // Public widgets (`agents` built-in + custom QML + plugin widgets).
-        PublicWidgetHost {
-          id: publicHost
-          visible: blockHost.isPublic
+        WidgetHost {
+          id: widgetHost
+          visible: !blockHost.isBuiltin
           anchors.fill: parent
-          entry: blockHost.isPublic ? blockHost.entry : null
-          builtinComponent: blockHost.builtinId === "agents" ? agentsComponent : null
+          entry: blockHost.isBuiltin ? null : blockHost.entry
           maxHeight: blockHost.budgetHeight
         }
       }

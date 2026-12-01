@@ -165,42 +165,21 @@ BarWidget {
   }
 
   // What a widget in the `tabs` slot gets as `spaces`, if it has the property.
-  // Fields are added without changing `version`; changing or removing one
-  // bumps it, so a widget can tell what it's been given.
-  QtObject {
+  SpacesApi {
     id: spacesApi
-    readonly property int version: 1
-    // The space shown on this bar's screen:
-    // `{ id, label, named, icon, folder, meta, status, terminals }`
-    // (Spaces.publicSpace), all spaces (Spaces.publicSpaceRow), and its tabs:
-    // `{ id, slot, label, named, status, active }` (Spaces.publicTab).
-    readonly property var space: Spaces.publicSpace(root.watchState, root.live.space)
-    readonly property var spaces: root.watchState.spaces.map(Spaces.publicSpaceRow)
-    readonly property var tabs: root.live.tabs.map(Spaces.publicTab)
-    readonly property bool sidebarOpen: !!root.sidebar && root.sidebar.opened
-      && !!root.sidebar.screen && root.sidebar.screen.name === root.screenName
-    // The tab being renamed, by its id, the name typed so far, and whether all
-    // of it is selected (so the next keypress replaces it).
-    readonly property string renaming: {
-      var id = root.controller ? root.controller.renaming : ""
-      return id && root.live.tabs.some(function(tab) { return tab.id === id }) ? id : ""
+    now: root.watchState
+    screenName: root.screenName
+    sidebar: root.sidebar
+    controller: root.controller
+    screenOf: function() {
+      var window = root.QsWindow.window
+      return window ? window.screen : null
     }
-    readonly property string renameText: spacesApi.renaming && root.controller ? root.controller.nameText : ""
-    readonly property bool renameSelected: spacesApi.renaming !== "" && !!root.controller
-      && root.controller.nameSelected && spacesApi.renameText !== ""
-
-    // A tab by its id, or its number. It's for a click, so the pointer stays
-    // where it is.
-    function goToTab(target) { root.run(["space", "tab", "go", "--no-warp", String(target)]) }
-    function newTab() { root.run(["space", "tab", "new"]) }
-    // Starts renaming a tab, by its id, or ("") the one you are on. Spaces
-    // takes the keys: Enter keeps the name, Escape drops it.
-    function renameTab(id) { if (root.controller) root.controller.renameTab(String(id || "")) }
-    // Moves a tab to a position, from 1.
-    function reorderTab(id, position) { root.run(["space", "tab", "reorder", String(id), String(position)]) }
-    // Opens a tab's menu at a point on the bar's window: `mapToItem(null, x, y)`.
-    function openTabMenu(id, x, y) { root.openTabMenu(String(id), x, y) }
-    function toggleSidebar() { root.toggleSidebar() }
+    // A bar along the bottom has its window at the bottom of the screen.
+    windowTop: function() {
+      var window = root.QsWindow.window
+      return window && window.screen && root.bar && root.bar.position === "bottom" ? window.screen.height - window.height : 0
+    }
   }
 
   // The background, from the screen's edge to where the windows begin, over
