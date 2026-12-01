@@ -16,7 +16,7 @@ Windows of one process (Ghostty's that you open yourself, `foot --server`'s) are
 
 ## `omarchy/`: the shell plugin
 
-The tabs are a bar widget (`TabsWidget.qml`), and `Base.qml` draws the sidebar under the windows. Their logic is in `Controller.qml`, `Sidebar.qml`, `SidebarList.qml` and `Spaces.mjs`.
+The tabs are a bar widget (`TabsWidget.qml`), and `Base.qml` draws the sidebar under the windows, or above them with `[sidebar] overlay = true`. The watch includes this setting as `sidebar_overlay`, updated when `config.toml` changes. Their logic is in `Controller.qml`, `Sidebar.qml`, `SidebarList.qml` and `Spaces.mjs`.
 
 Both draw what one `space watch` says (`src/view.rs`). The plugin's service runs it (`Watch.qml`) and restarts it when it ends, as it does when Hyprland restarts or `space` is reinstalled. Each line is all of it as of one moment: where you are, each monitor's tabs and the spaces. The plugin binds to the last one, and neither copies it nor asks Hyprland where you are as well, as the two would come apart.
 

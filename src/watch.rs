@@ -296,7 +296,8 @@ pub fn watch(sounds: bool) -> Result<()> {
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows, restoring));
         }
-        let json = serde_json::to_string(&view::state(&snapshot, &live, &rows))?;
+        let sidebar_overlay = config.as_ref().is_some_and(|config| config.sidebar.overlay);
+        let json = serde_json::to_string(&view::state(&snapshot, &live, &rows, sidebar_overlay))?;
         if json != printed {
             // Nobody reading any more: done.
             if writeln!(out, "{json}").and_then(|()| out.flush()).is_err() {

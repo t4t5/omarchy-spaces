@@ -11,8 +11,9 @@ import qs.Commons
 // so it reads as one piece with the bar above it. The surface covers the
 // screen but reserves no room and takes clicks only on the sidebar; the
 // sidebar's own panels reserve its room (Sidebar.qml), so the windows slide
-// aside to uncover it. Laid out at its whole width, it is cut off where the
-// windows begin: the rail on every screen but the one it expands on.
+// aside to uncover it. With overlay enabled it draws above the windows and
+// only the rail's room is reserved. Laid out at its whole width, it is cut off
+// at the revealed edge: the rail on every screen but the one it expands on.
 Scope {
   id: root
 
@@ -41,6 +42,21 @@ Scope {
       id: base
       required property var modelData
       screen: modelData
+      readonly property bool overlay: !!root.sidebar && root.sidebar.overlay
+      property bool remapping: false
+      visible: !remapping
+
+      // The watch can enable overlay after this surface has been mapped.
+      // Remap it so the compositor moves it between the bottom and top layers.
+      onOverlayChanged: {
+        remapping = true
+        remap.restart()
+      }
+      Timer {
+        id: remap
+        interval: 50
+        onTriggered: base.remapping = false
+      }
 
       // The bar's thickness on this screen, where it runs along `edge`.
       function barOn(edge) {
@@ -56,7 +72,7 @@ Scope {
       readonly property bool expanding: !!root.sidebar && !!root.sidebar.screen
         && root.sidebar.screen.name === base.modelData.name
       WlrLayershell.namespace: "omarchy-spaces-base"
-      WlrLayershell.layer: WlrLayer.Bottom
+      WlrLayershell.layer: base.overlay ? WlrLayer.Top : WlrLayer.Bottom
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
       Rectangle {

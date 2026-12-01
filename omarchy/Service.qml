@@ -79,6 +79,7 @@ Item {
   // What the sidebar and the bars show, for `just stress` to check.
   function shown() {
     return JSON.stringify({
+      sidebar: { opened: sidebarItem.opened, overlay: sidebarItem.overlay, railHidden: sidebarItem.railHidden },
       space: sidebarItem.shownRows.filter(function(row) { return row.active }).map(function(row) { return row.id }),
       focused: watchItem.now.focused,
       monitors: watchItem.now.monitors.map(function(m) { return { name: m.name, space: m.space, tab: m.tab } }),

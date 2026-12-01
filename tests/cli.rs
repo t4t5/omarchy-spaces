@@ -3018,6 +3018,22 @@ impl Drop for Watch {
 }
 
 #[test]
+fn watch_follows_sidebar_overlay_config_without_window_events() {
+    use std::time::Duration;
+    let env = Env::new();
+    let watch = Watch::start(&env);
+    let within = Duration::from_secs(2);
+    assert_eq!(watch.next_state(within)["sidebar_overlay"], false);
+
+    for overlay in [true, false, true] {
+        env.write_config(&format!("[sidebar]\noverlay = {overlay}\n"));
+        assert_eq!(watch.next_state(within)["sidebar_overlay"], overlay);
+    }
+    fs::remove_file(env.home().join(".config/omarchy-spaces/config.toml")).unwrap();
+    assert_eq!(watch.next_state(within)["sidebar_overlay"], false);
+}
+
+#[test]
 fn watch_prints_the_spaces_again_as_they_change() {
     use std::time::Duration;
     let env = Env::new();

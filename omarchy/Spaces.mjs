@@ -5,12 +5,13 @@
 const VERSION = 2
 
 // Before there is any.
-export const EMPTY = { space: "", focused: "", monitors: [], spaces: [] }
+export const EMPTY = { space: "", focused: "", sidebarOverlay: false, monitors: [], spaces: [] }
 const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
 
 // A line of `space watch`, or throws with a readable message:
 //   space:    `space`'s version (`Cargo.toml`), "" if omitted
 //   focused:  the monitor you are on, by name
+//   sidebar_overlay: whether expanding the sidebar covers the windows
 //   monitors: [{ name, space, tab, refresh, tiled, tabs }], the space and tab
 //             each shows, by their ids (tab "" on a workspace without a
 //             number), and the tabs its bar does: [{ id, slot, label, named,
@@ -34,6 +35,7 @@ export function parseState(text) {
   return {
     space: typeof state.space === "string" ? state.space : "",
     focused: typeof state.focused === "string" ? state.focused : "",
+    sidebarOverlay: state.sidebar_overlay === true,
     monitors: state.monitors
       .filter((monitor) => monitor && typeof monitor.name === "string" && typeof monitor.space === "string")
       .map((monitor) => ({

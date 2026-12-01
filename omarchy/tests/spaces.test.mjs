@@ -46,6 +46,14 @@ test("says when space watch isn't one it can read", () => {
   assert.throws(() => parseState(line([], { version: 1 })), (e) => /different versions/.test(e.message) && isVersionError(e))
 })
 
+test("sidebar overlay is opt-in and older watch lines keep moving windows", () => {
+  assert.equal(EMPTY.sidebarOverlay, false)
+  assert.equal(parseState(line([])).sidebarOverlay, false)
+  assert.equal(parseState(line([], { sidebar_overlay: true })).sidebarOverlay, true)
+  assert.equal(parseState(line([], { sidebar_overlay: false })).sidebarOverlay, false)
+  assert.equal(parseState(line([], { sidebar_overlay: "true" })).sidebarOverlay, false)
+})
+
 test("tells when the plugin and space are on different versions", () => {
   assert.equal(parseManifestVersion('{"version":"0.2.0"}'), "0.2.0")
   assert.equal(parseManifestVersion("nope"), "")

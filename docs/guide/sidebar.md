@@ -12,6 +12,15 @@ A key bound to `spaces.toggle_rail()` hides the rail, so your windows reach the 
 
 Click the logo above the rail, or press a key bound to `spaces.toggle_sidebar()`, to expand it and see each space's name. Your windows and the bar's tabs slide aside to reveal it, and the keyboard stays with your windows. A key bound to `spaces.find_space()` searches it, expanding it first if it's collapsed. See [Keys](keys.md).
 
+To expand the sidebar over the windows instead, set this in `~/.config/omarchy-spaces/config.toml`:
+
+```toml
+[sidebar]
+overlay = true
+```
+
+The collapsed rail keeps its room, but expanding no longer moves or resizes windows. A hidden rail still takes no room. The bar's tabs keep sliding aside for the sidebar's header, and search and the space menus work as before. This is off by default, and changes apply live. It requires both the plugin and a `space` build that supports the setting.
+
 ## Icons
 
 Right-click a space to give its badge an icon in place of its letters: a Nerd Font glyph, an emoji, or a custom image file (`png`, `svg`, `jpg`, `webp`, `ico`). Tab switches between glyphs and emoji, type to search both at once, or click **Choose image from Files…** (or press `Ctrl+O`) to pick a logo from Files. The badge shows the icon under the cursor until you pick one.

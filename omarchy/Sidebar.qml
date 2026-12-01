@@ -10,11 +10,12 @@ import "Spaces.mjs" as Spaces
 
 // The spaces sidebar: its rows, search and cursor, geometry, slide animation,
 // and exclusive-zone reservation. The base (Base.qml) draws it by the left
-// edge, under the windows. Collapsed, it is a rail down every screen, as wide
-// as the badges each row starts with, so the spaces always have their column
-// and the windows and the bar's tabs sit beside it. Expanding it claims its
-// whole width on one screen, so Hyprland slides the windows aside and they
-// uncover the rest of each row; collapsing slides them back over it. Where
+// edge, under the windows unless overlay is on. Collapsed, it is a rail down
+// every screen, as wide as the badges each row starts with, so the spaces
+// always have their column and the windows and the bar's tabs sit beside it.
+// Expanding it normally claims its whole width on one screen, so Hyprland
+// slides the windows aside to uncover each row; overlay leaves them in place.
+// Collapsing returns to the rail. Where
 // nothing covers it, it is cut off where the windows would be. Picking a space
 // runs `space go`, which stays the only thing that knows how spaces map to
 // workspaces.
@@ -36,6 +37,7 @@ Item {
   property var watch: null
   property var controller: null
   readonly property var now: root.watch ? root.watch.now : Spaces.EMPTY
+  readonly property bool overlay: root.now.sidebarOverlay === true
 
   // Whether the sidebar is expanded, and whether you are searching it, which
   // holds the keyboard. `searchOnly` marks one expanded only for the search.
@@ -362,7 +364,7 @@ Item {
   // Whether there are tiled windows on its screen, which Hyprland moves when
   // the sidebar claims or returns its width. Floating ones stay put.
   function windowsToMove() {
-    return !!root.screen && Spaces.monitorNamed(root.now, root.screen.name).tiled
+    return !root.overlay && !!root.screen && Spaces.monitorNamed(root.now, root.screen.name).tiled
   }
 
   Process {
@@ -404,7 +406,8 @@ Item {
 
   // On each screen, a one-pixel-wide panel on a top layer, drawing nothing
   // and taking no clicks, that reserves the sidebar's width, the rail's or the
-  // whole of it, which makes Hyprland move the windows. Hyprland reserves room
+  // whole of it, which makes Hyprland move the windows. Overlay keeps only the
+  // rail's reservation, even while expanded. Hyprland reserves room
   // for surfaces in the order they were mapped, and the shell makes the bar
   // first, so this reserves room below a top bar and the bar never moves.
   //
@@ -425,7 +428,7 @@ Item {
       anchors { left: true; top: true; bottom: true }
       implicitWidth: 1
       exclusionMode: ExclusionMode.Normal
-      exclusiveZone: expanded ? root.panelWidth : root.railRoom
+      exclusiveZone: !root.overlay && expanded ? root.panelWidth : root.railRoom
       mask: Region {}
       color: "transparent"
       WlrLayershell.namespace: "omarchy-spaces-sidebar-room"

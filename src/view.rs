@@ -29,6 +29,8 @@ pub(crate) struct State<'a> {
     space: &'static str,
     /// The monitor you are on, by name.
     focused: Option<&'a str>,
+    /// Whether expanding the sidebar covers windows rather than moving them.
+    sidebar_overlay: bool,
     monitors: Vec<Monitor<'a>>,
     /// In the sidebar's order.
     spaces: Vec<Space<'a>>,
@@ -95,12 +97,18 @@ struct Space<'a> {
     terminals: Vec<Terminal<'a>>,
 }
 
-pub(crate) fn state<'a>(snapshot: &'a Snapshot, live: &Live, rows: &'a [Row]) -> State<'a> {
+pub(crate) fn state<'a>(
+    snapshot: &'a Snapshot,
+    live: &Live,
+    rows: &'a [Row],
+    sidebar_overlay: bool,
+) -> State<'a> {
     let focused = snapshot.screens.iter().find(|screen| screen.focused);
     State {
         version: VERSION,
         space: env!("CARGO_PKG_VERSION"),
         focused: focused.map(|screen| screen.name.as_str()),
+        sidebar_overlay,
         monitors: snapshot
             .screens
             .iter()
@@ -180,7 +188,7 @@ mod tests {
             shows: name::locate(-5, "chat"),
         });
         let live = Live::default();
-        let state = state(&snapshot, &live, &[]);
+        let state = state(&snapshot, &live, &[], false);
         assert_eq!(state.focused, Some("eDP-1"));
         assert_eq!(state.monitors[0].space, HOME);
         assert_eq!(state.monitors[0].tab, None);

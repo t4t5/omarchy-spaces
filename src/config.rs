@@ -23,6 +23,8 @@ pub struct Config {
     pub restore: Restore,
     /// The sounds when an agent needs you (`sound.rs`).
     pub sounds: Sounds,
+    /// How the sidebar opens beside the windows.
+    pub sidebar: Sidebar,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -67,6 +69,15 @@ pub struct Sounds {
     unknown: Unknown,
 }
 
+/// `[sidebar]`: whether expanding it covers windows rather than moving them.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Sidebar {
+    pub overlay: bool,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
 impl Config {
     /// Reads the config file, or the defaults when there is none.
     pub fn load() -> Result<Self> {
@@ -106,6 +117,7 @@ impl Config {
             ("", &self.unknown),
             ("restore.", &self.restore.unknown),
             ("sounds.", &self.sounds.unknown),
+            ("sidebar.", &self.sidebar.unknown),
         ]
         .into_iter()
         .flat_map(|(table, unknown)| unknown.keys().map(move |key| format!("{table}{key}")))
@@ -131,6 +143,10 @@ mod tests {
         let restore = config.restore;
         assert!(restore.auto && restore.agents && restore.browsers);
         assert!(!config.sounds.enabled, "no new noises unless you ask");
+        assert!(
+            !config.sidebar.overlay,
+            "the sidebar moves windows by default"
+        );
     }
 
     #[test]
@@ -152,6 +168,22 @@ mod tests {
         assert!(sounds.enabled);
         assert_eq!(sounds.done.as_deref(), Some("~/ding.oga"));
         assert_eq!(sounds.waiting, None);
+    }
+
+    #[test]
+    fn reads_sidebar_overlay() {
+        assert!(read("[sidebar]\noverlay = true\n").unwrap().sidebar.overlay);
+        assert!(
+            !read("[sidebar]\noverlay = false\n")
+                .unwrap()
+                .sidebar
+                .overlay
+        );
+        assert!(read("[sidebar]\noverlay = \"yes\"\n").is_err());
+        assert_eq!(
+            read("[sidebar]\ncover = true\n").unwrap().unknown(),
+            ["sidebar.cover"]
+        );
     }
 
     #[test]
