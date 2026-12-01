@@ -59,6 +59,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "bellwether"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8ef80420c3a461b24211d27046d9960848b06aa84594670437c64f3ee48a088"
+dependencies = [
+ "base64",
+ "thiserror",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -305,6 +321,7 @@ name = "omarchy-spaces"
 version = "0.3.1"
 dependencies = [
  "anyhow",
+ "bellwether",
  "clap",
  "libc",
  "serde",
@@ -325,10 +342,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "osc7501"
-version = "0.1.0"
 
 [[package]]
 name = "osc7577"
@@ -384,10 +397,10 @@ name = "rex-attach"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bellwether",
  "clap",
  "data-encoding",
  "libc",
- "osc7501",
  "osc7577",
  "rex-client",
  "serde_json",
@@ -517,7 +530,6 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "libc",
- "osc7501",
  "osc7577",
  "serde",
  "serde_json",

@@ -23,7 +23,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use space_session::osc7501;
+use bellwether::{RecordStore, State as Osc7501State, StoreConfig};
 use space_session::osc7577::{self, ActiveRecord, ProcessInspector, Tracker as ResumeStore};
 use space_session::{
     RawGuard, ReportGuard, Restore, WinchPipe, WindowReport, process_started, write_all_fd,
@@ -47,6 +47,10 @@ const RESUME_POLL_MS: libc::c_int = 500;
 /// Backpressure limit on pending non-blocking write queues. Once reached, we
 /// stop reading from the opposite fd until the queue drains via `POLLOUT`.
 const MAX_QUEUE: usize = 64 * 1024;
+
+/// OSC 7501 feature-detection reply sent to child programs querying `OSC 7501 ; ? ST`.
+const OSC7501_QUERY_RESPONSE: &[u8] =
+    b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
 /// Returns whether stdin and stdout are both interactive TTYs and we aren't
 /// already inside a `space shell` PTY proxy.
@@ -539,13 +543,19 @@ pub(crate) struct FeedEvents {
 ///
 /// Only watched OSC prefixes are buffered; all other bytes and OSCs stream
 /// straight through with zero delay.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct OscTracker {
     state: ScanState,
     buf: Vec<u8>,
-    records: osc7501::RecordTable,
+    records: RecordStore,
     osc7577_token: Option<String>,
     hostname: String,
+}
+
+impl Default for OscTracker {
+    fn default() -> Self {
+        Self::new(None, String::new())
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -560,9 +570,14 @@ enum ScanState {
 impl OscTracker {
     pub fn new(osc7577_token: Option<String>, hostname: String) -> Self {
         Self {
+            state: ScanState::Normal,
+            buf: Vec::new(),
+            records: RecordStore::with_config(StoreConfig {
+                drop_idle_on_exit: true,
+                ..StoreConfig::default()
+            }),
             osc7577_token,
             hostname,
-            ..Default::default()
         }
     }
 
@@ -642,12 +657,16 @@ impl OscTracker {
 
     /// Highest-urgency Spaces status word across all live OSC 7501 records.
     pub fn word(&self) -> Option<&'static str> {
-        self.records.highest_urgency().map(|state| match state {
-            osc7501::State::Idle => "idle",
-            osc7501::State::Working => "working",
-            osc7501::State::Done => "done",
-            osc7501::State::Blocked | osc7501::State::Error => "waiting",
-        })
+        self.records
+            .iter()
+            .filter_map(|(_, record)| match record.state() {
+                Osc7501State::Idle => Some("idle"),
+                Osc7501State::Working => Some("working"),
+                Osc7501State::Done => Some("done"),
+                Osc7501State::Blocked | Osc7501State::Error => Some("waiting"),
+                Osc7501State::Clear => None,
+            })
+            .max_by_key(|word| status::rank(word))
     }
 
     fn flush_osc(&mut self, to_stdout: &mut Vec<u8>) {
@@ -664,18 +683,17 @@ impl OscTracker {
         events: &mut FeedEvents,
     ) {
         let swallow = if let Some(payload) = self.buf.strip_prefix(b"7501;") {
-            match osc7501::parse_payload(payload) {
-                Some(osc7501::Command::Query) => {
-                    to_master.extend_from_slice(osc7501::QUERY_RESPONSE.as_bytes());
-                    true
+            if payload.trim_ascii() == b"?" {
+                to_master.extend_from_slice(OSC7501_QUERY_RESPONSE);
+                true
+            } else if let Ok(report) = bellwether::parse(payload) {
+                if report.state() == Osc7501State::Done {
+                    events.explicit_done = true;
                 }
-                Some(cmd) => {
-                    if self.records.apply(cmd) == Some(osc7501::State::Done) {
-                        events.explicit_done = true;
-                    }
-                    false
-                }
-                None => false,
+                self.records.apply(report);
+                false
+            } else {
+                false
             }
         } else if let Some(payload) = self.buf.strip_prefix(b"7577;") {
             if self.osc7577_token.is_some() {
@@ -689,7 +707,7 @@ impl OscTracker {
             // statuses left behind by a program that exited without clearing.
             // Never touches OSC 7577 records.
             if payload == b"A" || payload.starts_with(b"A;") {
-                self.records.on_prompt_or_exit(true);
+                self.records.on_prompt();
             }
             false
         } else if let Some(payload) = self.buf.strip_prefix(b"7;") {
@@ -811,7 +829,7 @@ mod tests {
             t.feed(chunk, &mut out, &mut reply);
         }
         assert_eq!(out, b"beforeafter", "query is swallowed before stdout");
-        assert_eq!(reply, osc7501::QUERY_RESPONSE.as_bytes());
+        assert_eq!(reply, OSC7501_QUERY_RESPONSE);
     }
 
     #[test]

@@ -745,17 +745,30 @@ fn emit_osc_7577_clear(pid: u32, token: &str) {
 
 /// Formats an OSC 7501 sequence for the outer terminal or PTY proxy.
 fn append_osc_7501(out: &mut Vec<u8>, state: &str, id: &str) {
-    let id = (!id.is_empty()).then_some(id);
-    let seq = if state == "clear" {
-        osc7501::format_clear(id)
-    } else if let Some(parsed) = osc7501::State::parse(state) {
-        osc7501::format_set(id, &osc7501::Record::new(parsed))
-    } else {
-        None
+    let Ok(state) = state.parse::<bellwether::State>() else {
+        return;
     };
-    if let Some(seq) = seq {
-        out.extend_from_slice(seq.as_bytes());
-    }
+    let id = if id.is_empty() {
+        None
+    } else {
+        let Ok(parsed) = bellwether::Id::new(id) else {
+            return;
+        };
+        Some(parsed)
+    };
+    let report = if state == bellwether::State::Clear {
+        bellwether::Report::clear(id)
+    } else {
+        let mut builder = bellwether::Report::builder(state);
+        if let Some(id) = id {
+            builder = builder.id(id);
+        }
+        let Ok(report) = builder.try_build() else {
+            return;
+        };
+        report
+    };
+    report.encode_into(out, bellwether::Terminator::St);
 }
 
 fn osc_7501_from_snapshot(resp: &Value) -> Vec<u8> {
