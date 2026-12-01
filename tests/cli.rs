@@ -862,6 +862,18 @@ impl Env {
     }
 }
 
+/// A space's terminals in `space ls --json` and `space events`: its windows
+/// that have a `terminal`.
+fn terminals(space: &Value) -> Vec<Value> {
+    space["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w.get("terminal").is_some())
+        .cloned()
+        .collect()
+}
+
 #[test]
 fn tab_go_in_home_is_omarchys_workspace() {
     let env = Env::new();
@@ -2558,8 +2570,8 @@ fn ls_lists_spaces_with_counts() {
     assert_eq!(
         rows[1]["tabs"],
         json!([
-            { "id": "s1:1", "slot": 1, "monitor": "eDP-1", "label": "ren", "named": false, "shown": false, "windows": 1, "status": null },
-            { "id": "s1:2", "slot": 2, "monitor": "eDP-1", "label": "Firefox", "named": false, "shown": true, "windows": 1, "status": null },
+            { "id": "s1:1", "slot": 1, "monitor": "eDP-1", "label": "ren", "named": false, "shown": false, "status": null },
+            { "id": "s1:2", "slot": 2, "monitor": "eDP-1", "label": "Firefox", "named": false, "shown": true, "status": null },
         ])
     );
     assert_eq!(rows[0]["folder"], Value::Null);
@@ -2638,7 +2650,7 @@ fn windows_of_one_process_are_told_apart() {
     let folders = |rows: &[Value]| -> Vec<Value> {
         rows[1..]
             .iter()
-            .map(|r| r["terminals"][0]["folder"].clone())
+            .map(|r| terminals(r)[0]["terminal"]["folder"].clone())
             .collect()
     };
     let (a, b) = (json!(a), json!(b));
@@ -2673,22 +2685,35 @@ fn ls_lists_each_spaces_terminals_by_what_they_run() {
     env.run_program(&agent, Some("claude"));
 
     let rows = env.ls_json();
+    let shells = |row: &Value| -> Vec<Value> {
+        terminals(row)
+            .iter()
+            .map(|w| json!({ "address": w["address"], "tab": w["tab"], "terminal": w["terminal"] }))
+            .collect()
+    };
     assert_eq!(
-        rows[0]["terminals"],
-        json!([{ "address": notes, "tab": "home:1", "folder": env.dir("").display().to_string(), "program": null, "label": "~", "status": null }])
+        shells(&rows[0]),
+        [
+            json!({ "address": notes, "tab": "home:1", "terminal": { "folder": env.dir("").display().to_string(), "program": null, "label": "~", "status": null } })
+        ]
     );
+    // The window that isn't a terminal is listed too, without one.
+    let home = rows[0]["windows"].as_array().unwrap();
+    assert_eq!(home.len(), 2);
+    assert_eq!(home[1]["tab"], "home:2");
+    assert!(home[1].get("terminal").is_none(), "{}", home[1]);
     assert_eq!(
-        rows[1]["terminals"],
-        json!([
-            { "address": agent, "tab": "s1:1", "folder": ren.display().to_string(), "program": "claude", "label": "claude", "status": null },
-            { "address": shell, "tab": "s1:2", "folder": ren.join("src").display().to_string(), "program": null, "label": "src", "status": null },
-        ])
+        shells(&rows[1]),
+        [
+            json!({ "address": agent, "tab": "s1:1", "terminal": { "folder": ren.display().to_string(), "program": "claude", "label": "claude", "status": null } }),
+            json!({ "address": shell, "tab": "s1:2", "terminal": { "folder": ren.join("src").display().to_string(), "program": null, "label": "src", "status": null } }),
+        ]
     );
     // The space still goes by its first terminal's checkout.
     assert_eq!(rows[1]["label"], "ren");
 
     env.run_program(&agent, None);
-    assert_eq!(env.ls_json()[1]["terminals"][0]["label"], "ren");
+    assert_eq!(terminals(&env.ls_json()[1])[0]["terminal"]["label"], "ren");
 }
 
 #[test]
@@ -2732,7 +2757,11 @@ fn ls_shows_what_an_agent_is_doing() {
         env.agent_is(&window, word);
         let rows = env.ls_json();
         assert_eq!(rows[1]["status"], shown, "{word}");
-        assert_eq!(rows[1]["terminals"][0]["status"], shown, "{word}");
+        assert_eq!(
+            terminals(&rows[1])[0]["terminal"]["status"],
+            shown,
+            "{word}"
+        );
     }
 }
 
@@ -4337,7 +4366,7 @@ fn events_come_from_the_watch_and_agree_with_it() {
         .find(|s| s["id"] == "s1")
         .unwrap();
     assert_eq!(s1["status"], "done");
-    assert_eq!(s1["terminals"][0]["status"], "done");
+    assert_eq!(terminals(s1)[0]["terminal"]["status"], "done");
 
     // Focusing it clears `done` for both.
     env.event(&format!("activewindowv2>>{}", w1.trim_start_matches("0x")));
@@ -4784,7 +4813,7 @@ fn external_status_drives_ls_watch_events_and_clears_on_exit() {
         .find(|s| s["id"] == "s1")
         .unwrap();
     assert_eq!(s1["status"], "working");
-    assert_eq!(s1["terminals"][0]["status"], "working");
+    assert_eq!(terminals(s1)[0]["terminal"]["status"], "working");
 
     env.ok(&["status", "set", "blocked", "-w", &w1]);
     let ls: Value = serde_json::from_str(&env.ok(&["ls", "--json"])).unwrap();
@@ -5019,7 +5048,7 @@ fn kitty_socket_osc_7501_drives_ls_watch_and_events() {
         .find(|s| s["id"] == "s1")
         .unwrap();
     assert_eq!(s1["status"], "working");
-    assert_eq!(s1["terminals"][0]["status"], "working");
+    assert_eq!(terminals(s1)[0]["terminal"]["status"], "working");
 
     // `space watch` + `space events` track working -> blocked -> done -> focus clears done.
     let watch = Watch::start(&env);
@@ -5388,10 +5417,10 @@ fn attached_session_surfaces_in_ls_window_events_and_restores_via_exec() {
     assert_eq!(s1["label"], "api");
     assert_eq!(s1["folder"], "/nonexistent-remote/srv/api");
     assert_eq!(
-        s1["terminals"][0]["session"],
+        terminals(s1)[0]["session"],
         json!({ "provider": "rex", "token": "hal-1:pane-1" })
     );
-    assert_eq!(s1["terminals"][0]["label"], "claude");
+    assert_eq!(terminals(s1)[0]["terminal"]["label"], "claude");
 
     // 2. `space window ls --json` exposes `session` on the attached window.
     let win_list: Value = serde_json::from_str(&env.ok(&["window", "ls", "--json"])).unwrap();
@@ -5406,7 +5435,7 @@ fn attached_session_surfaces_in_ls_window_events_and_restores_via_exec() {
         json!({ "provider": "rex", "token": "hal-1:pane-1" })
     );
 
-    // 3. `space events` emits `space.changed` with `"terminals"` when `session` changes
+    // 3. `space events` emits `space.changed` with `"windows"` when `session` changes
     //    even while window count stays 1.
     let watch = Watch::start(&env);
     let stream = Watch::run(env.command(&["events"]));
@@ -5430,16 +5459,16 @@ fn attached_session_surfaces_in_ls_window_events_and_restores_via_exec() {
     loop {
         let left = deadline
             .checked_duration_since(Instant::now())
-            .expect("never saw space.changed with terminals");
+            .expect("never saw space.changed with windows");
         let ev = stream.next_state(left);
         if ev["type"] == "space.changed"
             && ev["space"]["id"] == "s1"
             && ev["changed"]
                 .as_array()
-                .is_some_and(|arr| arr.iter().any(|f| f == "terminals"))
+                .is_some_and(|arr| arr.iter().any(|f| f == "windows"))
         {
             assert_eq!(
-                ev["space"]["terminals"][0]["session"],
+                terminals(&ev["space"])[0]["session"],
                 json!({ "provider": "rex", "token": "hal-1:pane-2" })
             );
             break;
@@ -5713,7 +5742,7 @@ fn restore_finished_refreshes_background_space_sessions_before_firing() {
         .iter()
         .find(|s| s["id"] == "s2")
         .unwrap();
-    assert!(s2["terminals"][0].get("session").is_none());
+    assert!(terminals(s2)[0].get("session").is_none());
 
     // Now the background attach client reports its session and restore ends —
     // with no Hyprland events and well before `watch`'s 2s `SLOW` tick.
@@ -5739,7 +5768,7 @@ fn restore_finished_refreshes_background_space_sessions_before_firing() {
         let ev = stream.next_state(left);
         if ev["type"] == "space.changed"
             && ev["space"]["id"] == "s2"
-            && ev["space"]["terminals"][0]["session"]
+            && terminals(&ev["space"])[0]["session"]
                 == json!({ "provider": "rex", "token": "hal-1:bg" })
         {
             saw_bg_session = true;
@@ -6141,11 +6170,12 @@ fn non_terminal_windows_appear_in_ls_events_and_window_ls_with_session() {
     )
     .unwrap();
 
-    // 1. `space ls --json` includes both windows in `windows` and only the terminal in `terminals`.
+    // 1. `space ls --json` includes both windows in `windows`, and only the
+    //    terminal has a `terminal`.
     let ls = env.ls_json();
     let s1 = ls.iter().find(|s| s["id"] == "s1").unwrap();
-    assert_eq!(s1["terminals"].as_array().unwrap().len(), 1);
-    assert_eq!(s1["terminals"][0]["address"], term_addr);
+    assert_eq!(terminals(s1).len(), 1);
+    assert_eq!(terminals(s1)[0]["address"], term_addr);
     let windows = s1["windows"].as_array().unwrap();
     assert_eq!(windows.len(), 2);
     let browser_item = windows

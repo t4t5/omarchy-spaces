@@ -480,13 +480,7 @@ impl Reconciler {
             let rex_windows = space
                 .windows
                 .iter()
-                .map(|w| (w.tab.as_deref(), w.session.as_ref()))
-                .chain(
-                    space
-                        .terminals
-                        .iter()
-                        .map(|t| (t.tab.as_deref(), t.session.as_ref())),
-                );
+                .map(|w| (w.tab.as_deref(), w.session.as_ref()));
             for (tab, sess) in rex_windows {
                 if let (Some(tab), Some(sess)) = (tab, sess)
                     && sess.provider == "rex"
@@ -528,22 +522,6 @@ impl Reconciler {
                         AttachedWindow {
                             space_id: space.id.clone(),
                             address: win.address.clone(),
-                        },
-                    );
-                }
-            }
-            for term in &space.terminals {
-                if let Some(sess) = &term.session
-                    && sess.provider == "rex"
-                {
-                    self.adopting.remove(&sess.token);
-                    self.closing.remove(&sess.token);
-                    self.closed_in_flight.remove(&sess.token);
-                    self.attached.insert(
-                        sess.token.clone(),
-                        AttachedWindow {
-                            space_id: space.id.clone(),
-                            address: term.address.clone(),
                         },
                     );
                 }
@@ -736,13 +714,7 @@ impl Reconciler {
             let rex_windows = space
                 .windows
                 .iter()
-                .map(|w| (w.tab.as_deref(), w.session.as_ref()))
-                .chain(
-                    space
-                        .terminals
-                        .iter()
-                        .map(|t| (t.tab.as_deref(), t.session.as_ref())),
-                );
+                .map(|w| (w.tab.as_deref(), w.session.as_ref()));
             for (tab, sess) in rex_windows {
                 let Some(sess) = sess.filter(|s| s.provider == "rex") else {
                     continue;
@@ -1428,7 +1400,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use space_session::Handle;
-    use spaces::TerminalInfo;
+    use spaces::WindowInfo;
 
     fn space_with(
         id: &str,
@@ -1445,16 +1417,17 @@ mod tests {
             label: label.into(),
             named: true,
             meta,
-            windows: vec![],
-            terminals: blocks
+            windows: blocks
                 .iter()
-                .map(|(addr, tok)| TerminalInfo {
+                .map(|(addr, tok)| WindowInfo {
                     address: (*addr).into(),
                     tab: None,
+                    class: "foot".into(),
                     session: Some(Handle {
                         provider: "rex".into(),
                         token: (*tok).into(),
                     }),
+                    terminal: None,
                 })
                 .collect(),
             tabs: vec![],
@@ -1715,7 +1688,7 @@ mod tests {
                     Some("session:r1"),
                     &[("0x1", "block:local"), ("0x2", "block:phone1")],
                 ),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t1,
         );
@@ -1725,7 +1698,7 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "owly", Some("session:r1"), &[("0x1", "block:local")]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t1,
         );
@@ -1809,7 +1782,7 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_secs(4),
         );
@@ -1823,7 +1796,7 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[("0x1", "block:b1")]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_secs(11),
         );
@@ -1831,7 +1804,7 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_secs(12),
         );
@@ -1851,14 +1824,14 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[("0x1", "block:b1")]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_secs(19),
         );
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "app", Some("session:r1"), &[]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_secs(20),
         );
@@ -1920,14 +1893,14 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "renamed", Some("session:r1"), &[]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(20),
         );
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s2", "dest", Some("session:r2"), &[("0x1", "block:b1")]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(25),
         );
@@ -2019,7 +1992,7 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("s1", "api", Some("session:r1"), &[]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(10),
         );
@@ -2031,7 +2004,7 @@ mod tests {
                     None,
                     &[("0x1", "block:b1"), ("0x2", "block:b2")],
                 ),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(15),
         );
@@ -2107,7 +2080,7 @@ mod tests {
                         ("0x3", "block:b3"),
                     ],
                 ),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(455),
         );
@@ -2161,7 +2134,7 @@ mod tests {
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: space_with("home", "home", None, &[("0x1", "block:b1")]),
-                changed: vec!["terminals".into()],
+                changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(25),
         );
@@ -2195,11 +2168,13 @@ mod tests {
                 named: false,
             },
         ];
-        space.terminals = terminals
+        space.windows = terminals
             .iter()
-            .map(|(addr, tab, tok)| TerminalInfo {
+            .map(|(addr, tab, tok)| WindowInfo {
                 address: (*addr).into(),
                 tab: Some((*tab).into()),
+                class: "foot".into(),
+                terminal: None,
                 session: Some(Handle {
                     provider: "rex".into(),
                     token: (*tok).into(),
@@ -2285,7 +2260,7 @@ mod tests {
         let mut split = space_with_tabs("left", &layout);
         split.tabs[1].named = true;
         split.tabs[1].label = "right".into();
-        split.terminals[1].tab = Some("s1:2".into());
+        split.windows[1].tab = Some("s1:2".into());
         rec.on_space_event(
             SpaceEvent::SpaceChanged {
                 space: split,

@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::list::{self, List, Space, Tab, Terminal};
+use crate::list::{self, List, Space, Tab, Window};
 use crate::live::{Live, Row, Snapshot};
 use crate::name;
 use crate::paths;
@@ -470,12 +470,12 @@ fn diff(prev: &State, next: &State) -> Vec<Payload> {
     for next_space in &next.list.spaces {
         let Some(&prev_space) = prev_spaces.get(next_space.id.as_str()) else {
             // Also emit status.changed if a brand-new space already has an active status.
-            for terminal in &next_space.terminals {
+            for (window, terminal) in terminals(next_space) {
                 if terminal.status.is_some() {
                     out.push(Payload::StatusChanged {
                         space: next_space.id.clone(),
-                        tab: terminal.tab.clone(),
-                        address: terminal.address.clone(),
+                        tab: window.tab.clone(),
+                        address: window.address.clone(),
                         program: terminal.program.clone(),
                         status: terminal.status,
                         previous: None,
@@ -521,7 +521,7 @@ fn space_changed_fields(prev: &Space, next: &Space) -> Vec<&'static str> {
     if prev.folder != next.folder {
         changed.push("folder");
     }
-    if prev.windows != next.windows {
+    if !same_windows(prev.windows.as_deref(), next.windows.as_deref()) {
         changed.push("windows");
     }
     if prev.status != next.status {
@@ -530,10 +530,40 @@ fn space_changed_fields(prev: &Space, next: &Space) -> Vec<&'static str> {
     if prev.left_at != next.left_at {
         changed.push("left_at");
     }
-    if prev.terminals != next.terminals {
-        changed.push("terminals");
-    }
     changed
+}
+
+/// Whether a space's windows are the same, but for what the agents in its
+/// terminals are doing: that has `status.changed` and the space's `status`,
+/// and would otherwise make `"windows"` change every time an agent does.
+fn same_windows(prev: Option<&[Window]>, next: Option<&[Window]>) -> bool {
+    let same = |a: &Window, b: &Window| {
+        a.address == b.address
+            && a.tab == b.tab
+            && a.class == b.class
+            && a.session == b.session
+            && match (&a.terminal, &b.terminal) {
+                (Some(a), Some(b)) => {
+                    a.folder == b.folder && a.program == b.program && a.label == b.label
+                }
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    };
+    match (prev, next) {
+        (Some(prev), Some(next)) => {
+            prev.len() == next.len() && prev.iter().zip(next).all(|(a, b)| same(a, b))
+        }
+        (prev, next) => prev.is_none() && next.is_none(),
+    }
+}
+
+/// A space's windows that are terminals Spaces follows, with their shells.
+fn terminals(space: &Space) -> impl Iterator<Item = (&Window, &list::Terminal)> {
+    space
+        .windows
+        .iter()
+        .flatten()
+        .filter_map(|w| Some((w, w.terminal.as_ref()?)))
 }
 
 fn diff_tabs(space: &str, prev: &Space, next: &Space, out: &mut Vec<Payload>) {
@@ -582,9 +612,6 @@ fn diff_tabs(space: &str, prev: &Space, next: &Space, out: &mut Vec<Payload>) {
         if prev_tab.shown != next_tab.shown {
             changed.push("shown");
         }
-        if prev_tab.windows != next_tab.windows {
-            changed.push("windows");
-        }
         if prev_tab.status != next_tab.status {
             changed.push("status");
         }
@@ -599,15 +626,11 @@ fn diff_tabs(space: &str, prev: &Space, next: &Space, out: &mut Vec<Payload>) {
 }
 
 fn diff_statuses(space: &str, prev: &Space, next: &Space, out: &mut Vec<Payload>) {
-    let prev_terms: BTreeMap<&str, &Terminal> = prev
-        .terminals
-        .iter()
-        .map(|t| (t.address.as_str(), t))
+    let prev_terms: BTreeMap<&str, (&Window, &list::Terminal)> = terminals(prev)
+        .map(|(w, t)| (w.address.as_str(), (w, t)))
         .collect();
-    let next_terms: BTreeMap<&str, &Terminal> = next
-        .terminals
-        .iter()
-        .map(|t| (t.address.as_str(), t))
+    let next_terms: BTreeMap<&str, (&Window, &list::Terminal)> = terminals(next)
+        .map(|(w, t)| (w.address.as_str(), (w, t)))
         .collect();
 
     let mut addresses: Vec<&str> = prev_terms
@@ -621,15 +644,15 @@ fn diff_statuses(space: &str, prev: &Space, next: &Space, out: &mut Vec<Payload>
     for address in addresses {
         let prev_term = prev_terms.get(address).copied();
         let next_term = next_terms.get(address).copied();
-        let prev_status = prev_term.and_then(|t| t.status);
-        let next_status = next_term.and_then(|t| t.status);
+        let prev_status = prev_term.and_then(|(_, t)| t.status);
+        let next_status = next_term.and_then(|(_, t)| t.status);
         if prev_status != next_status {
-            let reference = next_term.or(prev_term).expect("present in one side");
+            let (window, terminal) = next_term.or(prev_term).expect("present in one side");
             out.push(Payload::StatusChanged {
                 space: space.to_string(),
-                tab: reference.tab.clone(),
+                tab: window.tab.clone(),
                 address: address.to_string(),
-                program: reference.program.clone(),
+                program: terminal.program.clone(),
                 status: next_status,
                 previous: prev_status,
             });
@@ -641,7 +664,7 @@ fn diff_statuses(space: &str, prev: &Space, next: &Space, out: &mut Vec<Payload>
 mod tests {
     use super::*;
     use crate::folder::Folder;
-    use crate::list::Window;
+    use crate::list::Terminal;
 
     fn tab(id: &str, slot: u8, label: &str, shown: bool, status: Option<Status>) -> Tab {
         Tab {
@@ -651,21 +674,25 @@ mod tests {
             label: label.into(),
             named: false,
             shown,
-            windows: 1,
             status,
         }
     }
 
-    fn term(address: &str, tab: &str, status: Option<Status>) -> Terminal {
+    fn term(status: Option<Status>) -> Terminal {
         Terminal {
-            address: address.into(),
-            tab: Some(tab.into()),
             folder: Folder::here("/p/app"),
             program: Some("claude".into()),
             label: "claude".into(),
             status,
-            session: None,
         }
+    }
+
+    /// The first window's terminal: the one every test space has.
+    fn first_term(space: &mut Space) -> &mut Terminal {
+        space.windows.as_mut().unwrap()[0]
+            .terminal
+            .as_mut()
+            .unwrap()
     }
 
     fn space(id: &str, label: &str, active: bool) -> Space {
@@ -682,11 +709,11 @@ mod tests {
                 tab: Some(format!("{id}:1")),
                 class: "terminal".into(),
                 session: None,
+                terminal: Some(term(None)),
             }]),
             status: None,
             left_at: None,
             tabs: Some(vec![tab(&format!("{id}:1"), 1, "app", true, None)]),
-            terminals: vec![term("0x1", &format!("{id}:1"), None)],
         }
     }
 
@@ -734,7 +761,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .push(tab("s1:2", 2, "server", false, None));
-        s1.terminals[0].status = Some(Status::Waiting);
+        first_term(&mut s1).status = Some(Status::Waiting);
 
         let after = state("s1", "s1:1", vec![s1]);
         let events = diff(&before, &after);
@@ -752,7 +779,8 @@ mod tests {
         let Payload::SpaceChanged { changed, .. } = &events[0] else {
             panic!("expected space.changed");
         };
-        assert_eq!(changed, &["meta", "status", "terminals"]);
+        // The agent's status alone doesn't change the windows.
+        assert_eq!(changed, &["meta", "status"]);
 
         let Payload::StatusChanged {
             status, previous, ..
@@ -793,27 +821,36 @@ mod tests {
     }
 
     #[test]
-    fn emits_terminals_changed_when_session_changes() {
+    fn emits_windows_changed_when_session_or_program_changes() {
         let before = state("s1", "s1:1", vec![space("s1", "app", true)]);
         let mut s1 = space("s1", "app", true);
-        s1.terminals[0].session = Some(space_session::Handle {
+        s1.windows.as_mut().unwrap()[0].session = Some(space_session::Handle {
             provider: "rex".into(),
             token: "t1".into(),
         });
         let after = state("s1", "s1:1", vec![s1]);
         let events = diff(&before, &after);
         assert_eq!(events.len(), 1);
-        let Payload::SpaceChanged { changed, space } = &events[0] else {
+        let Payload::SpaceChanged { changed, space: s } = &events[0] else {
             panic!("expected space.changed");
         };
-        assert_eq!(changed, &["terminals"]);
+        assert_eq!(changed, &["windows"]);
         assert_eq!(
-            space.terminals[0]
+            s.windows.as_ref().unwrap()[0]
                 .session
                 .as_ref()
                 .map(|h| h.token.as_str()),
             Some("t1")
         );
+
+        // A program starting in a terminal changes its window too.
+        let mut s1 = space("s1", "app", true);
+        first_term(&mut s1).program = Some("nvim".into());
+        let events = diff(&before, &state("s1", "s1:1", vec![s1]));
+        let Payload::SpaceChanged { changed, .. } = &events[0] else {
+            panic!("expected space.changed");
+        };
+        assert_eq!(changed, &["windows"]);
     }
 
     #[test]

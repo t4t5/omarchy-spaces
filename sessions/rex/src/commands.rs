@@ -110,16 +110,6 @@ fn find_tab_rex_anchor<'a>(space: &'a SpaceInfo, place: &CurrentPlace) -> Option
     }
     let tab = place.tab.as_deref()?;
     let my_window = place.window.as_deref();
-    for term in &space.terminals {
-        if term.tab.as_deref() == Some(tab)
-            && Some(term.address.as_str()) != my_window
-            && let Some(sess) = &term.session
-            && sess.provider == "rex"
-            && sess.token.starts_with("block:")
-        {
-            return Some(sess.token.as_str());
-        }
-    }
     for win in &space.windows {
         if win.tab.as_deref() == Some(tab)
             && Some(win.address.as_str()) != my_window
@@ -240,7 +230,7 @@ pub fn ls(socket: &Path, json_output: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use space_session::{Handle, TerminalInfo};
+    use space_session::{Handle, WindowInfo};
     use std::collections::BTreeMap;
 
     #[test]
@@ -250,20 +240,23 @@ mod tests {
             label: "app".into(),
             named: true,
             meta: BTreeMap::new(),
-            windows: vec![],
-            terminals: vec![
-                TerminalInfo {
+            windows: vec![
+                WindowInfo {
                     address: "0x1".into(),
                     tab: Some("s1:1".into()),
+                    class: "foot".into(),
                     session: Some(Handle {
                         provider: "rex".into(),
                         token: "block:b1".into(),
                     }),
+                    terminal: None,
                 },
-                TerminalInfo {
+                WindowInfo {
                     address: "0x2".into(),
                     tab: Some("s1:1".into()),
+                    class: "foot".into(),
                     session: None,
+                    terminal: None,
                 },
             ],
             tabs: vec![],

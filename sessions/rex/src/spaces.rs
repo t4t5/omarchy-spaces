@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 #[cfg(test)]
-pub use space_session::TerminalInfo;
+pub use space_session::WindowInfo;
 pub use space_session::{
     CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, SpaceEvent, SpaceInfo, SpaceList,
 };

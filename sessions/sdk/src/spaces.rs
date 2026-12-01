@@ -35,8 +35,6 @@ pub struct SpaceInfo {
     pub meta: BTreeMap<String, Value>,
     #[serde(default, deserialize_with = "null_or_default")]
     pub windows: Vec<WindowInfo>,
-    #[serde(default)]
-    pub terminals: Vec<TerminalInfo>,
     #[serde(default, deserialize_with = "null_or_default")]
     pub tabs: Vec<TabInfo>,
 }
@@ -81,16 +79,22 @@ pub struct WindowInfo {
     pub class: String,
     #[serde(default)]
     pub session: Option<Handle>,
+    /// What's in it, when it's a terminal Spaces follows.
+    #[serde(default)]
+    pub terminal: Option<TerminalInfo>,
 }
 
-/// One terminal in `space.terminals` (`space ls --json` and `space events`).
+/// A terminal window's shell, in `space.windows[].terminal`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct TerminalInfo {
-    pub address: String,
+    pub folder: String,
     #[serde(default)]
-    pub tab: Option<String>,
+    pub program: Option<String>,
     #[serde(default)]
-    pub session: Option<Handle>,
+    pub label: String,
+    /// `working`, `done` or `waiting`; `None` when idle.
+    #[serde(default)]
+    pub status: Option<String>,
 }
 
 /// Output of `space current --json`.
@@ -242,7 +246,7 @@ mod tests {
     #[test]
     fn parses_space_events_and_windows_lines() {
         let snap = SpaceEvent::parse_line(
-            r#"{"version":2,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":true,"spaces":[{"id":"s1","label":"app","named":false,"meta":{"rex.session":"session:r1"},"active":true,"windows":[{"address":"0x1","tab":"s1:1","class":"foot","session":{"provider":"rex","token":"block:b1"}}],"terminals":[{"address":"0x1","tab":"s1:1","session":{"provider":"rex","token":"block:b1"}}]}]}"#,
+            r#"{"version":2,"seq":0,"type":"snapshot","focused":{"space":"s1","tab":"s1:1"},"restoring":true,"spaces":[{"id":"s1","label":"app","named":false,"meta":{"rex.session":"session:r1"},"active":true,"windows":[{"address":"0x1","tab":"s1:1","class":"foot","session":{"provider":"rex","token":"block:b1"},"terminal":{"folder":"/p/app","program":"claude","label":"claude","status":"working"}},{"address":"0x2","tab":"s1:2","class":"chromium"}]}]}"#,
         )
         .unwrap();
         let SpaceEvent::Snapshot { restoring, spaces } = snap else {
@@ -251,7 +255,7 @@ mod tests {
         assert!(restoring);
         assert_eq!(spaces.len(), 1);
         assert_eq!(spaces[0].meta_str("rex.session"), Some("session:r1"));
-        assert_eq!(spaces[0].windows.len(), 1);
+        assert_eq!(spaces[0].windows.len(), 2);
         assert_eq!(spaces[0].windows[0].tab.as_deref(), Some("s1:1"));
         assert_eq!(
             spaces[0].windows[0]
@@ -260,19 +264,15 @@ mod tests {
                 .map(|s| s.token.as_str()),
             Some("block:b1")
         );
-        assert_eq!(
-            spaces[0].terminals[0]
-                .session
-                .as_ref()
-                .map(|s| s.token.as_str()),
-            Some("block:b1")
-        );
+        let terminal = spaces[0].windows[0].terminal.as_ref().unwrap();
+        assert_eq!(terminal.program.as_deref(), Some("claude"));
+        assert_eq!(terminal.status.as_deref(), Some("working"));
+        assert!(spaces[0].windows[1].terminal.is_none());
 
         // `windows: null` (when Hyprland is unreachable) parses as empty.
-        let list: SpaceList = serde_json::from_str(
-            r#"{"spaces":[{"id":"s1","label":"app","windows":null,"terminals":[]}]}"#,
-        )
-        .unwrap();
+        let list: SpaceList =
+            serde_json::from_str(r#"{"spaces":[{"id":"s1","label":"app","windows":null}]}"#)
+                .unwrap();
         assert!(list.spaces[0].windows.is_empty());
 
         assert_eq!(
