@@ -80,21 +80,24 @@ main() {
       rm -f "$skill_link"
     fi
   done
-  hyprctl reload
-  bring_windows_home
-  restore_bar
 
-  # `space-rex` and its service, if sessions/rex/install.sh put them there.
-  if [[ -f $state/space-rex ]]; then
-    systemctl --user disable --now space-rex.service 2>/dev/null
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
+  # `space-rex` and its unit, if this installed them, with the daemon turned off
+  # if it was ours.
+  if [[ -f $state/installed-rex ]]; then
+    local unit="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user/space-rex.service"
+    if [[ $(systemctl --user show -P FragmentPath space-rex.service 2>/dev/null) == "$unit" ]]; then
+      systemctl --user disable --now space-rex.service 2>/dev/null
+    fi
+    rm -f "$unit"
     systemctl --user daemon-reload 2>/dev/null
-    local _version sha
-    read -r _version sha <"$state/space-rex"
-    if [[ -f $space_rex && $(sha256sum "$space_rex" | awk '{print $1}') == "$sha" ]]; then
+    if [[ -f $space_rex && $(sha256sum "$space_rex" | awk '{print $1}') == "$(cat "$state/installed-rex")" ]]; then
       rm -f "$space_rex"
     fi
   fi
+
+  hyprctl reload
+  bring_windows_home
+  restore_bar
 
   # One built from source stays, as cargo keeps track of it.
   if [[ -f $space && $(sha256sum "$space" | awk '{print $1}') == "$(cat "$state/installed" 2>/dev/null)" ]]; then

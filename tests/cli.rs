@@ -3542,6 +3542,32 @@ fn the_plugin_has_the_same_version_as_space() {
     }
 }
 
+/// A stand-in `space-rex` to pack into a release beside `space`.
+fn fake_space_rex(dir: &Path, says: &str) -> PathBuf {
+    let path = dir.join("rex/space-rex");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    path
+}
+
+/// A `systemctl` in `stubs` that notes in `log` what it was asked for, so the
+/// scripts never reach your own session; `space-rex.service` runs if `active`.
+fn stub_systemctl(stubs: &Path, log: &Path, active: bool) {
+    let path = stubs.join("systemctl");
+    fs::create_dir_all(stubs).unwrap();
+    let running = if active { "exit 0" } else { "exit 3" };
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/bash\n[[ $2 == is-active ]] && {running}\necho \"${{0##*/}} $*\" >>'{}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn install_takes_the_release_of_the_plugins_version() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -3549,12 +3575,22 @@ fn install_takes_the_release_of_the_plugins_version() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let installed = home.join(".local/bin/space");
+    let rex = home.join(".local/bin/space-rex");
+    let unit = home.join(".local/share/systemd/user/space-rex.service");
     let release = tmp.path().join(format!("v{version}"));
     let arch = std::env::consts::ARCH;
+    let stubs = tmp.path().join("stubs");
+    let log = tmp.path().join("log");
+    stub_systemctl(&stubs, &log, false);
     let install = || {
         Command::new(root.join("install.sh"))
             .env("HOME", &home)
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env(
+                "PATH",
+                format!("{}:{}", stubs.display(), std::env::var("PATH").unwrap()),
+            )
             .env(
                 "SPACES_RELEASES",
                 format!("file://{}", tmp.path().display()),
@@ -3571,6 +3607,7 @@ fn install_takes_the_release_of_the_plugins_version() {
 
     let package = Command::new(root.join("scripts/package.sh"))
         .arg(env!("CARGO_BIN_EXE_space"))
+        .arg(fake_space_rex(tmp.path(), "space-rex"))
         .arg(arch)
         .arg(&release)
         .output()
@@ -3585,6 +3622,14 @@ fn install_takes_the_release_of_the_plugins_version() {
             format!("space {version}\n")
         );
     }
+    // `space-rex` comes with it, and its unit, which nothing turns on.
+    assert!(fs::read_to_string(&rex).unwrap().contains("space-rex"));
+    let service = fs::read_to_string(&unit).unwrap();
+    assert!(
+        service.contains("ExecStart=%h/.local/bin/space-rex daemon"),
+        "{service}"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap_or_default(), "");
 
     // Not what was released: the one there stays.
     let archive = release.join(format!("space-{version}-{arch}-linux.tar.gz"));
@@ -3615,6 +3660,10 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         fs::write(plugin.join("manifest.json"), text).unwrap();
     };
     let pack = |ver: &str, bin: &Path| {
+        let rex = fake_space_rex(
+            &tmp.path().join(format!("rex-{ver}")),
+            &format!("space-rex {ver}"),
+        );
         let release = tmp.path().join(format!("v{ver}"));
         let stage = tmp.path().join(format!("stage-{ver}"));
         fs::create_dir_all(&stage).unwrap();
@@ -3631,6 +3680,12 @@ fn install_update_replaces_only_its_own_outdated_binary() {
             stage.join("scripts/package.sh"),
         )
         .unwrap();
+        fs::create_dir_all(stage.join("sessions/rex/systemd")).unwrap();
+        fs::copy(
+            root.join("sessions/rex/systemd/space-rex.service"),
+            stage.join("sessions/rex/systemd/space-rex.service"),
+        )
+        .unwrap();
         fs::write(
             stage.join("manifest.json"),
             format!("{{\n  \"version\": \"{ver}\",\n  \"id\": \"com.t4t5.spaces\"\n}}\n"),
@@ -3639,22 +3694,30 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         let out = Command::new("bash")
             .arg(stage.join("scripts/package.sh"))
             .arg(bin)
+            .arg(&rex)
             .arg(arch)
             .arg(&release)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
     };
+    let rex = home.join(".local/bin/space-rex");
+    let stubs = tmp.path().join("stubs");
+    let log = tmp.path().join("log");
+    // As if you had turned the daemon on.
+    stub_systemctl(&stubs, &log, true);
     let run_install = |args: &[&str]| {
         Command::new("bash")
             .arg(plugin.join("install.sh"))
             .args(args)
             .env("HOME", &home)
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env(
                 "PATH",
                 format!(
-                    "{}:{}",
+                    "{}:{}:{}",
+                    stubs.display(),
                     home.join(".local/bin").display(),
                     std::env::var("PATH").unwrap()
                 ),
@@ -3706,6 +3769,26 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         String::from_utf8_lossy(&space.stdout),
         format!("space {version}\n")
     );
+    // `space-rex` with it, and the daemon you turned on runs the new one.
+    let said = fs::read_to_string(&rex).unwrap();
+    assert!(said.contains(&format!("space-rex {version}")), "{said}");
+    let did = fs::read_to_string(&log).unwrap();
+    assert!(
+        did.ends_with(
+            "systemctl --user daemon-reload\nsystemctl --user restart space-rex.service\n"
+        ),
+        "{did}"
+    );
+
+    // A `space-rex` of your own stays, while `space` still updates.
+    fs::write(&rex, "#!/bin/sh\necho 'space-rex mine'\n").unwrap();
+    fs::write(&log, "").unwrap();
+    set_manifest("0.0.1");
+    let updated = run_install(&["--update"]);
+    assert!(updated.status.success(), "{updated:?}");
+    assert!(String::from_utf8_lossy(&updated.stdout).contains("Installed space 0.0.1"));
+    assert!(fs::read_to_string(&rex).unwrap().contains("mine"));
+    assert_eq!(fs::read_to_string(&log).unwrap(), "");
 
     // User replaces `~/.local/bin/space` with a local/source build: `--update` leaves it alone.
     fs::write(
@@ -3757,6 +3840,7 @@ fn install_setup_replaces_omarchys_menu_and_workspaces_once() {
     };
     let note = format!("echo \"${{0##*/}} $*\" >>'{}'", log.display());
     stub("omarchy", &note);
+    stub_systemctl(&stubs, &log, false);
     stub("omarchy-notification-send", &note);
     stub("hyprctl", &note);
     stub(
@@ -3781,6 +3865,7 @@ fn install_setup_replaces_omarchys_menu_and_workspaces_once() {
             .args(args)
             .env("HOME", &home)
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
             .env(
                 "SPACES_RELEASES",
@@ -3824,6 +3909,7 @@ fn install_setup_replaces_omarchys_menu_and_workspaces_once() {
 
     let package = Command::new(root.join("scripts/package.sh"))
         .arg(env!("CARGO_BIN_EXE_space"))
+        .arg(fake_space_rex(tmp.path(), "space-rex"))
         .arg(std::env::consts::ARCH)
         .arg(tmp.path().join(format!("v{version}")))
         .output()
@@ -3887,8 +3973,10 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
     let config = home.join(".config/omarchy/shell.json");
     let state = home.join(".local/state/omarchy-spaces");
     let space = home.join(".local/bin/space");
+    let rex = home.join(".local/bin/space-rex");
+    let unit = home.join(".local/share/systemd/user/space-rex.service");
     let mine = home.join(".config/omarchy-spaces/config.toml");
-    for dir in [&link, &skill_link, &config, &space, &mine] {
+    for dir in [&link, &skill_link, &config, &space, &unit, &mine] {
         fs::create_dir_all(dir.parent().unwrap()).unwrap();
     }
     fs::create_dir_all(&state).unwrap();
@@ -3904,6 +3992,11 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     };
     stub("omarchy", "");
+    // The daemon runs from the unit install.sh put there.
+    stub(
+        "systemctl",
+        &format!("[[ $2 == show ]] && echo '{}'", unit.display()),
+    );
     let clients = json!([
         { "address": "0x1", "workspace": { "name": "s1:2" } },
         { "address": "0x2", "workspace": { "name": "3" } },
@@ -3932,6 +4025,12 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         let sum = String::from_utf8(sum.stdout).unwrap();
         let sum = sum.split_whitespace().next().unwrap();
         fs::write(state.join("installed"), format!("{sum}\n")).unwrap();
+        fs::write(&rex, "#!/bin/sh\necho space-rex\n").unwrap();
+        let sum = Command::new("sha256sum").arg(&rex).output().unwrap();
+        let sum = String::from_utf8(sum.stdout).unwrap();
+        let sum = sum.split_whitespace().next().unwrap();
+        fs::write(state.join("installed-rex"), format!("{sum}\n")).unwrap();
+        fs::write(&unit, "[Service]\n").unwrap();
         fs::write(state.join("bar"), "replace\n").unwrap();
     };
     let run = || {
@@ -3940,6 +4039,7 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
             .arg(state.join("uninstall.sh"))
             .env("HOME", &home)
             .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_DATA_HOME")
             .env("SPACES_TRIES", "1")
             .env("PATH", format!("{}:/usr/bin:/bin", stubs.display()))
             .output()
@@ -3985,6 +4085,11 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
     assert!(did.ends_with(put_back), "{did}");
     assert!(!link.is_symlink() && !skill_link.is_symlink() && !space.exists() && !state.exists());
     assert!(mine.exists());
+    assert!(
+        did.contains("systemctl --user disable --now space-rex.service"),
+        "{did}"
+    );
+    assert!(!rex.exists() && !unit.exists());
 
     // But not what it didn't make, nor a bar that kept Omarchy's.
     set_up();
@@ -3992,10 +4097,11 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
     fs::remove_file(&link).unwrap();
     fs::write(&link, "-- mine\n").unwrap();
     fs::write(&space, "#!/bin/sh\n# omarchy-spaces, built here\n").unwrap();
+    fs::write(&rex, "#!/bin/sh\n# built here\n").unwrap();
     fs::remove_file(state.join("bar")).unwrap();
     let did = run();
     assert!(!did.contains("omarchy bar"), "{did}");
-    assert!(link.exists() && space.exists() && !state.exists());
+    assert!(link.exists() && space.exists() && rex.exists() && !state.exists());
 }
 
 #[test]

@@ -1,7 +1,8 @@
 #!/bin/bash
 
 # Installs the `space` command that goes with this checkout of the plugin, from
-# its GitHub release, into ~/.local/bin.
+# its GitHub release, into ~/.local/bin. `space-rex`, the Rex companion, comes
+# with it, and its systemd user unit, which only you turn on.
 #
 #   --update              only if this script installed the current binary and
 #                         its version differs from the plugin's
@@ -9,9 +10,6 @@
 #                         it as it starts. Links the Hyprland part, installs
 #                         `space` if there is none, and puts the tabs in place
 #                         of Omarchy's menu and workspaces on the bar
-#
-# Either also updates `space-rex` to the plugin's version, if you installed it
-# with sessions/rex/install.sh.
 
 set -euo pipefail
 
@@ -43,6 +41,8 @@ esac
 bin="$HOME/.local/bin"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-spaces"
 marker="$state/installed"
+rex_marker="$state/installed-rex"
+units="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
 replaced="$state/bar"
 
 # Whether a plugin is on: for a widget, on the bar.
@@ -57,13 +57,6 @@ notify() {
     omarchy-notification-send --app-name Spaces "$@" 2>/dev/null && return
     sleep 0.5
   done
-}
-
-# `space-rex`, only if its own install.sh put it there. Its messages go to
-# stdout, as the plugin shows what setup says on stderr as why `space` is missing.
-update_rex() {
-  [[ -x sessions/rex/install.sh ]] || return 0
-  sessions/rex/install.sh --update 2>&1 || true
 }
 
 is_space() {
@@ -106,8 +99,6 @@ setup() {
     fi
     echo "$said"
   fi
-  # As the shell starts, so one that failed to download tries again.
-  update_rex
 
   # Once: the bar is the user's after that, so putting the workspaces back keeps
   # them. Not if the tabs were put elsewhere on the bar: they only take the
@@ -153,16 +144,29 @@ for file in "$archive" "$archive.sha256"; do
 done
 (cd "$tmp" && sha256sum --quiet --check "$archive.sha256") ||
   fail "$archive isn't what the release says it is. Nothing was changed"
-tar -xzf "$tmp/$archive" -C "$tmp" space
+tar -xzf "$tmp/$archive" -C "$tmp" space space-rex space-rex.service
+mkdir -p "$state"
+
+# `space-rex` beside it, unless one of your own is there. A daemon you turned on
+# goes on with the new one.
+if [[ ! -e $bin/space-rex ]] ||
+  [[ -f $rex_marker && $(sha256sum "$bin/space-rex" | awk '{print $1}') == "$(<"$rex_marker")" ]]; then
+  install -Dm755 "$tmp/space-rex" "$bin/.space-rex.$$"
+  mv "$bin/.space-rex.$$" "$bin/space-rex"
+  sha256sum "$bin/space-rex" | awk '{print $1}' >"$rex_marker.tmp.$$"
+  mv "$rex_marker.tmp.$$" "$rex_marker"
+  install -Dm644 "$tmp/space-rex.service" "$units/space-rex.service"
+  if systemctl --user is-active --quiet space-rex.service 2>/dev/null; then
+    systemctl --user daemon-reload && systemctl --user restart space-rex.service || true
+  fi
+fi
 
 # In one step, so that nothing runs half of it.
 install -Dm755 "$tmp/space" "$bin/.space.$$"
 mv "$bin/.space.$$" "$bin/space"
-mkdir -p "$state"
 sha256sum "$bin/space" | awk '{print $1}' >"$marker.tmp.$$"
 mv "$marker.tmp.$$" "$marker"
 echo "Installed space $version into $bin"
-update_rex
 
 if (( ! update )); then
   found=$(command -v space || true)
