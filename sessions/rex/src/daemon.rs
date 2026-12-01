@@ -41,10 +41,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use rex_client::{self as client, LiveBlock, RexEvent, UndoCloser};
 use space_session::{hyprland_alive, list_live_reports, shutting_down, windows_dir};
 
 use crate::attach::restore_argv;
-use crate::client::{self, LiveBlock, RexEvent, UndoCloser};
 use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);

@@ -1,0 +1,28 @@
+[package]
+name = "rex-attach"
+version = "0.1.0"
+edition = "2024"
+description = "Transparent VT pass-through TTY bridge for attaching any terminal to a Rex shell block"
+license = "MIT"
+repository = "https://github.com/t4t5/omarchy-spaces"
+publish = false
+
+[features]
+default = ["cli"]
+cli = ["dep:clap"]
+
+[[bin]]
+name = "rex-attach"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.9", features = ["derive"], optional = true }
+libc = "0.2"
+osc7577 = { path = "../osc7577" }
+rex-client = { path = "../rex-client" }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+tempfile = "3.27.0"

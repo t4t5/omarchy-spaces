@@ -1,9 +1,9 @@
 //! Program Resume Protocol (OSC 7577) encoding, verification, and strict
 //! parsing.
 //!
-//! Used on the terminal side by `space shell` (`src/pty.rs`) to verify and
-//! record resume commands, and on the program side by companions (such as
-//! `space-rex attach`) to declare how to bring themselves back.
+//! Covers both the terminal side (token generation, MAC/timestamp verification,
+//! and strict parsing via [`parse_and_verify`]) and the program side
+//! ([`format_report`] and [`format_clear`]).
 
 use std::collections::HashSet;
 use std::fs::File;

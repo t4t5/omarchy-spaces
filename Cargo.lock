@@ -228,6 +228,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "osc7577"
+version = "0.1.0"
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -250,6 +254,30 @@ name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+
+[[package]]
+name = "rex-attach"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "libc",
+ "osc7577",
+ "rex-client",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "rex-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "rustix"
@@ -323,6 +351,8 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "rex-attach",
+ "rex-client",
  "serde",
  "serde_json",
  "space-session",
@@ -335,6 +365,7 @@ version = "0.3.1"
 dependencies = [
  "anyhow",
  "libc",
+ "osc7577",
  "serde",
  "serde_json",
  "tempfile",

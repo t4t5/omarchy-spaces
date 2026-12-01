@@ -82,23 +82,28 @@ pub enum AttachLookup {
     Unreachable(anyhow::Error),
 }
 
+/// Options for launching a `com.superlogical.terminal.shell` block.
+#[derive(Debug, Clone, Default)]
+pub struct ShellBlockOptions<'a> {
+    pub cwd: Option<&'a Path>,
+    pub command: &'a [String],
+    pub interactive: bool,
+    pub env: &'a [(&'a str, &'a str)],
+}
+
 /// Discovers the local Rex server Unix socket.
 ///
 /// Lookup order:
 /// 1. Explicit `--socket <path>`
-/// 2. `SPACES_REX_SOCKET`
-/// 3. `REX_SERVER` (absolute path or `unix:///path`)
-/// 4. `$REX_RUNTIME_DIR/server.sock`
-/// 5. First existing path among `$XDG_RUNTIME_DIR/rex/server.sock`,
+/// 2. `REX_SERVER` (absolute path or `unix:///path`)
+/// 3. `$REX_RUNTIME_DIR/server.sock`
+/// 4. First existing path among `$XDG_RUNTIME_DIR/rex/server.sock`,
 ///    `/run/user/<uid>/rex/server.sock`, `$XDG_STATE_HOME/rex/run/server.sock`,
 ///    `/run/rex/server.sock`
-/// 6. Default fallback `$XDG_RUNTIME_DIR/rex/server.sock`
+/// 5. Default fallback `$XDG_RUNTIME_DIR/rex/server.sock`
 pub fn discover_socket(explicit: Option<&Path>) -> PathBuf {
     if let Some(path) = explicit {
         return path.to_path_buf();
-    }
-    if let Some(path) = env::var_os("SPACES_REX_SOCKET").filter(|p| !p.is_empty()) {
-        return PathBuf::from(path);
     }
     if let Some(raw) = env::var("REX_SERVER").ok().filter(|s| !s.is_empty())
         && let Some(path) = parse_socket_address(&raw)
@@ -161,6 +166,14 @@ pub struct RexControl {
 
 impl RexControl {
     pub fn connect(socket: &Path, timeout: Option<Duration>) -> Result<Self> {
+        Self::connect_named(socket, "rex-client", timeout)
+    }
+
+    pub fn connect_named(
+        socket: &Path,
+        client_name: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Self> {
         let mut ws = UnixWebSocket::connect(socket, "/api/control", "rex.control.v1", timeout)
             .with_context(|| format!("can't connect to Rex server at {}", socket.display()))?;
         ws.send_text(
@@ -169,7 +182,7 @@ impl RexControl {
                 "protocol_version": 1,
                 "api_revision": REX_API_REVISION,
                 "api_min_revision": 0,
-                "client": { "kind": "app", "name": "space-rex" },
+                "client": { "kind": "app", "name": client_name },
             })
             .to_string(),
         )?;
@@ -391,12 +404,10 @@ fn resolve_session_from_list(
 pub fn create_session(
     socket: &Path,
     label: Option<&str>,
-    dir: Option<&Path>,
-    command: &[String],
-    env: &[(&str, &str)],
+    shell: &ShellBlockOptions<'_>,
 ) -> Result<(String, String)> {
     let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
-    let options = build_shell_options(dir, command, env);
+    let options = build_shell_options(shell);
     let mut payload = Map::new();
     if let Some(label) = label.filter(|l| !l.is_empty()) {
         payload.insert("label".into(), json!(label));
@@ -434,13 +445,11 @@ pub fn new_window(
     socket: &Path,
     session_id: &str,
     window_label: Option<&str>,
-    dir: Option<&Path>,
-    command: &[String],
-    env: &[(&str, &str)],
+    shell: &ShellBlockOptions<'_>,
 ) -> Result<String> {
     let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
     let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
-    let options = build_shell_options(dir, command, env);
+    let options = build_shell_options(shell);
     let mut payload = Map::new();
     payload.insert("session_id".into(), json!(session_id));
     if let Some(label) = window_label.filter(|l| !l.is_empty()) {
@@ -470,13 +479,11 @@ pub fn new_split(
     socket: &Path,
     session_id: &str,
     anchor_id: &str,
-    dir: Option<&Path>,
-    command: &[String],
-    env: &[(&str, &str)],
+    shell: &ShellBlockOptions<'_>,
 ) -> Result<String> {
     let mut ctrl = RexControl::connect(socket, Some(CONTROL_TIMEOUT))?;
     let _ = ctrl.call("session.attach", json!({ "session_id": session_id }))?;
-    let options = build_shell_options(dir, command, env);
+    let options = build_shell_options(shell);
     let resp = ctrl.call(
         "session.new_split",
         json!({
@@ -1130,25 +1137,23 @@ pub fn parse_session_list(resp: &Value) -> Vec<RexSession> {
         .collect()
 }
 
-fn build_shell_options(dir: Option<&Path>, command: &[String], env: &[(&str, &str)]) -> Value {
+fn build_shell_options(shell: &ShellBlockOptions<'_>) -> Value {
     let mut opts = Map::new();
-    if let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) {
+    if let Some(dir) = shell.cwd.filter(|d| !d.as_os_str().is_empty()) {
         opts.insert("cwd".into(), json!(dir.to_string_lossy()));
     }
-    if !env.is_empty() {
+    if !shell.env.is_empty() {
         let mut env_map = Map::new();
-        for (k, v) in env {
+        for (k, v) in shell.env {
             env_map.insert((*k).to_string(), json!(v));
         }
         opts.insert("env".into(), Value::Object(env_map));
     }
-    if !command.is_empty() {
-        let shell = space_session::user_shell();
-        opts.insert(
-            "command".into(),
-            json!(space_session::build_interactive_argv(&shell, command)),
-        );
-        opts.insert("interactive".into(), json!(true));
+    if !shell.command.is_empty() {
+        opts.insert("command".into(), json!(shell.command));
+        if shell.interactive {
+            opts.insert("interactive".into(), json!(true));
+        }
     }
     Value::Object(opts)
 }
@@ -1550,12 +1555,15 @@ mod tests {
             }
         });
 
-        let (sid, bid) =
-            create_session(&sock, Some("demo"), Some(Path::new("/tmp")), &[], &[]).unwrap();
+        let opts = ShellBlockOptions {
+            cwd: Some(Path::new("/tmp")),
+            ..Default::default()
+        };
+        let (sid, bid) = create_session(&sock, Some("demo"), &opts).unwrap();
         assert_eq!(sid, "session:s1");
         assert_eq!(bid, "block:b1");
 
-        let b2 = new_window(&sock, &sid, Some("tab2"), Some(Path::new("/tmp")), &[], &[]).unwrap();
+        let b2 = new_window(&sock, &sid, Some("tab2"), &opts).unwrap();
         assert_eq!(b2, "block:b2");
 
         set_session_label(&sock, &sid, Some("renamed")).unwrap();

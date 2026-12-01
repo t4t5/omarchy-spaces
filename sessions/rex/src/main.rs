@@ -4,14 +4,12 @@
 //! `--beside`, `space meta`, `space events`, OSC 7577, and `windows/<pid>.json`).
 
 mod attach;
-mod client;
 mod commands;
 mod daemon;
-mod queries;
 mod spaces;
-mod ws;
 
-use std::path::PathBuf;
+use std::env;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -77,10 +75,20 @@ enum Cmd {
     },
 }
 
+fn discover_socket(explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if let Some(path) = env::var_os("SPACES_REX_SOCKET").filter(|p| !p.is_empty()) {
+        return PathBuf::from(path);
+    }
+    rex_client::discover_socket(None)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let explicit_socket = cli.socket.clone();
-    let socket = client::discover_socket(explicit_socket.as_deref());
+    let socket = discover_socket(explicit_socket.as_deref());
 
     let result = match cli.command {
         Cmd::Shell { command } => commands::shell(commands::ShellArgs {

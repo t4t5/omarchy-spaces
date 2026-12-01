@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result};
+use rex_client::{self as client, ShellBlockOptions};
 use serde::Serialize;
 use space_session::{build_interactive_argv, user_shell, windows_dir};
 
 use crate::attach::{self, AttachOptions};
-use crate::client;
 use crate::spaces::{self, CurrentPlace, REX_SESSION_META_KEY, SpaceInfo};
 
 const SPACE_ID_ENV: &str = "SPACE_ID";
@@ -140,16 +140,24 @@ fn open_block_for_shell(
     command: &[String],
     env_pairs: &[(&str, &str)],
 ) -> Result<(String, String, bool)> {
+    let shell_cmd = if command.is_empty() {
+        Vec::new()
+    } else {
+        build_interactive_argv(&user_shell(), command)
+    };
+    let shell_opts = ShellBlockOptions {
+        cwd: Some(dir),
+        command: &shell_cmd,
+        interactive: !command.is_empty(),
+        env: env_pairs,
+    };
     if let Some(session_id) = space.and_then(spaces::rex_session) {
         if let Some(anchor) = split_anchor
-            && let Ok(block_id) =
-                client::new_split(socket, session_id, anchor, Some(dir), command, env_pairs)
+            && let Ok(block_id) = client::new_split(socket, session_id, anchor, &shell_opts)
         {
             return Ok((session_id.to_string(), block_id, false));
         }
-        if let Ok(block_id) =
-            client::new_window(socket, session_id, None, Some(dir), command, env_pairs)
-        {
+        if let Ok(block_id) = client::new_window(socket, session_id, None, &shell_opts) {
             return Ok((session_id.to_string(), block_id, false));
         }
     }
@@ -161,8 +169,7 @@ fn open_block_for_shell(
                 .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
         });
-    let (session_id, block_id) =
-        client::create_session(socket, label, Some(dir), command, env_pairs)?;
+    let (session_id, block_id) = client::create_session(socket, label, &shell_opts)?;
     Ok((session_id, block_id, true))
 }
 

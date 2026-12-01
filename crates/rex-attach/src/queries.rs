@@ -1,4 +1,4 @@
-//! Terminal byte-stream filters for `space-rex attach`:
+//! Terminal byte-stream filters for `rex-attach`:
 //!
 //! - [`SnapshotSkipper`]: skips Rex's initial binary `GHOSTSNP` envelope on
 //!   `rex.data.terminal.v1` (we replay screen state via Rex's `format: "vt"`).

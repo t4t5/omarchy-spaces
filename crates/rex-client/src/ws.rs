@@ -1,6 +1,6 @@
 //! Minimal RFC 6455 WebSocket client over Unix domain sockets.
 //!
-//! Kept self-contained with zero async/TLS dependencies so `space-rex` stays
+//! Kept self-contained with zero async/TLS dependencies so `rex-client` stays
 //! tiny and fast to compile. The framing logic operates over `UnixStream` now
 //! and is structured so remote TCP/SSH transports can be plugged in later.
 
