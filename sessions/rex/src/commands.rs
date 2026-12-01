@@ -1,7 +1,7 @@
 //! User-facing `space-rex` commands: `shell` and `ls`.
 //!
 //! `shell` runs in place of `$SHELL` inside a terminal Spaces opened (via
-//! `config.toml`'s `[terminal] command = ["space-rex", "shell"]`), so every
+//! `config.toml`'s `[terminal] shell = ["space", "rex", "shell"]`), so every
 //! way of opening a terminal in Spaces opens a Rex block without `space-rex`
 //! duplicating `space new`, `space tab new` or `space terminal`.
 

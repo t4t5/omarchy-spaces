@@ -89,6 +89,8 @@ space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [--
 space watch [--sounds]       # what the plugin runs, and for it alone; --sounds also rings for agents
 ```
 
+Companion commands installed as `space-<name>` next to `space` or on `PATH` can be run as `space <name> ...` (for example `space rex ls`).
+
 ## Names and ids
 
 A space can be given by what it's called or by its id (`s1`, as `space ls` shows), which stays with it across restarts and is never another's.

@@ -18,7 +18,7 @@ rex-uninstall:
     rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
     systemctl --user daemon-reload 2>/dev/null || true
     cargo uninstall space-rex 2>/dev/null || true
-    echo 'Removed space-rex and space-rex.service. Remove any [terminal] command = ["space-rex", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
+    echo 'Removed space-rex and space-rex.service. Remove any [terminal] shell = ["space", "rex", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
 
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:

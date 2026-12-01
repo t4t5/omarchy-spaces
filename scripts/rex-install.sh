@@ -28,5 +28,5 @@ cat <<'MSG'
 To use Rex for new terminal windows, add this to ~/.config/omarchy-spaces/config.toml:
 
   [terminal]
-  command = ["space-rex", "shell"]
+  shell = ["space", "rex", "shell"]
 MSG

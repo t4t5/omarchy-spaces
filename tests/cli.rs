@@ -99,7 +99,7 @@ fn safe_path(home: &Path) -> String {
 }
 
 /// `space`, with none of the environment it's run from but `PATH`, and at home
-/// in `home`: so the `[terminal] command` in your own `config.toml`, or
+/// in `home`: so the `[terminal] shell` in your own `config.toml`, or
 /// Rex's variables, can't reach a test that runs `space shell`.
 fn isolated_space(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_space"));
@@ -6002,7 +6002,7 @@ fn events_reports_restoring_at_login_before_auto_restore_starts() {
 }
 
 #[test]
-fn shell_runs_configured_command_and_falls_back_when_missing() {
+fn shell_runs_configured_shell_and_falls_back_when_missing() {
     use std::os::unix::fs::PermissionsExt;
 
     let env = Env::new();
@@ -6014,13 +6014,81 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
     .unwrap();
     fs::set_permissions(&custom, fs::Permissions::from_mode(0o755)).unwrap();
 
+    let companion_dir = env.home().join("companions");
+    fs::create_dir_all(&companion_dir).unwrap();
+    let companion = companion_dir.join("space-demo");
+    fs::write(
+        &companion,
+        "#!/bin/sh\nprintf 'COMPANION:%s' \"${SPACE_ID:-}\"\nfor a in \"$@\"; do printf '|%s' \"$a\"; done\nprintf '\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
+
     let fallback = env.home().join("fallback-shell");
     fs::write(&fallback, "#!/bin/sh\necho FALLBACK\n").unwrap();
     fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. Configured `[terminal] command` runs in place of `$SHELL` with no command: no `--`, no `SPACES_RUN`.
+    let path_with_companion = format!(
+        "{}:{}",
+        companion_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. `[terminal] shell = ["space", "demo", "shell"]` resolves `space-demo shell`.
+    env.write_config("[terminal]\nshell = [\"space\", \"demo\", \"shell\"]\n");
+    let out = env
+        .command(&["shell"])
+        .env("PATH", &path_with_companion)
+        .env("SHELL", &fallback)
+        .env("SPACE_ID", "s7")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "COMPANION:s7|shell\n");
+
+    let out = env
+        .command(&["shell", "--in-shell", "--", "claude", "--model", "opus"])
+        .env("PATH", &path_with_companion)
+        .env("SHELL", &fallback)
+        .env("SPACE_ID", "s7")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "COMPANION:s7|shell|--|claude|--model|opus\n"
+    );
+
+    // A missing companion in `["space", "<missing>", "shell"]` warns and falls back to `$SHELL`.
+    env.write_config("[terminal]\nshell = [\"space\", \"missing\", \"shell\"]\n");
+    let out = env
+        .command(&["shell"])
+        .env("PATH", &path_with_companion)
+        .env("SHELL", &fallback)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "FALLBACK\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("falling back to $SHELL"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A bare string `"demo"` does NOT magically resolve `space-demo`.
+    env.write_config("[terminal]\nshell = \"demo\"\n");
+    let out = env
+        .command(&["shell"])
+        .env("PATH", &path_with_companion)
+        .env("SHELL", &fallback)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "FALLBACK\n");
+
+    // 2. Explicit argv `[terminal] shell = [...]` runs verbatim in place of `$SHELL`.
     env.write_config(&format!(
-        "[terminal]\ncommand = [\"{}\", \"--flag\"]\n",
+        "[terminal]\nshell = [\"{}\", \"--flag\"]\n",
         custom.display()
     ));
     let out = env
@@ -6032,7 +6100,7 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "CUSTOM:s7:|--flag\n");
 
-    // 2. With `--in-shell -- <cmd...>`, configured `[terminal] command` gets `<command...> -- <argv...>` and never sees `SPACES_RUN`.
+    // With `--in-shell -- <cmd...>`, explicit argv gets `<command...> -- <argv...>` and never sees `SPACES_RUN`.
     let out = env
         .command(&["shell", "--in-shell", "--", "claude", "--model", "opus"])
         .env("SHELL", &fallback)
@@ -6045,7 +6113,7 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
         "CUSTOM:s7:|--flag|--|claude|--model|opus\n"
     );
 
-    // 3. Direct `space shell -- <cmd...>` (and internal `SPACES_RUN` without `--in-shell`) bypasses `[terminal] command`.
+    // 3. Direct `space shell -- <cmd...>` (and internal `SPACES_RUN` without `--in-shell`) bypasses `[terminal] shell`.
     let out = env
         .command(&["shell", "--", "/bin/echo", "DIRECT"])
         .env("SHELL", &fallback)
@@ -6063,8 +6131,8 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "DIRECT_ENV\n");
 
-    // 4. Missing configured `[terminal] command` warns and falls back to `$SHELL` instead of failing.
-    env.write_config("[terminal]\ncommand = [\"definitely-missing-companion-binary\"]\n");
+    // 4. Missing configured `[terminal] shell` warns and falls back to `$SHELL` instead of failing.
+    env.write_config("[terminal]\nshell = \"definitely-missing-companion-binary\"\n");
     let out = env
         .command(&["shell"])
         .env("SHELL", &fallback)
@@ -6074,6 +6142,54 @@ fn shell_runs_configured_command_and_falls_back_when_missing() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "FALLBACK\n");
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("falling back to $SHELL"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn external_subcommand_dispatches_to_companion_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let plugin = bin_dir.join("space-demo");
+    fs::write(
+        &plugin,
+        "#!/bin/sh\nprintf 'DEMO'\nfor a in \"$@\"; do printf '|%s' \"$a\"; done\nprintf '\\n'\nexit 7\n",
+    )
+    .unwrap();
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // `space demo ...` execs `space-demo ...` and preserves args (including `--help`) and exit status.
+    let out = isolated_space(tmp.path())
+        .env("PATH", &path)
+        .args(["demo", "ls", "--help", "--flag", "val"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "DEMO|ls|--help|--flag|val\n"
+    );
+
+    // Unknown subcommand with no `space-<name>` exits 2 with clap-style error.
+    let out = isolated_space(tmp.path())
+        .env("PATH", &path)
+        .args(["definitely-not-a-subcommand"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("unrecognized subcommand 'definitely-not-a-subcommand'"),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );

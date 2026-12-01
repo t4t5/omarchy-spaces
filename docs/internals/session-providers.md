@@ -4,7 +4,7 @@ Spaces stays a small compositor-level window grouper rather than embedding sessi
 
 A single space can freely mix browsers, local terminals, and one or more remote or multiplexed sessions. Companions are supervised outside Spaces (for example with a `systemd --user` unit tied to `graphical-session.target`).
 
-## Launching companion terminals (`--exec`, `--beside`, and `[terminal] command`)
+## Launching companion terminals (`--exec`, `--beside`, and `[terminal] shell`)
 
 `space new`, `space tab new`, and `space terminal` all accept `--exec -- <cmd...>`:
 
@@ -16,8 +16,9 @@ space terminal --beside 0x55a4c1d0 --silent --json --exec -- space-rex attach ha
 
 Every terminal Spaces opens runs through the hidden `space shell [--in-shell] [-- argv...]` terminal adapter (`src/pty.rs`), which wraps the child in a transparent PTY proxy:
 
-- **Direct commands (`--exec`):** runs `<cmd...>` directly as the terminal's first process and exits when the command finishes so the window closes cleanly instead of dropping into `$SHELL`. Never invokes `[terminal] command`.
-- **`[terminal] command` (`config.toml`):** runs in place of `$SHELL`, found next to `space` or on `PATH`. It gets no arguments for a plain terminal, and `-- <argv...>` for a command given without `--exec`.
+- **Direct commands (`--exec`):** runs `<cmd...>` directly as the terminal's first process and exits when the command finishes so the window closes cleanly instead of dropping into `$SHELL`. Never invokes `[terminal] shell`.
+- **`[terminal] shell` (`config.toml`):** runs in place of `$SHELL`, found next to `space` or on `PATH`. Accepts an explicit command array (`["space", "rex", "shell"]`, `["ssh", "-t", "hal-1"]`) or a single shell/program path (`"/usr/bin/fish"`, `"~/bin/my-shell"`). Non-shell commands get `-- <argv...>` when a command is given without `--exec`; known shells from `/etc/shells` run interactively. `["space", "<companion>", ...]` resolves `space-<companion>` directly so a missing companion warns and falls back to `$SHELL`.
+- **External subcommands (`space <name>`):** unknown `space` subcommands dispatch to `space-<name>` next to `space` or on `PATH` (for example `space rex ls` → `space-rex ls`), so companions stay separate binaries without feeling like separate CLIs.
 - **Standard terminal protocols for free:** OSC 7501 (agent status), OSC 7577 (program resume), and local-host OSC 7 (working directory) are handled by the adapter across Foot, Ghostty, Alacritty, Kitty, and SSH. Companions that start nested terminals (such as a Rex block or Herdr pane) should not forward `OSC7577_TOKEN` into those inner terminals; the attach process reports its own resume command to the adapter.
 - **Targeting splits safely:** `space terminal --beside <window>` opens the terminal on the same tab as a Hyprland window address (`0x...`) rather than a tab id, because tab ids change when `space renumber` runs while window addresses stay stable for the lifetime of the window. Hyprland decides where on the tab it goes: next to that window when its tab is on screen and `--silent` isn't set (Spaces focuses the window first), otherwise next to whichever window was last focused on that tab. Passing `--silent` opens it without stealing focus.
 - **Local launch directory:** launching a desktop terminal emulator always uses an existing local directory (`$HOME` when a space's stored folder is a non-local remote path).

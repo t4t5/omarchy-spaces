@@ -62,7 +62,7 @@ Create this file with only the keys you want to override (changes apply immediat
 
 ```toml
 [terminal]
-# command = ["space-rex", "shell"] # run in place of your shell in new terminals (for space-rex, also `systemctl --user enable --now space-rex`)
+# shell = ["space", "rex", "shell"] # command array or shell path in place of $SHELL in new terminals (for Rex, also `systemctl --user enable --now space-rex`)
 
 [restore]
 auto = true       # reopen spaces after logout/reboot

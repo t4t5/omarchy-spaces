@@ -1,4 +1,6 @@
+use std::ffi::OsString;
 use std::io::IsTerminal;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -163,12 +165,12 @@ enum Cmd {
     #[command(hide = true)]
     Shell {
         /// Run the command as the foreground job of the user's interactive
-        /// shell (or configured `[terminal] command`), leaving the shell behind
+        /// shell (or configured `[terminal] shell`), leaving the shell behind
         /// when it exits.
         #[arg(long)]
         in_shell: bool,
         /// Internal: resume an OSC 7577 command inside `$SHELL`, bypassing the
-        /// configured `[terminal] command` and shell builtins.
+        /// configured `[terminal] shell` and shell builtins.
         #[arg(long, hide = true)]
         resume: bool,
         /// Command argv to run (directly unless `--in-shell` is set).
@@ -186,6 +188,9 @@ enum Cmd {
     /// List, go to, and move windows across spaces and tabs.
     #[command(subcommand)]
     Window(WindowCmd),
+    /// External companion command: `space <name> [args...]` runs `space-<name> [args...]`.
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 #[derive(Subcommand)]
@@ -435,6 +440,9 @@ fn run_tab(command: TabCmd) -> anyhow::Result<()> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Cmd::External(args) = cli.command {
+        return run_external(args);
+    }
     // Run from a keybind or the sidebar, nobody sees stderr, so say it in a
     // notification.
     // `watch` ends whenever Hyprland restarts, and the plugin restarts it: not
@@ -543,6 +551,7 @@ fn main() -> ExitCode {
         Cmd::Window(WindowCmd::Tab { n, silent, window }) => {
             commands::window_to_tab(n, silent, window.as_deref())
         }
+        Cmd::External(_) => unreachable!("handled before match"),
     };
 
     match result {
@@ -566,6 +575,22 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_external(args: Vec<OsString>) -> ExitCode {
+    let Some((first, rest)) = args.split_first() else {
+        return ExitCode::from(2);
+    };
+    let name = first.to_string_lossy();
+    let Some(bin) = shell::resolve_companion(&name) else {
+        eprintln!(
+            "error: unrecognized subcommand '{name}'\n\nUsage: space <COMMAND>\n\nFor more information, try '--help'."
+        );
+        return ExitCode::from(2);
+    };
+    let err = Command::new(&bin).args(rest).exec();
+    eprintln!("space: can't run {}: {err}", bin.display());
+    ExitCode::FAILURE
 }
 
 fn notify(message: &str) {
