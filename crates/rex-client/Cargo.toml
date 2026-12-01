@@ -2,10 +2,13 @@
 name = "rex-client"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Sync Rust client for the Rex control and terminal data protocols"
 license = "MIT"
 repository = "https://github.com/t4t5/omarchy-spaces"
-publish = false
+readme = "README.md"
+keywords = ["rex", "terminal", "websocket", "client", "multiplexer"]
+categories = ["api-bindings", "network-programming", "command-line-interface"]
 
 [dependencies]
 data-encoding = "2.11.1"

@@ -119,6 +119,10 @@ bump version:
     git tag v{{version}}
     git show --stat --oneline HEAD
 
+# Publish each publishable crate whose version in its Cargo.toml isn't on crates.io yet
+publish-crates:
+    scripts/publish-crates.sh
+
 # Ask the Omarchy plugin marketplace to list main as it is on GitHub, once its version's release is out
 verify-marketplace:
     scripts/verify-marketplace.sh
