@@ -10,7 +10,9 @@ pub use tracker::{
 use std::collections::HashSet;
 use std::io;
 
+use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 /// Environment variable advertising OSC 7577 support and carrying the
 /// per-terminal authentication token.
@@ -70,18 +72,9 @@ pub enum Outcome {
 /// operating system's random source, using `[A-Za-z0-9_-]` (192 bits of
 /// entropy).
 pub fn generate_token() -> io::Result<String> {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut bytes = [0u8; 24];
     getrandom::fill(&mut bytes).map_err(io::Error::from)?;
-    let mut out = String::with_capacity(32);
-    for chunk in bytes.as_chunks::<3>().0 {
-        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(TABLE[((n >> 6) & 63) as usize] as char);
-        out.push(TABLE[(n & 63) as usize] as char);
-    }
-    Ok(out)
+    Ok(BASE64URL_NOPAD.encode(&bytes))
 }
 
 /// Verifies the `mac` and `time` of an OSC 7577 payload, then strictly parses
@@ -108,7 +101,7 @@ pub fn parse_and_verify(
         return Outcome::Ignore;
     }
     let expected = compute_mac_hex(before_mac, token);
-    if !constant_time_eq(expected.as_bytes(), mac_bytes) {
+    if !bool::from(expected.as_bytes().ct_eq(mac_bytes)) {
         return Outcome::Ignore;
     }
 
@@ -302,7 +295,7 @@ pub fn format_report(
         if arg.chars().any(char::is_control) {
             return None;
         }
-        encoded_args.push(base64_encode(arg.as_bytes()));
+        encoded_args.push(BASE64.encode(arg.as_bytes()));
     }
     let mut body = format!("pid={pid}:time={time}:argv={}", encoded_args.join(","));
     if let Some(dir) = cwd {
@@ -310,7 +303,7 @@ pub fn format_report(
             return None;
         }
         body.push_str(":cwd=");
-        body.push_str(&base64_encode(dir.as_bytes()));
+        body.push_str(&BASE64.encode(dir.as_bytes()));
     }
     let mac = compute_mac_hex(body.as_bytes(), token);
     Some(format!("\x1b]7577;{body}:mac={mac}\x1b\\"))
@@ -330,123 +323,21 @@ fn compute_mac_hex(before_mac: &[u8], token: &str) -> String {
         .chain_update(b":")
         .chain_update(token.as_bytes())
         .finalize();
-    hex_lower(&digest)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    HEXLOWER.encode(&digest)
 }
 
 fn decode_base64_utf8(input: &str) -> Option<String> {
-    let bytes = base64_decode_strict(input)?;
+    let encoding = if input.contains('=') {
+        BASE64
+    } else {
+        BASE64_NOPAD
+    };
+    let bytes = encoding.decode(input.as_bytes()).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     if text.chars().any(char::is_control) {
         return None;
     }
     Some(text)
-}
-
-/// Standard base64 encoder with `=` padding.
-fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0, u32::from);
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// Strict standard base64 decoder: padding is optional, but when present must
-/// have the exact required amount; rejects non-standard characters and non-zero
-/// trailing padding bits.
-fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
-    let bytes = input.as_bytes();
-    if bytes.is_empty() {
-        return Some(Vec::new());
-    }
-    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
-    if pad > 2 {
-        return None;
-    }
-    if pad > 0 && !bytes.len().is_multiple_of(4) {
-        return None;
-    }
-    let data = &bytes[..bytes.len() - pad];
-    if data.contains(&b'=') {
-        return None;
-    }
-    if data.len() % 4 == 1 {
-        return None;
-    }
-    let mut vals = Vec::with_capacity(data.len());
-    for &b in data {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        match chunk.len() {
-            4 => {
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-                out.push((chunk[1] << 4) | (chunk[2] >> 2));
-                out.push((chunk[2] << 6) | chunk[3]);
-            }
-            3 => {
-                if (chunk[2] & 0x03) != 0 {
-                    return None;
-                }
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-                out.push((chunk[1] << 4) | (chunk[2] >> 2));
-            }
-            2 => {
-                if (chunk[1] & 0x0f) != 0 {
-                    return None;
-                }
-                out.push((chunk[0] << 2) | (chunk[1] >> 4));
-            }
-            _ => return None,
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -596,7 +487,7 @@ mod tests {
             })
         );
         // Relative program path -> Reject.
-        let rel = base64_encode(b"./script");
+        let rel = BASE64.encode(b"./script");
         assert_eq!(
             check(&format!("pid=42:time=1795543200:argv={rel}")),
             Outcome::Reject {
@@ -604,7 +495,7 @@ mod tests {
             }
         );
         // Program starting with `-` -> Reject.
-        let dash = base64_encode(b"-flag");
+        let dash = BASE64.encode(b"-flag");
         assert_eq!(
             check(&format!("pid=42:time=1795543200:argv={dash}")),
             Outcome::Reject {
@@ -612,7 +503,7 @@ mod tests {
             }
         );
         // Control char in arg -> Reject.
-        let nl = base64_encode(b"a\nb");
+        let nl = BASE64.encode(b"a\nb");
         assert_eq!(
             check(&format!("pid=42:time=1795543200:argv=bnZpbQ==,{nl}")),
             Outcome::Reject {
@@ -620,7 +511,7 @@ mod tests {
             }
         );
         // Relative cwd -> Reject.
-        let rel_cwd = base64_encode(b"relative/dir");
+        let rel_cwd = BASE64.encode(b"relative/dir");
         assert_eq!(
             check(&format!(
                 "pid=42:time=1795543200:argv=bnZpbQ==:cwd={rel_cwd}"
@@ -640,13 +531,25 @@ mod tests {
                 owner_pid: Some(42)
             }
         );
-        // Unpadded base64 is accepted; wrong padding is rejected.
+        // Unpadded base64 is accepted; wrong padding and non-zero trailing bits are rejected.
         assert!(matches!(
             check("pid=42:time=1795543200:argv=bnZpbQ"),
             Outcome::Accept(_)
         ));
         assert_eq!(
             check("pid=42:time=1795543200:argv=bnZpbQ="),
+            Outcome::Reject {
+                owner_pid: Some(42)
+            }
+        );
+        assert_eq!(
+            check("pid=42:time=1795543200:argv=bnZpbR"),
+            Outcome::Reject {
+                owner_pid: Some(42)
+            }
+        );
+        assert_eq!(
+            check("pid=42:time=1795543200:argv=bnZpbR=="),
             Outcome::Reject {
                 owner_pid: Some(42)
             }

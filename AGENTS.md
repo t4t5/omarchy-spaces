@@ -26,7 +26,7 @@ When building a protocol parser, wire client, terminal utility or state machine 
   - `crates/` holds standalone, Spaces-agnostic libraries and CLIs (`osc7577`, `rex-client`, `rex-attach`) that could live in their own repo or on crates.io.
   - `sessions/` holds the Spaces companion SDK (`space-session`) and Spaces-specific companions (`space-rex`) that bridge external systems to Spaces' public primitives.
   - `src/`, `omarchy/` and `hypr/` hold Omarchy Spaces itself.
-- **Keep `crates/` cleanly extractable.** Nothing in `crates/` may depend on `omarchy-spaces`, `space-session`, Hyprland or Omarchy, or assume Linux when the logic is portable. Push OS- or desktop-specific glue (like `/proc` inspection or window reporting) to the caller via a small trait or hook (`ProcessInspector`, `AttachHooks`). Keep dependencies minimal—protocol crates should aim for zero dependencies—and give every crate its own `README.md` and `LICENSE`.
+- **Keep `crates/` cleanly extractable.** Nothing in `crates/` may depend on `omarchy-spaces`, `space-session`, Hyprland or Omarchy, or assume Linux when the logic is portable. Push OS- or desktop-specific glue (like `/proc` inspection or window reporting) to the caller via a small trait or hook (`ProcessInspector`, `AttachHooks`). Prefer small, well-maintained crates (like `sha2`, `data-encoding`, `subtle`, `tungstenite`) over hand-rolling crypto, encodings, or wire protocols, while avoiding heavy runtimes, and give every crate its own `README.md` and `LICENSE`.
 - **Don't extract prematurely.** Only promote something to `crates/` when it has a clear, self-contained boundary another project on another OS or window manager could actually use. Internal helpers stay in `src/` or `sessions/`.
 
 ## Checking visual changes

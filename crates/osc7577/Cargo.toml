@@ -11,5 +11,7 @@ keywords = ["terminal", "osc", "escape-sequences", "session", "resume"]
 categories = ["command-line-interface", "parser-implementations", "encoding"]
 
 [dependencies]
+data-encoding = "2"
 getrandom = { version = "0.4", features = ["std"] }
 sha2 = { version = "0.11", default-features = false }
+subtle = "2"
