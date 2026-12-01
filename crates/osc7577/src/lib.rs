@@ -1,9 +1,5 @@
-//! Program Resume Protocol (OSC 7577) encoding, verification, and strict
-//! parsing.
-//!
-//! Covers both the terminal side (token generation, MAC/timestamp verification,
-//! strict parsing via [`parse_and_verify`], and record lifecycle tracking via
-//! [`Tracker`]) and the program side ([`format_report`] and [`format_clear`]).
+#![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
 
 pub mod tracker;
 
@@ -12,8 +8,9 @@ pub use tracker::{
 };
 
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::{self, Read};
+use std::io;
+
+use sha2::{Digest, Sha256};
 
 /// Environment variable advertising OSC 7577 support and carrying the
 /// per-terminal authentication token.
@@ -31,14 +28,23 @@ const SUPPORTED_KEYS: &[&str] = &["pid", "time", "mac", "argv", "cwd", "clear", 
 /// A verified and parsed OSC 7577 report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Report {
+    /// The process `pid` can be resumed by running `argv` in `cwd`.
     Set {
+        /// Process that sent the report and owns the record.
         pid: u32,
+        /// Unix time in seconds when the report was sent.
         time: u64,
+        /// Command to resume the program; `argv[0]` is a bare program name or
+        /// an absolute path.
         argv: Vec<String>,
+        /// Absolute directory to resume in, when the report gives one.
         cwd: Option<String>,
     },
+    /// The process `pid` withdraws its record.
     Clear {
+        /// Process that sent the report and owns the record.
         pid: u32,
+        /// Unix time in seconds when the report was sent.
         time: u64,
     },
 }
@@ -52,18 +58,21 @@ pub enum Outcome {
     Ignore,
     /// Passed MAC and timestamp checks, but failed strict parsing or limits:
     /// must clear existing records owned by `owner_pid` (when known).
-    Reject { owner_pid: Option<u32> },
+    Reject {
+        /// The report's `pid`, when it could be read.
+        owner_pid: Option<u32>,
+    },
     /// Valid report ready to apply (subject to PID validation).
     Accept(Report),
 }
 
-/// Generates a fresh 32-character cryptographically random token from
-/// `/dev/urandom` using `[A-Za-z0-9_-]` (192 bits of entropy).
+/// Generates a fresh 32-character cryptographically random token from the
+/// operating system's random source, using `[A-Za-z0-9_-]` (192 bits of
+/// entropy).
 pub fn generate_token() -> io::Result<String> {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut bytes = [0u8; 24];
-    let mut f = File::open("/dev/urandom")?;
-    f.read_exact(&mut bytes)?;
+    getrandom::fill(&mut bytes).map_err(io::Error::from)?;
     let mut out = String::with_capacity(32);
     for chunk in bytes.as_chunks::<3>().0 {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
@@ -315,12 +324,13 @@ pub fn format_clear(pid: u32, time: u64, token: &str) -> String {
 }
 
 /// Computes the 64-character lowercase hex SHA-256 MAC of `before_mac + ":" + token`.
-pub fn compute_mac_hex(before_mac: &[u8], token: &str) -> String {
-    let mut input = Vec::with_capacity(before_mac.len() + 1 + token.len());
-    input.extend_from_slice(before_mac);
-    input.push(b':');
-    input.extend_from_slice(token.as_bytes());
-    hex_lower(&sha256(&input))
+fn compute_mac_hex(before_mac: &[u8], token: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(before_mac)
+        .chain_update(b":")
+        .chain_update(token.as_bytes())
+        .finalize();
+    hex_lower(&digest)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -354,7 +364,7 @@ fn decode_base64_utf8(input: &str) -> Option<String> {
 }
 
 /// Standard base64 encoder with `=` padding.
-pub fn base64_encode(input: &[u8]) -> String {
+fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -381,7 +391,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 /// Strict standard base64 decoder: padding is optional, but when present must
 /// have the exact required amount; rejects non-standard characters and non-zero
 /// trailing padding bits.
-pub fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
+fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Some(Vec::new());
@@ -437,146 +447,6 @@ pub fn base64_decode_strict(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
-}
-
-/// Pure-Rust SHA-256 (FIPS 180-4).
-pub fn sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for block in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes(*word);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
 }
 
 #[cfg(test)]

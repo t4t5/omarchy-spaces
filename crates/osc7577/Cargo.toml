@@ -2,7 +2,14 @@
 name = "osc7577"
 version = "0.1.0"
 edition = "2024"
-description = "Program Resume Protocol (OSC 7577) encoding, verification, and strict parsing"
+rust-version = "1.88"
+description = "Program Resume Protocol (OSC 7577): signed resume reports for terminals and the programs running in them"
 license = "MIT"
 repository = "https://github.com/t4t5/omarchy-spaces"
-publish = false
+readme = "README.md"
+keywords = ["terminal", "osc", "escape-sequences", "session", "resume"]
+categories = ["command-line-interface", "parser-implementations", "encoding"]
+
+[dependencies]
+getrandom = { version = "0.4", features = ["std"] }
+sha2 = { version = "0.11", default-features = false }

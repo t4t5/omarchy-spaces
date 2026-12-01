@@ -53,9 +53,14 @@ pub trait ProcessInspector {
 /// One validated, currently active OSC 7577 resume record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveRecord {
+    /// Process that owns the record.
     pub pid: u32,
+    /// The owner's start-time token from [`ProcessInspector::started`], which
+    /// tells it apart from a later process given the same PID.
     pub started: String,
+    /// Command to resume the program.
     pub argv: Vec<String>,
+    /// Directory to resume in, when the report gave one.
     pub cwd: Option<PathBuf>,
     /// `false` when owned by the terminal's first child process (the command
     /// ran directly as the terminal's main process); `true` when owned by a
@@ -112,10 +117,13 @@ impl Tracker {
         self
     }
 
+    /// Whether no records are stored.
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
 
+    /// Number of stored records, including those whose owner has exited but
+    /// is still within the exit grace.
     pub fn len(&self) -> usize {
         self.records.len()
     }
