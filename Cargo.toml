@@ -8,7 +8,6 @@ members = [
     "sessions/sdk",
     "sessions/rex",
 ]
-default-members = [".", "crates/osc7577", "sessions/sdk"]
 resolver = "3"
 
 [package]

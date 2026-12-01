@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # Builds `space-rex` from this checkout with cargo and runs its daemon as a
-# systemd user service: `just rex-install`. For a release build without Rust,
-# use sessions/rex/install.sh.
+# systemd user service: `just rex-install`. Release installs get `space-rex`
+# alongside `space` from `install.sh`.
 
 set -euo pipefail
 

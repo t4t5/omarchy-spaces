@@ -17,7 +17,7 @@ just glyphs    # make the icon picker's glyphs again, for a newer Nerd Fonts
 ## Tests
 
 ```sh
-cargo test
+cargo test --workspace
 node --test omarchy/tests/*.test.mjs
 lua hypr/tests/keys.lua
 ```

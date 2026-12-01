@@ -85,13 +85,13 @@ bump version:
     #!/usr/bin/env bash
     set -euo pipefail
     [[ {{quote(version)}} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Give a version such as 0.2.0, without the v" >&2; exit 1; }
-    sed -i 's/^version = ".*"$/version = "{{version}}"/' Cargo.toml sessions/sdk/Cargo.toml
-    for pkg in omarchy-spaces space-session; do
+    sed -i 's/^version = ".*"$/version = "{{version}}"/' Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml
+    for pkg in omarchy-spaces space-session space-rex; do
       sed -i "/^name = \"$pkg\"$/{n;s/^version = \".*\"$/version = \"{{version}}\"/}" Cargo.lock
     done
     # install.sh reads it with a sed of its own, so the line stays as it is.
     sed -i 's/^  "version": ".*",$/  "version": "{{version}}",/' manifest.json
-    git commit --quiet -m "Release {{version}}" -- Cargo.toml sessions/sdk/Cargo.toml Cargo.lock manifest.json
+    git commit --quiet -m "Release {{version}}" -- Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml Cargo.lock manifest.json
     git tag v{{version}}
     git show --stat --oneline HEAD
 

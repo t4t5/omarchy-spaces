@@ -5795,7 +5795,7 @@ fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() 
     assert_eq!(pinned["label"], "api");
     assert_eq!(pinned["folder"], pinned_dir.to_str().unwrap());
 
-    // Writing `attached/<pid>.json` at startup with `folder: None` (before
+    // Writing `windows/<pid>.json` at startup with `folder: None` (before
     // connecting, while the process's cwd is an existing local dir) must not
     // lock the space's folder to that local dir once the remote folder arrives.
     let created_connecting: Value = serde_json::from_str(&env.ok(&[
@@ -5860,7 +5860,7 @@ fn restore_finished_refreshes_background_space_sessions_before_firing() {
     env.set_active("s1:1");
 
     // Simulate a restore in progress where the background space's attach client
-    // hasn't written `attached/<pid>.json` yet when `watch` first starts.
+    // hasn't written `windows/<pid>.json` yet when `watch` first starts.
     let restoring = env.root.path().join("run/omarchy-spaces/restoring");
     fs::create_dir_all(restoring.parent().unwrap()).unwrap();
     let pid = std::process::id();
