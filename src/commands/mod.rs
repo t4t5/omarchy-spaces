@@ -308,8 +308,8 @@ pub(crate) fn fresh_space(hypr: &Hypr, key: u8, had: Option<&str>) -> Result<Str
 
 /// The command from `[new_space]` or `[new_tab]` to open a new space or tab
 /// with, in place of the terminal. A command of your own (`-- <cmd...>`, so
-/// `--exec` too) wins over it, and so does `--silent`: a space or tab with no
-/// window yet only lasts while you are on it, so it has to be gone to.
+/// `--exec` too) wins over it, and so does `--silent`: a tab with no window
+/// yet only lasts while you are on it, so it has to be gone to.
 pub(super) fn opens_with(
     configured: Option<String>,
     given: &[String],

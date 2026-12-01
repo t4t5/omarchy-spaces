@@ -13,7 +13,7 @@ space prev                   # the space above it
 space rename [space] <name>  # name a space; "" for its folder's name
 space icon [space] <icon>    # a glyph, emoji, or image file for a space's badge; "" for its letters
 space reorder <space> <n>    # move a space to position n in the sidebar, 1 being the first below home
-space close [space]          # close a space's windows
+space close [space]          # close a space and its windows
 space current                # the space a command run here acts on
 ```
 

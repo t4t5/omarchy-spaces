@@ -105,7 +105,8 @@ enum Cmd {
         space: String,
         position: usize,
     },
-    /// Close every window of a space, the active one unless you say which.
+    /// Close a space and every window in it, the active one unless you say
+    /// which.
     Close { space: Option<String> },
     /// Open the spaces that were up before Hyprland last restarted, with
     /// their terminals arranged as they were.

@@ -1,12 +1,11 @@
 //! Spaces: what Spaces remembers about each one, in
 //! `~/.local/state/omarchy-spaces/spaces.json`.
 //!
-//! A space is a set of Hyprland workspaces, `<id>:1` to `<id>:10`, and lives
-//! as long as they do: when its last window closes and you leave it,
-//! Hyprland drops its workspaces and the space is gone. Hyprland is the
-//! source of truth for which spaces exist and their windows; this file only
-//! adds what Hyprland can't hold. Entries for spaces Hyprland no longer has
-//! are pruned whenever the live list is read.
+//! A space is a set of Hyprland workspaces, `<id>:1` to `<id>:10`, and an
+//! entry here. Hyprland holds its windows; this file holds which spaces there
+//! are, and what Hyprland can't. When its last window closes and you leave
+//! it, Hyprland drops its workspaces, but the space stays, empty, until it's
+//! closed (`space close`), which removes its entry once its windows are gone.
 //!
 //! An id is a space's for good: no other is ever given it, and the space gets
 //! it back when it's restored (`restore.rs`). So what's still kept by an id,
@@ -61,6 +60,10 @@ pub struct Entry {
     /// tab: when Hyprland drops the workspace, the name goes with it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tabs: BTreeMap<u8, String>,
+    /// Being closed (`space close`): it ends as soon as Hyprland no longer
+    /// has it, even when the command closing it closes with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closing: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -141,12 +144,6 @@ impl Store {
 
     pub fn entry(&mut self, id: &str) -> &mut Entry {
         self.spaces.entry(id.to_string()).or_default()
-    }
-
-    /// Forgets spaces Hyprland no longer has. `home` is always there.
-    pub fn prune(&mut self, live: &BTreeSet<String>) {
-        self.spaces
-            .retain(|id, _| id == name::HOME || live.contains(id));
     }
 
     /// An id for a new space: `s1`, `s2`, ..., the next that never was one's.
@@ -334,7 +331,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_and_prunes() {
+    fn round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::lock(dir.path()).unwrap();
         assert!(store.spaces.is_empty());
@@ -346,7 +343,7 @@ mod tests {
         store.save().unwrap();
         drop(store);
 
-        let mut store = Store::load(dir.path()).unwrap();
+        let store = Store::load(dir.path()).unwrap();
         assert_eq!(store.get("s1").unwrap().name.as_deref(), Some("Japanese"));
         assert_eq!(store.get("s1").unwrap().icon.as_deref(), Some("🗾"));
         assert_eq!(
@@ -354,10 +351,6 @@ mod tests {
             Some(Folder::here("/p/mail"))
         );
         assert_eq!(store.get("s2").unwrap().tabs[&3], "server");
-
-        let live: BTreeSet<String> = ["s2".to_string(), "s4".to_string()].into();
-        store.prune(&live);
-        assert_eq!(store.spaces.keys().collect::<Vec<_>>(), ["home", "s2"]);
     }
 
     #[test]

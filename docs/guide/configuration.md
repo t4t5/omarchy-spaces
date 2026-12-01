@@ -48,7 +48,7 @@ Spaces goes to the new space or tab first, then runs the command with `sh -c`, o
 - `SPACE_DIR`: the folder it opens in: the one given to `space new [dir]` or `space tab new --dir`, else the space's folder (`SPACES_DIR`, which Spaces sets for every terminal it opens, is the same folder here)
 - `SPACE_TAB`: the new tab's id, such as `s1:2`
 
-Hyprland runs the command, and places the windows that it starts itself on the new space or tab, even if you have gone elsewhere by the time they open. One that is started by another program, as `uwsm-app` and systemd do, opens wherever you are then. The command can be made of the other `space` commands, such as `space terminal`, `space tab new` and `space meta set`. `""` runs nothing and leaves the space or tab empty: it stays for as long as you are on it, and goes when you leave without opening a window in it.
+Hyprland runs the command, and places the windows that it starts itself on the new space or tab, even if you have gone elsewhere by the time they open. One that is started by another program, as `uwsm-app` and systemd do, opens wherever you are then. The command can be made of the other `space` commands, such as `space terminal`, `space tab new` and `space meta set`. `""` runs nothing and leaves the space or tab empty. An empty space stays until you close it; an empty tab stays for as long as you are on it, and goes when you leave without opening a window in it.
 
 A setting you leave out keeps the terminal. A command of your own, as in `space new -- htop`, wins over the setting, and so does `--silent`: a space or tab with no window in it can't be opened in the background. Home's tabs stay as they are, empty.
 

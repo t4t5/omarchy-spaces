@@ -197,6 +197,8 @@ export function filterRows(rows, query) {
 export function rowActions(row) {
   if (!row || row.id === "home") return []
   const windows = row.windows > 0 ? row.windows : 0
+  // An empty space stays until it's closed. Without Hyprland, nothing closes.
+  const known = typeof row.windows === "number" && row.windows >= 0
   const actions = [
     { id: "rename", icon: "\u{f0cb6}", label: "Rename", enabled: true, hint: "", separatorBefore: false },
     { id: "icon", icon: "\u{f01f5}", label: row.icon ? "Change icon" : "Set icon", enabled: true, hint: "", separatorBefore: false },
@@ -208,7 +210,7 @@ export function rowActions(row) {
     id: "close",
     icon: "\u{f0156}",
     label: "Close space",
-    enabled: windows > 0,
+    enabled: known,
     hint: windows === 1 ? "1 window" : windows > 1 ? windows + " windows" : "No windows",
     separatorBefore: true,
   })
@@ -218,11 +220,11 @@ export function rowActions(row) {
 // A tab's right-click menu on the bar, of its monitor (`model`): name it, as
 // double-clicking it does, move it to another space, of which there may be
 // none (`elsewhere`), or close it. An empty tab is only there while
-// you're on it, so closing it takes another to go to, or a space to end:
-// `home` doesn't.
+// you're on it, so closing it takes another tab to go to: closing a tab
+// never ends its space.
 export function tabActions(tab, model, elsewhere) {
   if (!tab) return []
-  const leavable = model.space !== "home" || model.tabs.some((t) => t.id !== tab.id && t.windows > 0)
+  const leavable = model.tabs.some((t) => t.id !== tab.id && t.windows > 0)
   return [
     { id: "rename-tab", icon: "\u{f0cb6}", label: "Rename", enabled: true, hint: "", separatorBefore: false },
     {

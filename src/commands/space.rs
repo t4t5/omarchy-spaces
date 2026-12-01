@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -498,10 +499,11 @@ fn restamp(store: &mut Store, order: &[String]) {
     }
 }
 
-/// `space close [space]`: closes every window of a space, the caller's or
-/// active one by default, which ends it. If you are in it, you go back to the
+/// `space close [space]`: closes a space and every window in it, the
+/// caller's or active one by default. If you are in it, you go back to the
 /// space you were in before, or `home`. Each app is asked, as `super+w` asks
-/// it, so it can still stop to save.
+/// it, so it can still stop to save: the space ends once they all have, and
+/// stays, with those still open, if one doesn't.
 pub fn close(target: Option<String>) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let (rows, seen) = live::load_rows(Some(&hypr))?;
@@ -527,23 +529,61 @@ pub fn close(target: Option<String>) -> Result<()> {
 
     if live.active.as_deref() == Some(id.as_str()) {
         let last = Last::load(&paths::state_dir())?;
-        let spaces = live.spaces();
+        let spaces: BTreeSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         let to = last
             .latest_except(&id, |s| s == HOME || spaces.contains(s))
             .unwrap_or(HOME)
             .to_string();
         switch(&hypr, &to)?;
     }
+    // Marked first, as this may be running in one of the windows: whoever
+    // reads the spaces next ends it once they're gone.
+    let set_closing = |closing: bool| -> Result<()> {
+        let mut store = Store::lock(&paths::state_dir())?;
+        if let Some(entry) = store.spaces.get_mut(&id) {
+            entry.closing = closing;
+        }
+        store.save()
+    };
+    set_closing(true)?;
     for address in &windows {
         hypr.dispatch(&hypr::close_window(address))?;
     }
+
+    if !closed(&hypr, &id)? {
+        set_closing(false)?;
+        println!("'{label}' stays open: some of its windows didn't close");
+        return Ok(());
+    }
+    live::load_rows(Some(&hypr))?;
     forget(&id);
     match windows.len() {
-        0 => println!("No windows open in '{label}'"),
-        1 => println!("Closed 1 window in '{label}'"),
-        n => println!("Closed {n} windows in '{label}'"),
+        0 => println!("Closed '{label}'"),
+        1 => println!("Closed '{label}' and its window"),
+        n => println!("Closed '{label}' and its {n} windows"),
     }
     Ok(())
+}
+
+/// Whether Hyprland no longer has any of a space's workspaces, waiting a
+/// little for the windows asked to close to go.
+fn closed(hypr: &Hypr, id: &str) -> Result<bool> {
+    const WAIT: Duration = Duration::from_secs(2);
+    const STEP: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    loop {
+        let up = hypr
+            .workspaces()?
+            .iter()
+            .any(|ws| name::locate(ws.id, &ws.name).space() == id);
+        if !up {
+            return Ok(true);
+        }
+        if start.elapsed() >= WAIT {
+            return Ok(false);
+        }
+        std::thread::sleep(STEP);
+    }
 }
 
 /// `space ls`: every space, the active one marked, with a window count.

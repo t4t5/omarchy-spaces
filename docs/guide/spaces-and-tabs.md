@@ -10,7 +10,7 @@ A **space** holds one piece of work. Each space has its own **tabs**, and each t
 
 **Moving.** Drag a space up or down the sidebar. `home` stays first.
 
-**Closing.** A space lasts as long as its windows. Close the last one, however it goes (`super+w`, `exit`, the app quitting), and the space ends, taking you back to the space you were in before. To close all of its windows at once, right-click it. Each app is asked to close, as `super+w` does, so it can still stop to save.
+**Closing.** A space stays until you close it. Closing its last window, however it goes (`super+w`, `exit`, the app quitting), leaves it empty, with its name and icon, and going back to it opens an empty tab. To close the space, right-click it and choose Close space. Its windows close with it, and you go back to the space you were in before. Each app is asked to close, as `super+w` does, so it can still stop to save; if one does, the space stays with what's still open.
 
 ## Tabs
 
@@ -22,7 +22,7 @@ A **space** holds one piece of work. Each space has its own **tabs**, and each t
 
 **Sending to another space.** Right-click a tab and pick the space. It comes after the tabs there, with its windows arranged as they are and the name you gave it, and you go with it.
 
-**Closing.** Right-click a tab to close it. If it has windows it asks first, as they close with it. Closing the last window on a tab leaves it open, empty, until you leave it.
+**Closing.** Right-click a tab to close it. If it has windows it asks first, as they close with it, and you go on to the space's next tab. Closing the last window on a tab leaves it open, empty, until you leave it. Closing a space's only tab leaves you on it, empty: the space stays until you close it.
 
 **Numbers.** A space's tabs are always numbered 1, 2, 3, … on each monitor, as a browser's are. When a tab ends, however it goes (closed, its last window closing or moving away, sent to another space), the tabs after it move up a number, with the names you gave them, and `super+1`–`0` follow. Going to a number past the last tab goes to a new, empty tab after it. `home` is different: its tabs are Omarchy's workspaces, which keep their numbers, so a closed tab with tabs after it leaves its number on the bar, faded, as Omarchy shows its empty workspaces. Click it to go there. Two or more empty numbers in a row show as one `…`, which goes to the first.
 

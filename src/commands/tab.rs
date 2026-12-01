@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::space::{neighbour, switch};
+use super::space::neighbour;
 use super::{
     SpaceTarget, focus, focus_with, forget, fresh_key, hold_tabs, live_selector, moved,
     open_terminal_then, opens_with, remember, resolve_dir, run_on_new, session_selector,
@@ -622,8 +622,8 @@ pub fn rename_tab(tab: Option<String>, new_name: String) -> Result<()> {
 
 /// `space tab close [tab]`: closes every window on a tab, the one you
 /// are on by default, which ends it. If you are on it, you go to the next
-/// of the space's tabs with windows, else the one before, and closing its
-/// only tab ends the space. `home` doesn't end: you stay on its last tab.
+/// of the space's tabs with windows, else the one before. Closing its only
+/// tab leaves you on it, empty: the space stays until it's closed.
 pub fn close_tab(tab: Option<String>) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let _tabs = hold_tabs()?;
@@ -911,48 +911,22 @@ impl MovingTab {
 
 /// Has the monitor showing a space's tab that is ending, on the workspace
 /// `from`, go on to its next tab there with windows, else the one before.
-/// With none left there, it stays, empty, as long as the space has windows on
-/// another monitor. With none on any, the space ends and you go back to the
-/// space you were in before it, or `home`, whose own last tab you stay on.
-/// `focused` says whether that monitor is the one you are on.
+/// With none left there, it stays, empty, as closing a tab doesn't close its
+/// space. `focused` says whether that monitor is the one you are on.
 fn leave_tab(hypr: &Hypr, id: &str, key: u8, from: &hypr::Workspace, focused: bool) -> Result<()> {
     let workspaces = hypr.workspaces()?;
-    if let Some(next) = tab_beside(&workspaces, id, key, from) {
-        if focused {
-            focus(hypr, id, next)?;
-            remember(id, next);
-        } else if let Some(next) = workspaces
-            .iter()
-            .find(|ws| is_tab(id, next, ws.id, &ws.name))
-        {
-            hypr.eval(&hypr::show_workspace(&next.name))?;
-        }
+    let Some(next) = tab_beside(&workspaces, id, key, from) else {
         return Ok(());
-    }
-    let elsewhere = |ws: &hypr::Workspace| {
-        ws.windows > 0
-            && !is_tab(id, key, ws.id, &ws.name)
-            && name::locate(ws.id, &ws.name).space() == id
     };
-    if id == HOME || workspaces.iter().any(elsewhere) {
-        return Ok(());
-    }
-
-    let snapshot = live::snapshot(hypr)?;
-    let others: BTreeSet<&str> = snapshot
-        .space_windows
+    if focused {
+        focus(hypr, id, next)?;
+        remember(id, next);
+    } else if let Some(next) = workspaces
         .iter()
-        .map(|w| w.space.as_str())
-        .filter(|space| *space != id)
-        .collect();
-    let to = Last::load(&paths::state_dir())?
-        .latest_except(id, |s| s == HOME || others.contains(s))
-        .unwrap_or(HOME)
-        .to_string();
-    switch(hypr, &to)?;
-    // The space is gone (switching noted where you left it): nothing to go
-    // back to.
-    forget(id);
+        .find(|ws| is_tab(id, next, ws.id, &ws.name))
+    {
+        hypr.eval(&hypr::show_workspace(&next.name))?;
+    }
     Ok(())
 }
 

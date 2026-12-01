@@ -696,44 +696,37 @@ fn named_after(terminal: &Terminal) -> Folder {
 }
 
 /// Every space: `home` first, then the rest in the order they were made.
-/// Without `live` (no Hyprland), the spaces the store remembers. Updates the
-/// store: new spaces, the terminals they follow, and gone ones pruned.
+/// Those Hyprland has and those the store remembers, which stay when their
+/// last window goes, until they're closed. Updates the store: new spaces, the
+/// terminals they follow, and closed ones gone.
 pub(crate) fn rows(store: &mut Store, live: Option<&Live>, last: &Last) -> Vec<Row> {
-    let ids: Vec<String> = match live {
-        Some(live) => {
-            let spaces = live.spaces();
-            store.prune(&spaces);
-            for id in &spaces {
-                let open = live.workspaces.get(id);
-                let entry = store.entry(id);
-                if entry.order == 0 {
-                    entry.order = state::now();
-                }
-                // A tab's name goes with its tab.
-                entry
-                    .tabs
-                    .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
+    if let Some(live) = live {
+        let spaces = live.spaces();
+        // One being closed ends once its windows have.
+        store
+            .spaces
+            .retain(|id, entry| !entry.closing || spaces.contains(id));
+        for id in spaces {
+            let entry = store.entry(&id);
+            if entry.order == 0 {
+                entry.order = state::now();
             }
-            if let Some(home) = store.spaces.get_mut(HOME) {
-                let open = live.workspaces.get(HOME);
-                home.tabs
-                    .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
-            }
-            let mut ids: Vec<String> = spaces.into_iter().collect();
-            ids.sort_by_key(|id| (store.get(id).map_or(0, |e| e.order), id.clone()));
-            ids
         }
-        None => {
-            let mut ids: Vec<String> = store
-                .spaces
-                .keys()
-                .filter(|id| *id != HOME)
-                .cloned()
-                .collect();
-            ids.sort_by_key(|id| (store.get(id).map_or(0, |e| e.order), id.clone()));
-            ids
+        // A tab's name goes with its tab.
+        for (id, entry) in store.spaces.iter_mut() {
+            let open = live.workspaces.get(id);
+            entry
+                .tabs
+                .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
         }
-    };
+    }
+    let mut ids: Vec<String> = store
+        .spaces
+        .keys()
+        .filter(|id| *id != HOME)
+        .cloned()
+        .collect();
+    ids.sort_by_key(|id| (store.get(id).map_or(0, |e| e.order), id.clone()));
 
     let row = |id: &str,
                label: String,
@@ -828,8 +821,8 @@ pub(crate) fn lock_rows(hypr: Option<&Hypr>) -> Result<(Store, Vec<Row>, Option<
             None => None,
         };
         let mut store = Store::lock(&state_dir)?;
-        // Another command changed the spaces meanwhile, perhaps adding one
-        // that `live` is too old to have, which it would then prune.
+        // Another command changed the spaces meanwhile, perhaps naming a tab
+        // that `live` is too old to have, whose name it would then drop.
         if store.spaces != known {
             known = store.spaces;
             continue;

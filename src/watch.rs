@@ -274,8 +274,8 @@ pub fn watch(sounds: bool) -> Result<()> {
         live.set_statuses(|agent| seen.get(&agent.process) == Some(&agent.turn));
 
         let mut store = Store::lock(&state_dir)?;
-        // Another command changed the spaces, perhaps adding one that the
-        // snapshot is too old to have, which it would then prune.
+        // Another command changed the spaces, perhaps naming a tab that the
+        // snapshot is too old to have, whose name it would then drop.
         if store.spaces != known {
             known = std::mem::take(&mut store.spaces);
             drop(store);

@@ -1,6 +1,6 @@
 //! The spaces that were up, saved so `space restore` can open them again
-//! after a restart. `space watch` writes `session.json`; unlike
-//! `spaces.json`, it isn't pruned the moment Hyprland drops a space.
+//! after a restart: their windows, which `spaces.json` doesn't keep. `space
+//! watch` writes `session.json`.
 //!
 //! Logging out closes every window, which looks just like closing every
 //! space. So what's new is saved at once (`SETTLE`), but what's gone only

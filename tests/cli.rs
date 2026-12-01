@@ -1371,7 +1371,7 @@ fn send_next_and_prev_and_home() {
 }
 
 #[test]
-fn sending_a_spaces_last_window_away_ends_it() {
+fn sending_a_spaces_last_window_away_leaves_it_empty() {
     let env = Env::new();
     env.add_terminal("s1:1", &env.dir("ren"));
     env.add_terminal("s2:1", &env.dir("mail"));
@@ -1385,15 +1385,13 @@ fn sending_a_spaces_last_window_away_ends_it() {
     assert_eq!(env.active(), "s2:2");
     env.ok(&["tab", "go", "1"]);
 
-    // Following: mail is gone, and so is where you left it.
+    // Following: mail stays, empty, but where you left it is gone.
     env.ok(&["window", "send", "ren"]);
     assert_eq!(env.active(), "s1:1");
-    let labels: Vec<String> = env
-        .ls_json()
-        .iter()
-        .map(|r| r["label"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(labels, ["home", "ren"]);
+    let rows = env.ls_json();
+    let labels: Vec<&str> = rows.iter().map(|r| r["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["home", "ren", "mail"]);
+    assert_eq!(rows[2]["windows"], json!([]));
     let visits = fs::read_to_string(env.state().join("last")).unwrap();
     assert!(!visits.contains("s2\t"), "{visits}");
 }
@@ -1649,8 +1647,8 @@ fn restored_spaces_keep_their_ids_and_new_ones_get_their_own() {
     let env = Env::new();
     let (notes, mail) = (env.dir("notes"), env.dir("mail"));
     fs::create_dir_all(env.state()).unwrap();
-    // As a restart leaves them, with a space ended since: the sidebar's order
-    // isn't the ids', and nothing has pruned the entries.
+    // As a restart leaves them: the sidebar's order isn't the ids', and `s4`
+    // was empty, with nothing to restore.
     let entries = json!({ "version": 1, "next": 5, "spaces": {
         "s1": { "name": "Taxes", "icon": "T", "order": 20 },
         "s3": { "order": 10 },
@@ -1671,18 +1669,24 @@ fn restored_spaces_keep_their_ids_and_new_ones_get_their_own() {
         rows.map(|r| (r["id"].clone(), r["named"].clone()))
             .collect()
     };
+    // In the order they had, the empty one too.
     assert_eq!(
         spaces(&env),
-        [(json!("s3"), json!(false)), (json!("s1"), json!(true))]
+        [
+            (json!("s3"), json!(false)),
+            (json!("s1"), json!(true)),
+            (json!("s4"), json!(true))
+        ]
     );
 
     // Not `s2`, which some space once was, nor `s4`.
     env.ok(&["new", notes.to_str().unwrap()]);
     let rows = spaces(&env);
-    assert_eq!(rows[2], (json!("s5"), json!(false)));
+    assert_eq!(rows[3], (json!("s5"), json!(false)));
     env.close_window(&env.newest_window());
+    env.ok(&["close", "s5"]);
     env.ok(&["new", notes.to_str().unwrap()]);
-    assert_eq!(spaces(&env)[2].0, "s6");
+    assert_eq!(spaces(&env)[3].0, "s6");
 }
 
 #[test]
@@ -2185,7 +2189,7 @@ fn next_with_only_home_stays_put() {
 }
 
 #[test]
-fn spaces_end_with_their_windows_and_keep_the_order_they_were_made_in() {
+fn spaces_stay_until_closed_and_keep_the_order_they_were_made_in() {
     let env = Env::new();
     env.ok(&["new"]);
     let first = env.newest_window();
@@ -2200,7 +2204,12 @@ fn spaces_end_with_their_windows_and_keep_the_order_they_were_made_in() {
     };
     assert_eq!(labels(&env), ["home", "zebra", "apple"]);
 
+    // Its last window closing leaves it, empty, as it was.
     env.close_window(&first);
+    assert_eq!(labels(&env), ["home", "zebra", "apple"]);
+    assert_eq!(env.ls_json()[1]["windows"], json!([]));
+
+    env.ok(&["close", "zebra"]);
     assert_eq!(labels(&env), ["home", "apple"]);
     let store = fs::read_to_string(env.state().join("spaces.json")).unwrap();
     assert!(!store.contains("\"s1\""), "{store}");
@@ -2221,18 +2230,35 @@ fn close_closes_the_spaces_windows_and_leaves_it() {
     env.ok(&["go", "ren"]);
     env.ok(&["tab", "go", "2"]);
 
-    assert_eq!(env.ok(&["close"]), "Closed 2 windows in 'ren'\n");
+    assert_eq!(env.ok(&["close"]), "Closed 'ren' and its 2 windows\n");
     assert_eq!(env.windows(), ["1", "s1:1"]);
     assert_eq!(env.active(), "s1:1", "back to the space before");
 
-    assert_eq!(env.ok(&["close", "tax"]), "Closed 1 window in 'tax'\n");
+    assert_eq!(env.ok(&["close", "tax"]), "Closed 'tax' and its window\n");
     assert_eq!(env.windows(), ["1"]);
     assert_eq!(env.active(), "1", "then home");
+    assert_eq!(env.ls_json().len(), 1, "both gone");
 
     let err = env.fails(&["close", "home"]);
     assert!(err.contains("one by one"), "{err}");
     let err = env.fails(&["close", "nope"]);
     assert!(err.contains("no space called 'nope'"), "{err}");
+}
+
+#[test]
+fn a_space_being_closed_ends_once_its_windows_have() {
+    let env = Env::new();
+    env.add_window("s1:1");
+    fs::create_dir_all(env.state()).unwrap();
+    // As `space close` leaves them when it's closed along with its space,
+    // before the windows have gone.
+    let entries = json!({ "version": 1, "next": 3, "spaces": {
+        "s1": { "order": 10, "closing": true },
+        "s2": { "order": 20, "closing": true } } });
+    fs::write(env.state().join("spaces.json"), entries.to_string()).unwrap();
+
+    let ids: Vec<Value> = env.ls_json()[1..].iter().map(|r| r["id"].clone()).collect();
+    assert_eq!(ids, [json!("s1")], "s1 still has a window");
 }
 
 #[test]
@@ -2262,11 +2288,13 @@ fn tab_send_renames_a_tab_into_another_space_and_goes_there() {
     env.ok(&["go", "ren"]);
     assert_eq!(env.active(), "s1:1");
 
-    // Another tab than the one you're on, and ren's only one: it ends.
+    // Another tab than the one you're on, and ren's only one: ren stays,
+    // empty.
     env.ok(&["go", "mail"]);
     env.ok(&["tab", "send", "s1:1", "s2"]);
     assert_eq!(env.active(), "s2:3");
-    assert_eq!(env.ls_json().len(), 2);
+    assert_eq!(env.ls_json().len(), 3);
+    assert_eq!(env.ls_json()[1]["windows"], json!([]));
     let visits = fs::read_to_string(env.state().join("last")).unwrap();
     assert!(!visits.contains("s1\t"), "{visits}");
 
@@ -2438,11 +2466,11 @@ fn tab_close_closes_a_tabs_windows_and_moves_on_to_another() {
     );
     assert_eq!(env.active(), "s1:4");
 
-    // Its only tab: the space ends.
+    // Its only tab: you stay on it, empty, as the space stays.
     env.ok(&["tab", "close", "s1:4"]);
     assert_eq!(env.windows(), ["1"]);
-    assert_eq!(env.active(), "1");
-    assert_eq!(env.ls_json().len(), 1);
+    assert_eq!(env.active(), "s1:4");
+    assert_eq!(env.ls_json().len(), 2);
 }
 
 #[test]

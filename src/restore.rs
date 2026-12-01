@@ -328,6 +328,7 @@ pub fn restore(file: Option<PathBuf>, auto: bool) -> Result<()> {
             id: String::new(),
             // In the sidebar, they keep their order.
             order: now + spaces.len() as u64,
+            since: now,
         };
         if !space.saved.windows.is_empty() {
             space.open_terminals(&hypr, &config, &mut opened, || {
@@ -436,7 +437,10 @@ struct Restoring {
     id: String,
     /// The windows of `saved`, those open by now.
     addresses: Vec<Option<String>>,
+    /// Its place in the sidebar, unless it kept one from before the restart.
     order: u64,
+    /// When the restore started: a place given since is the watcher's.
+    since: u64,
 }
 
 impl Restoring {
@@ -606,7 +610,9 @@ impl Restoring {
             entry.name = entry.name.take().or_else(|| saved.name.clone());
             entry.icon = entry.icon.take().or_else(|| saved.icon.clone());
             entry.folder = entry.folder.take().or_else(|| saved.folder.clone());
-            entry.order = self.order;
+            if entry.order == 0 || entry.order >= self.since {
+                entry.order = self.order;
+            }
         }
         store.save()?;
         drop(store);
