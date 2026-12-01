@@ -40,29 +40,46 @@ Item {
 
   readonly property string pluginId: (root.manifest && root.manifest.id) || "com.t4t5.spaces"
   // The sidebar's settings, from `sidebar` on Spaces' entry in the bar's
-  // layout: its width, and the widgets under each space's name.
+  // layout: its width, vertical blocks, replacement widget, and per-space
+  // widgets.
   readonly property var sidebarSlot: Spaces.sidebarSlot(
     Spaces.pluginSettings(root.shell ? root.shell.barConfig : null, root.pluginId), root.pluginId)
   function checkSidebarSlot() {
-    if (root.sidebarSlot.misplaced) console.warn("omarchy-spaces: `sidebar` holds the sidebar's settings; put widgets in `sidebar.space.widgets`")
+    if (root.sidebarSlot.misplaced)
+      console.warn("omarchy-spaces: `sidebar` holds the sidebar's settings; put a replacement widget in `sidebar.widget`, sidebar blocks in `sidebar.widgets`, or per-space widgets in `sidebar.space.widgets`")
   }
   onSidebarSlotChanged: root.checkSidebarSlot()
 
-  // Say so when a plugin's widget in `sidebar.space.widgets` doesn't turn up,
-  // once, rather than from every row. A plugin's widget is registered only
-  // while the shell sees its id in shell.json, which an entry inside Spaces'
-  // isn't, so it has to be in `plugins` too. (A custom module that fails says
-  // so as it loads.)
+  readonly property var externalSidebarWidgets: {
+    var out = []
+    var slot = root.sidebarSlot
+    if (!slot) return out
+    if (slot.widget && slot.widget.id && !Spaces.customModuleUrl(slot.widget, "/"))
+      out.push({ id: slot.widget.id, where: "sidebar.widget" })
+    slot.blocks.forEach(function(entry) {
+      if (entry.id && !Spaces.isBuiltinSidebarBlock(entry) && !Spaces.customModuleUrl(entry, "/"))
+        out.push({ id: entry.id, where: "sidebar.widgets" })
+    })
+    slot.spaceWidgets.forEach(function(entry) {
+      if (entry.id && !Spaces.customModuleUrl(entry, "/"))
+        out.push({ id: entry.id, where: "sidebar.space.widgets" })
+    })
+    return out
+  }
+
+  // Say so when a plugin's widget in `sidebar` doesn't turn up, once, rather
+  // than from every row. A plugin's widget is registered only while the shell
+  // sees its id in shell.json, which an entry inside Spaces' isn't, so it has
+  // to be in `plugins` too. (A custom module that fails says so as it loads.)
   Timer {
-    running: root.sidebarSlot.widgets.some(function(entry) { return entry.id && !Spaces.customModuleUrl(entry, "/") })
+    running: root.externalSidebarWidgets.length > 0
     interval: 5000
     onTriggered: {
       var registry = root.barWidgetRegistry
       var widgets = registry ? registry.widgets : null
-      root.sidebarSlot.widgets.forEach(function(entry) {
-        if (!entry.id || Spaces.customModuleUrl(entry, "/")) return
-        if (!widgets || !widgets[entry.id])
-          console.warn("omarchy-spaces: no widget \"" + entry.id + "\" for sidebar.space.widgets; is it in shell.json's plugins?")
+      root.externalSidebarWidgets.forEach(function(item) {
+        if (!widgets || !widgets[item.id])
+          console.warn("omarchy-spaces: no widget \"" + item.id + "\" for " + item.where + "; is it in shell.json's plugins?")
       })
     }
   }
@@ -90,7 +107,7 @@ Item {
     controller: controllerItem
     look: Spaces.barLook(root.shell ? root.shell.barConfig : null)
     bar: root.shell ? root.shell.bar : null
-    spaceWidgets: root.sidebarSlot.widgets
+    sidebarSlot: root.sidebarSlot
     barWidgetRegistry: root.barWidgetRegistry
   }
 

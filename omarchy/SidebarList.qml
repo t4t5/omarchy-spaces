@@ -38,11 +38,13 @@ Item {
 
   property var sidebar: null
   property var controller: null
+  property var settings: ({})
   property color foreground: Commons.Color.bar.text
   // How much of it shows, from its left edge.
   property real shownWidth: width
   // The screen it is drawn on.
   property var screen: null
+  readonly property bool showNewSpace: !(root.settings && root.settings.newSpace === false)
 
   // The collapsed rail shows only badges, so the space under the pointer is
   // named in a tooltip beside it. Off with `sidebar.tooltips: false`.
@@ -161,9 +163,6 @@ Item {
   readonly property int rowHeight: root.hasWidgets
     ? Math.max(root.slot, Math.ceil(nameMetrics.height) + root.detailHeight + Style.spacing.xxs * 3)
     : root.slot
-  // None when the header is on the bar (TabsWidget.qml).
-  readonly property int headerHeight: root.sidebar.headerOnBar ? 0 : root.slot
-  readonly property int searchHeight: root.slot
   // How much its text shows: all of it while the sidebar is expanded on this
   // screen, none of it otherwise, fading quickly between, so the rail is
   // icons alone.
@@ -350,82 +349,17 @@ Item {
     }
   }
 
-  Column {
+  Item {
     anchors.fill: parent
-    anchors.margins: root.margin
-    spacing: root.margin
 
-    // The title, then the toggle. On the rail the toggle takes the icon
-    // column; as the sidebar expands it rides the cut to the right, where a
-    // row's highlight ends, and the title shows in the room it leaves,
-    // starting in line with the badges.
-    Item {
-      visible: !root.sidebar.headerOnBar
-      width: parent.width
-      height: root.headerHeight
-
-      Item {
-        readonly property real start: (root.slot - root.badgeSize) / 2
-        x: start
-        width: Math.max(0, toggle.x - start)
-        height: parent.height
-        clip: true
-
-        // As wide as the room it has once expanded, so while the sidebar
-        // slides it is uncovered rather than cut short.
-        Text {
-          width: root.width - root.margin * 2 - root.slot - parent.x
-          height: parent.height
-          verticalAlignment: Text.AlignVCenter
-          textFormat: Text.PlainText
-          text: "Spaces"
-          color: root.foreground
-          opacity: 0.5 * root.textShown
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.subtitle
-          elide: Text.ElideRight
-        }
-      }
-
-      Item {
-        id: toggle
-        x: root.highlightWidth - root.slot
-        width: root.slot
-        height: parent.height
-
-        ControlBox {
-          lit: toggleMouse.containsMouse
-        }
-
-        SlotIcon {
-          // The sidebar, docked on the left (nf-cod-layout_sidebar_left).
-          text: "\u{ebf3}"
-          lit: toggleMouse.containsMouse
-        }
-
-        MouseArea {
-          id: toggleMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: root.sidebar.toggleSidebar(root.screen)
-        }
-      }
-    }
-
-    Item {
-      width: parent.width
-      // The column spaces only the rows it shows.
-      height: parent.height - root.headerHeight - root.searchHeight - parent.spacing * (root.sidebar.headerOnBar ? 1 : 2)
-
-      ListView {
-        id: list
-        anchors.fill: parent
-        model: root.sidebar.shownRows
-        clip: true
-        spacing: Style.spacing.xxs
-        boundsBehavior: Flickable.StopAtBounds
-        interactive: root.dragFrom < 0
+    ListView {
+      id: list
+      anchors.fill: parent
+      model: root.sidebar.shownRows
+      clip: true
+      spacing: Style.spacing.xxs
+      boundsBehavior: Flickable.StopAtBounds
+      interactive: root.dragFrom < 0
 
         delegate: Item {
           id: rowItem
@@ -704,13 +638,14 @@ Item {
 
         // The `+`: a new space with a terminal in the folder you are in.
         footer: Item {
+          visible: root.showNewSpace
           width: ListView.view ? ListView.view.width : 0
-          height: root.rowHeight + Style.spacing.xxs
+          height: root.showNewSpace ? root.rowHeight + Style.spacing.xxs : 0
 
           Item {
             y: Style.spacing.xxs
             width: parent.width
-            height: parent.height - y
+            height: Math.max(0, parent.height - y)
 
             ControlBox {
               lit: plusMouse.containsMouse
@@ -761,110 +696,4 @@ Item {
         font.pixelSize: Style.font.body
       }
     }
-
-    // Click it, or press the key for it, to search. Its magnifier alone until you
-    // point at it or search; then it is one input, a control's box that
-    // starts where the other controls' do and stretches to as far short of
-    // the cut, with the magnifier in it: a square on the rail, the whole row
-    // when expanded.
-    Item {
-      id: searchRow
-      readonly property bool open: searchMouse.containsMouse || root.sidebar.searching
-      readonly property real boxInset: (root.slot - root.sidebar.controlSize) / 2
-      width: parent.width
-      height: root.searchHeight
-
-      Rectangle {
-        id: searchField
-        x: searchRow.boxInset
-        y: searchRow.boxInset
-        width: Math.min(parent.width, root.highlightWidth) - searchRow.boxInset * 2
-        height: root.sidebar.controlSize
-        radius: root.sidebar.badgeRadius
-        color: root.sidebar.searching ? root.selectedBackground
-          : searchMouse.containsMouse ? root.hoverBackground : "transparent"
-      }
-
-      SlotIcon {
-        // A magnifying glass (nf-md-magnify).
-        text: "\u{f0349}"
-        lit: searchRow.open
-        font.pixelSize: root.sidebar.searchIconSize
-      }
-
-      // What you type follows the magnifier as in any input, rather than
-      // lining up with the spaces' names above.
-      Item {
-        x: Math.round(root.slot / 2 + root.sidebar.searchIconSize / 2 + Style.spacing.md)
-        width: searchField.x + searchField.width - x - Style.spacing.rowPaddingX
-        height: parent.height
-        clip: true
-        opacity: searchRow.open ? 1 : 0
-        Behavior on opacity { NumberAnimation { duration: Style.duration(120) } }
-
-        Row {
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          spacing: 0
-          clip: true
-
-          Text {
-            id: query
-            visible: root.sidebar.filterText !== ""
-            width: Math.min(implicitWidth, parent.width - caret.width)
-            textFormat: Text.PlainText
-            text: root.sidebar.filterText
-            color: root.foreground
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.body
-            elide: Text.ElideLeft
-          }
-
-          Rectangle {
-            id: caret
-            visible: root.sidebar.searching
-            width: Math.max(1, Style.space(2))
-            height: Style.font.body + Style.spacing.xxs
-            anchors.verticalCenter: parent.verticalCenter
-            color: root.accent
-
-            SequentialAnimation on opacity {
-              running: caret.visible
-              loops: Animation.Infinite
-              alwaysRunToEnd: false
-              NumberAnimation { to: 1; duration: 0 }
-              PauseAnimation { duration: 530 }
-              NumberAnimation { to: 0; duration: 0 }
-              PauseAnimation { duration: 530 }
-            }
-          }
-
-        }
-
-        // The placeholder lies under the caret, as in any input, so it stays
-        // put when the search starts rather than stepping aside for it.
-        Text {
-          z: -1
-          visible: root.sidebar.filterText === ""
-          anchors.left: parent.left
-          anchors.verticalCenter: parent.verticalCenter
-          textFormat: Text.PlainText
-          text: "Search"
-          color: root.foreground
-          opacity: 0.4
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-        }
-      }
-
-      MouseArea {
-        id: searchMouse
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.IBeamCursor
-        onClicked: root.sidebar.search()
-      }
-    }
-  }
 }

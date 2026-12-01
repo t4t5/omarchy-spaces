@@ -201,6 +201,7 @@ mod tests {
                 address: "0x4".into(),
                 tab: 2,
                 pid: 400,
+                title: String::new(),
                 shell: Shell {
                     pid: 450,
                     inner_pid: Some(7777),

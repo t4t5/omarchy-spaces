@@ -36,9 +36,15 @@ Item {
   // Whether the sidebar was expanded only for the rename, to collapse once it
   // ends.
   property bool renameOnly: false
+  // A custom sidebar widget currently holding the keyboard (via
+  // `sidebar.requestKeys(handler, onRelease)`), and when it took it.
+  property var customKeyHandler: null
+  property var customKeyRelease: null
+  property double customKeysAt: 0
   readonly property bool naming: renaming !== ""
-  // Whatever holds the keyboard: a name being typed or the sidebar's search.
-  readonly property bool typing: root.naming || (!!root.sidebar && root.sidebar.searching)
+  // Whatever holds the keyboard: a name being typed, the sidebar's search, or
+  // a custom sidebar widget.
+  readonly property bool typing: root.naming || (!!root.sidebar && root.sidebar.searching) || !!root.customKeyHandler
 
   // The id of the space whose menu is open, its row, and where on the screen
   // it opens; or, opened on a tab, its id and the tab, which is only there
@@ -107,6 +113,30 @@ Item {
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
+  // Lets a custom sidebar widget take exclusive keyboard focus through the
+  // top-layer key catcher (since the sidebar itself sits on WlrLayer.Bottom).
+  function requestKeys(handler, onRelease) {
+    if (typeof handler !== "function") return
+    root.releaseKeys(null)
+    root.endNaming(false)
+    root.closeMenu()
+    root.closeIconPicker()
+    if (root.sidebar) root.sidebar.cancelSearch()
+    root.customKeyHandler = handler
+    root.customKeyRelease = typeof onRelease === "function" ? onRelease : null
+    root.customKeysAt = Date.now()
+    root.focusKeys()
+  }
+
+  function releaseKeys(handler) {
+    if (!root.customKeyHandler) return
+    if (handler && root.customKeyHandler !== handler) return
+    var notify = root.customKeyRelease
+    root.customKeyHandler = null
+    root.customKeyRelease = null
+    if (notify) notify()
+  }
+
   // Opens a space's menu at a point on `screen`. The menu takes the keyboard,
   // so a search ends, leaving the sidebar open.
   function openMenu(id, x, y, screen) {
@@ -123,6 +153,7 @@ Item {
   function placeMenu(x, y, screen) {
     root.closeMenu()
     root.endNaming(false)
+    root.releaseKeys(null)
     root.closeIconPicker()
     if (root.sidebar) root.sidebar.cancelSearch()
     root.menuX = x
@@ -277,6 +308,7 @@ Item {
 
   function startNaming(target, label, named) {
     root.endNaming(false)
+    root.releaseKeys(null)
     root.closeIconPicker()
     if (root.sidebar) root.sidebar.cancelSearch()
     root.renamedAt = Date.now()
@@ -357,16 +389,17 @@ Item {
     }
   }
 
-  // A click on a window or a switch of tab during a search or a rename moves
-  // the keyboard there, which ends it.
+  // A click on a window or a switch of tab during a search, rename, or custom
+  // widget capture moves the keyboard there, which ends it.
   Connections {
     target: Hyprland
     function onRawEvent(event) {
       var searching = !!root.sidebar && root.sidebar.searching
-      if (!searching && !root.naming) return
+      if (!searching && !root.naming && !root.customKeyHandler) return
       if (event.name !== "activewindowv2" && event.name !== "workspacev2") return
       if (root.naming && Date.now() - root.renamedAt >= 300) root.endNaming(false)
       if (searching && Date.now() - root.sidebar.searchedAt >= 300) root.sidebar.endSearch()
+      if (root.customKeyHandler && Date.now() - root.customKeysAt >= 300) root.releaseKeys(null)
     }
   }
 
@@ -417,6 +450,14 @@ Item {
         }
         if (root.sidebar && root.sidebar.searching) {
           root.sidebar.handleSearchKey(event, ctrl, printable)
+          return
+        }
+        if (root.customKeyHandler) {
+          root.customKeyHandler(event)
+          if (!event.accepted && event.key === Qt.Key_Escape) {
+            root.releaseKeys(null)
+            event.accepted = true
+          }
         }
       }
     }

@@ -82,7 +82,7 @@ A widget for `tabsWidget` is an ordinary bar widget: Spaces sets `bar`, `moduleN
 `spaces` has:
 
 - `version`: the version of this API, now `1`.
-- `space`: the space shown on this screen, `{ id, label, named, icon, folder, meta, status, terminals }`. `icon` is a glyph, emoji, image path, or `""`; `folder` is the space's folder path or `""`; `meta` is its metadata object (`space meta`); `status` is `""`, `"working"`, `"done"` or `"waiting"`; `terminals` is its terminal windows, each `{ address, tab, folder, program, label, status }`.
+- `space`: the space shown on this screen, `{ id, label, named, icon, folder, meta, status, terminals }`. `icon` is a glyph, emoji, image path, or `""`; `folder` is the space's folder path or `""`; `meta` is its metadata object (`space meta`); `status` is `""`, `"working"`, `"done"` or `"waiting"`; `terminals` is its terminal windows, each `{ address, tab, folder, program, label, title, status, focused, statusChangedAt }`.
 - `spaces`: every space in sidebar order, each `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }`.
 - `tabs`: its tabs, each `{ id, slot, label, named, status, active }`. `slot` is the tab's number; `status` is `""`, `"working"`, `"done"` or `"waiting"`.
 - `sidebarOpen`: whether the sidebar is expanded on this screen.
@@ -143,6 +143,7 @@ The `sidebar` key on the `com.t4t5.spaces` entry in `~/.config/omarchy/shell.jso
   "id": "com.t4t5.spaces",
   "sidebar": {
     "width": 240,
+    "widgets": ["spaces", "agents", "search"],
     "space": {
       "widgets": [{ "id": "space-git", "type": "qml" }]
     }
@@ -152,9 +153,37 @@ The `sidebar` key on the `com.t4t5.spaces` entry in `~/.config/omarchy/shell.jso
 
 - `width`: how wide the sidebar is when expanded, `200` by default.
 - `tooltips`: `false` to stop the rail naming the space under the pointer.
+- `header`: `false` to hide the automatic header when the sidebar header isn't on the bar.
+- `widgets`: an ordered vertical stack of sidebar blocks, defaulting to `["spaces", "search"]`. Each entry is either a built-in block (`"header"`, `"spaces"`, `"agents"`, `"search"`, as a string or object with settings) or a custom widget written in the same form as `tabsWidget` (a plugin's widget by id, also listed in `plugins`; `{ "id": "my-block", "type": "qml" }`; or `{ "source": "~/path/to/MyBlock.qml" }`).
+- `widget`: a single widget entry that replaces the entire sidebar body while keeping Spaces' rail, slide animation, and exclusive zone (mirroring `tabsWidget`). Falls back to `widgets` if it fails to load.
 - `space.widgets`: widgets to show on a line under each space's name, side by side, in order. Each is written as in the bar's own layout, as for `tabsWidget`: a plugin's widget by its id (in `plugins` as well), `{ "id": "my-widget", "type": "qml" }` for `~/.config/omarchy/bar/modules/my-widget.qml`, or `{ "source": "~/path/to/MyWidget.qml" }`. The rest of the entry is the widget's settings.
 
-With widgets, each row is tall enough for the two lines. They show only while the sidebar is expanded.
+With `space.widgets`, each row is tall enough for the two lines. They show only while the sidebar is expanded.
+
+### Built-in sidebar blocks
+
+- `"spaces"`: the spaces list (takes remaining vertical space by default, `weight: 1`). Set `{ "id": "spaces", "newSpace": false }` to hide the `+ New space` footer.
+- `"agents"`: a sticky list of active agents across all spaces (`waiting`, `done`, `working`), built on the same public sidebar widget API. Hides itself (taking no space) when no agents are active unless `showEmpty: true`. Collapsed on the rail, it draws one icon cell with the most urgent status dot; expanded, clicking an agent jumps straight to its window (`space window go`). Settings: `sort` (`"priority"` default, or `"space"`), `maxHeight` (px or fraction `<= 1`, default `0.4`), `showHeader` (default `true`), `showEmpty` (default `false`), `divider` (default `true`), `title` (default `"Agents"`), `icon` (Nerd Font glyph for the rail).
+- `"search"`: the sidebar search input. Settings: `placeholder` (default `"Search"`).
+- `"header"`: places the `"Spaces"` header and collapse toggle at a specific spot. Settings: `title` (default `"Spaces"`).
+
+Any entry in `sidebar.widgets` can also set layout sizing keys: `height` (fixed px), `weight` (share of remaining height), `minHeight`, and `maxHeight` (px, or a fraction `0 < n <= 1` of the sidebar's height).
+
+### Writing a sidebar widget
+
+A custom block in `sidebar.widgets` (or a full replacement in `sidebar.widget`) is a QML `Item`. Spaces sets these properties once it loads, if it declares them, and updates them as they change (so bind to them rather than marking them `required`):
+
+- `spaces`: live state and actions (`version: 1`):
+  - `spaces`: every space in sidebar order, `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }` (each terminal has `{ address, tab, folder, program, label, title, status, focused, statusChangedAt }`).
+  - `agents`: every terminal currently reporting an agent status across all spaces, `{ address, space, spaceLabel, spaceIcon, spaceColor, tab, folder, program, label, title, status, focused, statusChangedAt }`.
+  - `space`, `tabs`, `focusedMonitor`, `monitors`, `sidebarOpen`.
+  - `goToSpace(id)`, `goToTab(target)`, `goToWindow(address)`, `newSpace()`, `newTab()`, `reorderSpace(id, position)`, `renameSpace(id)`, `openSpaceMenu(id, x, y)`, `toggleSidebar()`, `search()`, `run(args)`.
+- `sidebar`: this screen's live rail and expansion geometry so widgets can adapt smoothly between collapsed rail and expanded panel: `opened`, `shownWidth`, `panelWidth`, `railWidth`, `railHidden`, `expansion` (`0..1`), `textShown` (`0..1`), `slot`, `margin`, `badgeSize`, `badgeRadius`, `controlSize`, `highlightWidth`, `textX`, `screen`, `tooltips`, plus `requestKeys(handler, onRelease)` and `releaseKeys(handler)` to take temporary exclusive keyboard focus through Spaces' top-layer key catcher.
+- `settings`: the rest of the widget's entry in `shell.json`.
+- `foreground`, `accent`, `hoverBackground`, `selectedBackground`, `statusColors`, `palette`: theme colours.
+- `maxHeight`: the height budget available to the block.
+
+For intrinsic sizing in `sidebar.widgets`, set `implicitHeight` (and `visible: false` when you have nothing to show, which collapses both the block and its spacing). A widget can also declare optional default sizing hints: `sidebarWeight`, `sidebarMinHeight`, `sidebarMaxHeight` (any of which can be overridden by the user in `shell.json`).
 
 ### Writing a space widget
 

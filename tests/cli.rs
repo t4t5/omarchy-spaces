@@ -2891,6 +2891,7 @@ fn watch_rings_when_an_agent_needs_you_or_finishes_unseen() {
     );
     watch.joined(&env);
     env.event("activewindowv2>>");
+    let _ = watch.next_rows(Duration::from_secs(1));
     assert!(heard().is_empty());
 
     let set = |word: &str| {
@@ -4727,6 +4728,7 @@ fn watch_exposes_folder_meta_and_terminals_for_widgets() {
     let env = Env::new();
     let app = env.dir("app");
     let w1 = env.add_terminal("s1:1", &app);
+    env.title_window(&w1, "kitty", "Claude Code — fix sidebar");
     env.set_active("s1:1");
     env.ok(&[
         "meta",
@@ -4753,7 +4755,10 @@ fn watch_exposes_folder_meta_and_terminals_for_widgets() {
     assert_eq!(s1["terminals"][0]["address"], w1);
     assert_eq!(s1["terminals"][0]["tab"], "s1:1");
     assert_eq!(s1["terminals"][0]["folder"], app.to_str().unwrap());
+    assert_eq!(s1["terminals"][0]["title"], "Claude Code — fix sidebar");
     assert_eq!(s1["terminals"][0]["status"], "working");
+    assert_eq!(s1["terminals"][0]["focused"], true);
+    assert!(s1["terminals"][0]["status_changed_at"].as_u64().unwrap() > 0);
     drop(watch);
 }
 

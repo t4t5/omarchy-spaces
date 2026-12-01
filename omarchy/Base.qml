@@ -22,9 +22,9 @@ Scope {
   property string look: "opaque"
   // The shell's bar: its edge and its thickness on each screen.
   property var bar: null
-  // The widgets under each space's name (`sidebar.space.widgets`), and the
-  // bar's widget registry, where a plugin's widget is found.
-  property var spaceWidgets: []
+  // The sidebar's parsed config (`Spaces.sidebarSlot`), and the bar's widget
+  // registry, where a plugin's widget is found.
+  property var sidebarSlot: null
   property var barWidgetRegistry: null
 
   BarSurface {
@@ -76,7 +76,7 @@ Scope {
           color: surface.recess
         }
 
-        SidebarList {
+        SidebarHost {
           width: root.sidebar ? root.sidebar.panelWidth : 0
           height: parent.height
           shownWidth: sidebarPart.width
@@ -84,7 +84,7 @@ Scope {
           sidebar: root.sidebar
           controller: root.controller
           foreground: surface.foreground
-          widgets: root.spaceWidgets
+          sidebarSlot: root.sidebarSlot
           widgetRegistry: root.barWidgetRegistry
         }
       }

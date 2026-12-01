@@ -86,7 +86,10 @@ function parseTerminals(list) {
       folder: typeof t.folder === "string" ? t.folder : "",
       program: typeof t.program === "string" ? t.program : "",
       label: typeof t.label === "string" ? t.label : "",
+      title: typeof t.title === "string" ? t.title : "",
       status: status(t.status),
+      focused: t.focused === true,
+      statusChangedAt: number(t.status_changed_at !== undefined ? t.status_changed_at : t.statusChangedAt),
     }))
 }
 
@@ -621,12 +624,33 @@ export function pluginSettings(config, id) {
   return {}
 }
 
-// The sidebar's settings, from `sidebar` on Spaces' entry: `{ width, widgets,
-// misplaced }`. `width` is the expanded width (0 for the default), and
-// `widgets` the bar widget entries in `sidebar.space.widgets`, shown under
-// each space's name, in order. Spaces' own id is left out, as it can't hold
-// itself. `misplaced` says `sidebar` looks like a widget entry, which goes in
-// `sidebar.space.widgets`.
+// The sidebar's built-in blocks, when not shadowed by a custom module (`type:
+// "qml"` or `source`).
+export const BUILTIN_SIDEBAR_BLOCKS = ["header", "spaces", "agents", "search"]
+
+export function isBuiltinSidebarBlock(entry) {
+  if (!entry || !entry.id) return false
+  const settings = entry.settings || {}
+  if (settings.type || settings.source) return false
+  return BUILTIN_SIDEBAR_BLOCKS.includes(entry.id)
+}
+
+export const DEFAULT_SIDEBAR_BLOCKS = [
+  { id: "spaces", settings: {} },
+  { id: "search", settings: {} },
+]
+
+// The sidebar's settings, from `sidebar` on Spaces' entry:
+// `{ width, spaceWidgets, blocks, widget, header, tooltips, misplaced }`.
+// `width` is the expanded width (0 for the default); `spaceWidgets` are the
+// inline widgets under each space's name (`sidebar.space.widgets`); `blocks`
+// are the vertical blocks composing the sidebar (`sidebar.widgets`, defaulting
+// to `["spaces", "search"]`); `widget` is an optional full-sidebar replacement
+// (`sidebar.widget`, mirroring `tabsWidget`); `header` controls the automatic
+// header when not on the bar (`sidebar.header !== false`). Spaces' own id is
+// left out everywhere, as it can't hold itself. `misplaced` says `sidebar`
+// looks like a widget entry, which goes in `sidebar.widget` or
+// `sidebar.widgets`.
 export function sidebarSlot(settings, ownId) {
   const sidebar = settings ? settings.sidebar : undefined
   const plain = isPlainObject(sidebar)
@@ -634,12 +658,20 @@ export function sidebarSlot(settings, ownId) {
     ? Math.round(sidebar.width)
     : 0
   const space = plain && isPlainObject(sidebar.space) ? sidebar.space : {}
-  const widgets = (Array.isArray(space.widgets) ? space.widgets : [])
+  const spaceWidgets = (Array.isArray(space.widgets) ? space.widgets : [])
     .map(parseBarEntry)
     .filter((entry) => entry && entry.id !== ownId)
+  const blocks = plain && Array.isArray(sidebar.widgets)
+    ? sidebar.widgets.map(parseBarEntry).filter((entry) => entry && entry.id !== ownId)
+    : DEFAULT_SIDEBAR_BLOCKS.map((entry) => ({ id: entry.id, settings: {} }))
+  const rawWidget = plain ? parseBarEntry(sidebar.widget) : null
+  const widget = rawWidget && rawWidget.id !== ownId ? rawWidget : null
   return {
     width,
-    widgets,
+    spaceWidgets,
+    blocks,
+    widget,
+    header: !(plain && sidebar.header === false),
     tooltips: !(plain && sidebar.tooltips === false),
     misplaced: typeof sidebar === "string" || (plain && ("id" in sidebar || "source" in sidebar || "type" in sidebar)),
   }
@@ -647,6 +679,114 @@ export function sidebarSlot(settings, ownId) {
 
 function isPlainObject(value) {
   return !!value && typeof value === "object" && !Array.isArray(value)
+}
+
+function resolveSizeLimit(value, total) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0
+  return value <= 1 ? Math.round(total * value) : Math.round(value)
+}
+
+// Heights for a vertical stack of sidebar blocks, `gap` apart, inside
+// `availableHeight`. Each item is `{ shown, weight, natural, height,
+// minHeight, maxHeight }`. Hidden items (or non-flex items with no positive
+// height) take 0 height and no gap. Fixed/intrinsic items are sized first;
+// remaining room is distributed across weighted (`weight > 0`) items in
+// proportion to their weights, respecting `minHeight` / `maxHeight` (numbers
+// <= 1 are fractions of the usable height).
+export function sidebarBlockHeights(items, availableHeight, gap) {
+  const list = Array.isArray(items) ? items : []
+  const count = list.length
+  const out = new Array(count).fill(0)
+  if (count === 0 || !(availableHeight > 0)) return out
+
+  const active = list.map((item) => {
+    if (!item || item.shown === false) return false
+    const weight = typeof item.weight === "number" && item.weight > 0 ? item.weight : 0
+    const explicit = typeof item.height === "number" && item.height > 0 ? item.height : 0
+    const natural = typeof item.natural === "number" && item.natural > 0 ? item.natural : 0
+    return weight > 0 || explicit > 0 || natural > 0
+  })
+
+  const activeCount = active.filter(Boolean).length
+  if (activeCount === 0) return out
+  const usable = Math.max(0, availableHeight - Math.max(0, gap || 0) * Math.max(0, activeCount - 1))
+
+  const fixedIndices = []
+  const flexIndices = []
+  let fixedTotal = 0
+
+  for (let i = 0; i < count; i++) {
+    if (!active[i]) continue
+    const item = list[i]
+    const weight = typeof item.weight === "number" && item.weight > 0 ? item.weight : 0
+    const explicit = typeof item.height === "number" && item.height > 0 ? item.height : 0
+    if (weight > 0 && explicit === 0) {
+      flexIndices.push(i)
+    } else {
+      let h = explicit > 0 ? explicit : Math.max(0, Number(item.natural) || 0)
+      const minH = resolveSizeLimit(item.minHeight, usable)
+      const maxH = resolveSizeLimit(item.maxHeight, usable)
+      if (minH > 0) h = Math.max(h, minH)
+      if (maxH > 0) h = Math.min(h, maxH)
+      out[i] = Math.round(h)
+      fixedTotal += out[i]
+      fixedIndices.push(i)
+    }
+  }
+
+  if (fixedTotal > usable && fixedTotal > 0) {
+    const scale = usable / fixedTotal
+    let used = 0
+    fixedIndices.forEach((idx, pos) => {
+      const h = pos === fixedIndices.length - 1
+        ? Math.max(0, Math.floor(usable - used))
+        : Math.floor(out[idx] * scale)
+      out[idx] = h
+      used += h
+    })
+    fixedTotal = used
+  }
+
+  let flexRoom = Math.max(0, usable - fixedTotal)
+  let remaining = flexIndices.slice()
+  while (remaining.length > 0 && flexRoom > 0) {
+    const totalWeight = remaining.reduce((sum, idx) => sum + list[idx].weight, 0)
+    if (!(totalWeight > 0)) break
+    let clamped = false
+    const next = []
+    for (const idx of remaining) {
+      const item = list[idx]
+      const share = flexRoom * (item.weight / totalWeight)
+      const minH = resolveSizeLimit(item.minHeight, usable)
+      const maxH = resolveSizeLimit(item.maxHeight, usable)
+      if (minH > 0 && share < minH) {
+        out[idx] = Math.min(flexRoom, minH)
+        flexRoom = Math.max(0, flexRoom - out[idx])
+        clamped = true
+      } else if (maxH > 0 && share > maxH) {
+        out[idx] = Math.min(flexRoom, maxH)
+        flexRoom = Math.max(0, flexRoom - out[idx])
+        clamped = true
+      } else {
+        next.push(idx)
+      }
+    }
+    if (!clamped) {
+      let used = 0
+      const wSum = next.reduce((sum, idx) => sum + list[idx].weight, 0)
+      next.forEach((idx, pos) => {
+        const h = pos === next.length - 1
+          ? Math.max(0, Math.floor(flexRoom - used))
+          : Math.floor(flexRoom * (list[idx].weight / wSum))
+        out[idx] = h
+        used += h
+      })
+      break
+    }
+    remaining = next
+  }
+
+  return out
 }
 
 // How wide each of a space's widgets may be, from how wide each would be and
@@ -716,8 +856,103 @@ export function publicTerminal(t) {
     folder: String(t && t.folder || ""),
     program: String(t && t.program || ""),
     label: String(t && t.label || ""),
+    title: String(t && t.title || ""),
     status: status(t && t.status),
+    focused: !!(t && t.focused === true),
+    statusChangedAt: number(t && (t.statusChangedAt !== undefined ? t.statusChangedAt : t.status_changed_at)),
   }
+}
+
+const STATUS_RANK = { waiting: 3, done: 2, working: 1 }
+
+// Every terminal reporting an active agent status across all spaces, as a
+// widget sees it.
+export function publicAgents(rows, palette) {
+  const out = []
+  const pal = palette && palette.length > 0 ? palette : DEFAULT_PALETTE
+  for (const row of (rows || [])) {
+    if (!row || !Array.isArray(row.terminals)) continue
+    const color = row.id === "home" ? "" : badgeColor(row.label, pal)
+    for (const t of row.terminals) {
+      const s = status(t && t.status)
+      if (!s) continue
+      out.push({
+        address: String(t.address || ""),
+        space: String(row.id || ""),
+        spaceLabel: row.label ? String(row.label) : String(row.id || ""),
+        spaceIcon: typeof row.icon === "string" ? row.icon : "",
+        spaceColor: color,
+        tab: String(t.tab || ""),
+        folder: String(t.folder || ""),
+        program: String(t.program || ""),
+        label: String(t.label || ""),
+        title: String(t.title || ""),
+        status: s,
+        focused: t.focused === true,
+        statusChangedAt: number(t.statusChangedAt !== undefined ? t.statusChangedAt : t.status_changed_at),
+      })
+    }
+  }
+  return out
+}
+
+// Sorts agents by urgency (`waiting` > `done` > `working`) and recency
+// (`priority`, default), or preserves space/terminal order (`space`).
+export function sortAgents(agents, mode) {
+  const list = (agents || []).slice()
+  if (mode === "space") return list
+  return list
+    .map((agent, index) => ({ agent, index }))
+    .sort((a, b) => {
+      const ra = STATUS_RANK[a.agent.status] || 0
+      const rb = STATUS_RANK[b.agent.status] || 0
+      if (rb !== ra) return rb - ra
+      const ta = number(a.agent.statusChangedAt)
+      const tb = number(b.agent.statusChangedAt)
+      if (tb !== ta) return tb - ta
+      return a.index - b.index
+    })
+    .map((entry) => entry.agent)
+}
+
+// The most urgent status among `agents` (`waiting` > `done` > `working`), or "".
+export function urgentStatus(agents) {
+  let best = ""
+  let rank = 0
+  for (const a of (agents || [])) {
+    const r = STATUS_RANK[a && a.status] || 0
+    if (r > rank) {
+      rank = r
+      best = a.status
+    }
+  }
+  return best
+}
+
+// A concise human-readable title for an agent row: cleans leading status
+// spinners/glyphs from the window title, ignores bare paths or redundant
+// program/host titles, and falls back to program, label, or space name.
+export function agentTitle(agent) {
+  if (!agent) return ""
+  const fallback = agent.program || agent.label || agent.spaceLabel || ""
+  const raw = String(agent.title || "").trim()
+  if (!raw) return fallback
+  const stripped = raw.replace(/^(?:\[ [!.] \] |[\u2800-\u28ff\u2733\u2734\u2726\u2727\u25cf\u25cb\u23f3\u270b\u26a1*•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]+\s*[-–—:]?\s*)+/, "").trim()
+  if (!stripped) return fallback
+  if (/^[~/]|^[A-Za-z]:\\/.test(stripped)) return fallback
+  if (stripped.includes("@") && stripped.includes(":")) return fallback
+  return stripped
+}
+
+// Formats an elapsed duration in milliseconds as `<1m`, `4m`, `2h`, `3d`.
+export function formatDuration(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return ""
+  const mins = Math.floor(ms / 60000)
+  if (mins < 1) return "<1m"
+  if (mins < 60) return mins + "m"
+  const hours = Math.floor(mins / 60)
+  if (hours < 24) return hours + "h"
+  return Math.floor(hours / 24) + "d"
 }
 
 // The space shown on a monitor as a widget in a slot sees it, apart from

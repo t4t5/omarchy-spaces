@@ -185,6 +185,7 @@ Item {
     root.opened = false
     if (root.controller) {
       root.controller.endNaming(false)
+      root.controller.releaseKeys(null)
       root.controller.closeMenu()
       root.controller.closeIconPicker()
     }
@@ -216,6 +217,7 @@ Item {
     if (root.searching) return
     if (root.controller) {
       root.controller.endNaming(false)
+      root.controller.releaseKeys(null)
       root.controller.closeMenu()
       root.controller.closeIconPicker()
     }

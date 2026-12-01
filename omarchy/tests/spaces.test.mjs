@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, publicAgents, sortAgents, urgentStatus, agentTitle, formatDuration, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -310,9 +310,10 @@ test("numbers tabs with custom numerals", () => {
 })
 
 test("hands widgets in a slot a space and tabs of their own", () => {
-  const term = { address: "0x1a", tab: "s1:2", folder: "/home/u/tax", program: "claude", label: "claude", status: "waiting" }
+  const rawTerm = { address: "0x1a", tab: "s1:2", folder: "/home/u/tax", program: "claude", label: "claude", title: "✳ Fix tax", status: "waiting", focused: true, status_changed_at: 5000 }
+  const term = { address: "0x1a", tab: "s1:2", folder: "/home/u/tax", program: "claude", label: "claude", title: "✳ Fix tax", status: "waiting", focused: true, statusChangedAt: 5000 }
   const state = parseState(line([
-    { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", windows: 3, active: true, left_at: 1000, terminals: [term] },
+    { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", windows: 3, active: true, left_at: 1000, terminals: [rawTerm] },
     { id: "s2", status: "bogus" },
   ]))
   assert.deepEqual(publicSpace(state, "s1"), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", terminals: [term] })
@@ -320,17 +321,17 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   assert.deepEqual(publicSpace(EMPTY, "s9"), { id: "s9", label: "s9", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before it's in spaces")
   assert.deepEqual(publicSpace(EMPTY, ""), { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before space watch")
   assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
-  assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", status: "" })
+  assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", title: "", status: "", focused: false, statusChangedAt: 0 })
 
   const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, active: true, pid: 99 })
   assert.deepEqual(tab, { id: "s1:2", slot: 2, label: "claude", named: false, status: "working", active: true })
   assert.deepEqual(publicTab({ id: "s1:1", status: "bogus" }), { id: "s1:1", slot: 0, label: "", named: false, status: "", active: false })
 })
 
-test("reads the sidebar's settings and space widgets from barConfig", () => {
+test("reads the sidebar's settings, blocks, replacement widget and space widgets from barConfig", () => {
   const barConfig = {
     layout: {
-      left: [{ id: "com.t4t5.spaces", sidebar: { width: 260, space: { widgets: [
+      left: [{ id: "com.t4t5.spaces", sidebar: { width: 260, widgets: ["spaces", { id: "agents", maxHeight: 200 }, "search", "com.t4t5.spaces"], space: { widgets: [
         { id: "space-git", type: "qml" },
         "io.github.someone.pr",
         { source: "~/Widget.qml", compact: true },
@@ -342,22 +343,109 @@ test("reads the sidebar's settings and space widgets from barConfig", () => {
   const settings = pluginSettings(barConfig, "com.t4t5.spaces")
   assert.deepEqual(sidebarSlot(settings, "com.t4t5.spaces"), {
     width: 260,
-    widgets: [
+    spaceWidgets: [
       { id: "space-git", settings: { type: "qml" } },
       { id: "io.github.someone.pr", settings: {} },
       { id: "", settings: { source: "~/Widget.qml", compact: true } },
     ],
+    blocks: [
+      { id: "spaces", settings: {} },
+      { id: "agents", settings: { maxHeight: 200 } },
+      { id: "search", settings: {} },
+    ],
+    widget: null,
+    header: true,
     tooltips: true,
     misplaced: false,
   })
   assert.deepEqual(sidebarSlot(pluginSettings({ layout: { left: ["com.t4t5.spaces"] } }, "com.t4t5.spaces"), "com.t4t5.spaces"),
-    { width: 0, widgets: [], tooltips: true, misplaced: false })
-  assert.deepEqual(sidebarSlot({ sidebar: { space: { widgets: "space-git" } } }).widgets, [], "widgets is a list")
+    { width: 0, spaceWidgets: [], blocks: [{ id: "spaces", settings: {} }, { id: "search", settings: {} }], widget: null, header: true, tooltips: true, misplaced: false })
+  assert.deepEqual(sidebarSlot({ sidebar: { space: { widgets: "space-git" } } }).spaceWidgets, [], "widgets is a list")
+  assert.deepEqual(sidebarSlot({ sidebar: { widgets: [] } }).blocks, [], "explicit empty block list")
+  assert.deepEqual(sidebarSlot({ sidebar: { widget: { id: "my-sidebar", type: "qml" } } }, "com.t4t5.spaces").widget, { id: "my-sidebar", settings: { type: "qml" } })
+  assert.equal(sidebarSlot({ sidebar: { widget: "com.t4t5.spaces" } }, "com.t4t5.spaces").widget, null, "can't replace with itself")
+  assert.equal(sidebarSlot({ sidebar: { header: false } }).header, false)
   assert.equal(sidebarSlot({ sidebar: "io.github.someone.sidebar" }).misplaced, true)
   assert.equal(sidebarSlot({ sidebar: { source: "~/Sidebar.qml" } }).misplaced, true)
   assert.equal(sidebarSlot({ sidebar: { width: -10 } }).width, 0)
   assert.equal(sidebarSlot({ sidebar: { tooltips: false } }).tooltips, false)
   assert.equal(sidebarSlot({ sidebar: { tooltips: "no" } }).tooltips, true, "only false turns them off")
+
+  assert.equal(isBuiltinSidebarBlock({ id: "agents", settings: {} }), true)
+  assert.equal(isBuiltinSidebarBlock({ id: "agents", settings: { type: "qml" } }), false, "custom qml shadows built-in")
+  assert.equal(isBuiltinSidebarBlock({ id: "agents", settings: { source: "~/Agents.qml" } }), false)
+  assert.equal(isBuiltinSidebarBlock({ id: "my-nav", settings: {} }), false)
+})
+
+test("lays out vertical sidebar blocks with fixed, intrinsic, hidden and weighted sizes", () => {
+  // Spaces (weight 1), Agents (intrinsic 120), Search (fixed 36) inside 500 with gap 8
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 1, natural: 0, height: 0 },
+      { shown: true, weight: 0, natural: 120, height: 0 },
+      { shown: true, weight: 0, natural: 0, height: 36 },
+    ], 500, 8),
+    [328, 120, 36],
+  )
+  // Hidden agents takes 0 height and no gap
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 1, natural: 0, height: 0 },
+      { shown: false, weight: 0, natural: 120, height: 0 },
+      { shown: true, weight: 0, natural: 0, height: 36 },
+    ], 500, 8),
+    [456, 0, 36],
+  )
+  // Fractional maxHeight caps a tall intrinsic block
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 1, natural: 0, height: 0 },
+      { shown: true, weight: 0, natural: 400, height: 0, maxHeight: 0.4 },
+      { shown: true, weight: 0, natural: 0, height: 40 },
+    ], 516, 8),
+    [260, 200, 40],
+  )
+  // Two weighted blocks share remaining room proportionally
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 2, natural: 0, height: 0 },
+      { shown: true, weight: 1, natural: 0, height: 0 },
+    ], 308, 8),
+    [200, 100],
+  )
+})
+
+test("collects, sorts, titles and formats active agents across spaces", () => {
+  const rows = rowsOf([
+    { id: "home", label: "home", terminals: [
+      { address: "0x1", tab: "home:1", folder: "/home/u", program: "zsh", label: "home", status: null },
+      { address: "0x2", tab: "home:2", folder: "/home/u", program: "claude", label: "claude", title: "⠋ Fix login", status: "working", status_changed_at: 1000 },
+    ] },
+    { id: "s1", label: "Spaces", icon: "🚀", terminals: [
+      { address: "0x3", tab: "s1:1", folder: "/home/u/spaces", program: "codex", label: "codex", title: "[ ! ] Need approval", status: "waiting", focused: true, status_changed_at: 2000 },
+      { address: "0x4", tab: "s1:2", folder: "/home/u/spaces", program: "claude", label: "claude", title: "~/spaces", status: "done", status_changed_at: 3000 },
+      { address: "0x5", tab: "s1:3", folder: "/home/u/spaces", program: "agy", label: "agy", title: "Refactor sidebar", status: "working", status_changed_at: 4000 },
+    ] },
+  ])
+  const agents = publicAgents(rows, DEFAULT_PALETTE)
+  assert.equal(agents.length, 4)
+  assert.equal(agents[0].spaceColor, "", "home has no palette color")
+  assert.ok(agents[1].spaceColor.startsWith("#"))
+  assert.equal(urgentStatus(agents), "waiting")
+  assert.equal(urgentStatus([]), "")
+
+  assert.deepEqual(sortAgents(agents, "priority").map((a) => a.address), ["0x3", "0x4", "0x5", "0x2"])
+  assert.deepEqual(sortAgents(agents, "space").map((a) => a.address), ["0x2", "0x3", "0x4", "0x5"])
+
+  assert.equal(agentTitle(agents[0]), "Fix login")
+  assert.equal(agentTitle(agents[1]), "Need approval")
+  assert.equal(agentTitle(agents[2]), "claude", "bare path falls back to program")
+  assert.equal(agentTitle({ title: "user@host:~/dev", program: "codex", label: "codex" }), "codex")
+  assert.equal(formatDuration(15000), "<1m")
+  assert.equal(formatDuration(4 * 60000), "4m")
+  assert.equal(formatDuration(2 * 3600000), "2h")
+  assert.equal(formatDuration(3 * 86400000), "3d")
+  assert.equal(formatDuration(-1), "")
 })
 
 test("shares a line between a space's widgets", () => {

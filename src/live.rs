@@ -29,6 +29,7 @@ pub(crate) struct Terminal {
     /// The tab it's on; 0 for a `home` workspace that has no number.
     pub tab: u8,
     pub pid: u32,
+    pub title: String,
     pub shell: terminal::Shell,
 }
 
@@ -493,6 +494,7 @@ pub(crate) fn live_from_with_reports(
                     address: window.address.clone(),
                     tab: window.tab.unwrap_or(0),
                     pid: window.place.pid,
+                    title: window.title.clone(),
                     shell,
                 });
         } else if let Some(rep) = report(window) {
@@ -600,6 +602,8 @@ pub struct TerminalRow {
     pub program: Option<String>,
     /// What its tab shows: the program, or else the folder's name.
     pub label: String,
+    /// The window's live title from Hyprland.
+    pub title: String,
     /// What the agent in it is doing, if one reports it and isn't idle.
     pub status: Option<Status>,
     /// The opaque session handle reported by this terminal, if attached.
@@ -614,6 +618,7 @@ impl TerminalRow {
             folder: t.shell.folder.clone(),
             program: t.shell.program.clone(),
             label: t.shell.label(),
+            title: t.title.clone(),
             status: live.statuses.get(&t.address).copied(),
             session: t.shell.session.clone(),
         }
@@ -933,6 +938,7 @@ mod tests {
             address: address.into(),
             tab,
             pid,
+            title: String::new(),
             shell: terminal::Shell {
                 pid: 1,
                 inner_pid: None,
