@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use rex_attach::{destroy_if_empty, find_block_session};
 use rex_client::{
     self as client, CONTROL_TIMEOUT, Endpoint, Event, RexControl, SessionEvent, ViewBlock,
     is_default_window_label,
@@ -129,9 +130,9 @@ impl UndoCloser {
         let found = match session_hint {
             Some(hint) => match ctrl.attach_session(hint) {
                 Ok(view) if view.contains_block(block_id) => Some((hint.to_string(), view)),
-                _ => ctrl.find_block_session(block_id, None),
+                _ => find_block_session(ctrl, block_id, None),
             },
-            None => ctrl.find_block_session(block_id, None),
+            None => find_block_session(ctrl, block_id, None),
         };
         let Some((session_id, view)) = found else {
             let _ = ctrl.take_events();
@@ -245,7 +246,7 @@ pub fn transfer_block(
     dest_label: Option<&str>,
 ) -> Result<Option<String>> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
-    let Some((source_session, source_view)) = ctrl.find_block_session(block_id, None) else {
+    let Some((source_session, source_view)) = find_block_session(&mut ctrl, block_id, None) else {
         return Ok(None);
     };
 
@@ -285,7 +286,7 @@ pub fn transfer_block(
         return Err(err.into());
     }
 
-    ctrl.destroy_if_empty(&source_session, block_id);
+    destroy_if_empty(&mut ctrl, &source_session, block_id);
     Ok(Some(to_session_id))
 }
 

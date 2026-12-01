@@ -23,19 +23,6 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// revision 23; `api_min_revision` stays 0 for older Rex servers).
 pub const REX_API_REVISION: u32 = 23;
 
-/// Result of resolving an attach target against Rex. Distinguishes "block is
-/// genuinely gone" from "server can't be reached right now" so `attach` can
-/// exit immediately on gone panes while staying open to reconnect when offline.
-pub enum AttachLookup {
-    Found {
-        ctrl: Box<RexControl>,
-        session_id: String,
-        block_id: String,
-    },
-    NotFound(String),
-    Unreachable(Error),
-}
-
 /// A connection to Rex's control API.
 ///
 /// Most methods send one request and wait for its reply. Rex requires a
@@ -400,40 +387,6 @@ impl RexControl {
         Ok(())
     }
 
-    /// Finds the session holding `block_id`, skipping `exclude`, and returns
-    /// it with its view, leaving this connection attached to it. Returns
-    /// `None` when no session Rex can show holds it.
-    pub fn find_block_session(
-        &mut self,
-        block_id: &str,
-        exclude: Option<&str>,
-    ) -> Option<(String, SessionView)> {
-        for session in self.list_sessions().ok()? {
-            if exclude == Some(session.id.as_str()) {
-                continue;
-            }
-            if let Ok(view) = self.attach_session(&session.id)
-                && view.contains_block(block_id)
-            {
-                return Some((session.id, view));
-            }
-        }
-        None
-    }
-
-    /// Destroys `session_id` unless it holds a block other than
-    /// `closing_block_id`, since Rex keeps a session open after its last block
-    /// closes. Returns whether it destroyed the session.
-    pub fn destroy_if_empty(&mut self, session_id: &str, closing_block_id: &str) -> bool {
-        if let Ok(view) = self.attach_session(session_id)
-            && !view.has_other_block(closing_block_id)
-        {
-            let _ = self.destroy_session(session_id, false);
-            return true;
-        }
-        false
-    }
-
     // Terminal blocks.
 
     /// Reads the process snapshot of a terminal block (`process`).
@@ -643,100 +596,6 @@ pub fn list_sessions_with_blocks(endpoint: &Endpoint) -> Result<Vec<(RexSession,
         out.push((session, blocks));
     }
     Ok(out)
-}
-
-/// Connects to Rex and resolves `target` (a `block:...`, `session:...`, label,
-/// suffix, or `None` for the first live session). When `session_hint` is given
-/// for a `block:...` target, attaches to that session directly without listing
-/// every session first.
-pub fn connect_for_attach(
-    endpoint: &Endpoint,
-    target: Option<&str>,
-    session_hint: Option<&str>,
-) -> AttachLookup {
-    let mut ctrl = match RexControl::connect(endpoint, Some(CONTROL_TIMEOUT)) {
-        Ok(ctrl) => ctrl,
-        Err(err) => return AttachLookup::Unreachable(err),
-    };
-    let found = |ctrl: RexControl, session_id: &str, block_id: &str| AttachLookup::Found {
-        ctrl: Box::new(ctrl),
-        session_id: session_id.to_string(),
-        block_id: block_id.to_string(),
-    };
-
-    if let Some(tok) = target
-        && tok.starts_with("block:")
-        && let Some(hint) = session_hint.filter(|s| !s.is_empty())
-        && let Ok(view) = ctrl.attach_session(hint)
-        && view.contains_block(tok)
-    {
-        return found(ctrl, hint, tok);
-    }
-
-    let sessions = match ctrl.list_sessions() {
-        Ok(sessions) => sessions,
-        Err(err) => return AttachLookup::Unreachable(err),
-    };
-
-    if let Some(tok) = target
-        && tok.starts_with("block:")
-    {
-        for session in &sessions {
-            if let Ok(view) = ctrl.attach_session(&session.id)
-                && view.contains_block(tok)
-            {
-                return found(ctrl, &session.id, tok);
-            }
-        }
-        return AttachLookup::NotFound(format!("Rex block '{tok}' not found on server"));
-    }
-
-    let session_id = match resolve_session_from_list(&sessions, target) {
-        Ok(id) => id,
-        Err(msg) => return AttachLookup::NotFound(msg),
-    };
-    match ctrl.attach_session(&session_id) {
-        Ok(view) => match view.first_block() {
-            Some(block_id) => found(ctrl, &session_id, block_id),
-            None => AttachLookup::NotFound(format!(
-                "no terminal block found in Rex session {session_id}"
-            )),
-        },
-        Err(err) => {
-            if !sessions.iter().any(|s| s.id == session_id) {
-                AttachLookup::NotFound(format!("Rex session '{session_id}' not found on server"))
-            } else {
-                AttachLookup::Unreachable(err)
-            }
-        }
-    }
-}
-
-fn resolve_session_from_list(
-    sessions: &[RexSession],
-    target: Option<&str>,
-) -> std::result::Result<String, String> {
-    if sessions.is_empty() {
-        return Err("no Rex sessions running on this server".into());
-    }
-    let Some(target) = target else {
-        return Ok(sessions[0].id.clone());
-    };
-    for matcher in [
-        (|s: &RexSession, t: &str| s.id == t) as fn(&RexSession, &str) -> bool,
-        |s, t| s.id.ends_with(t),
-        |s, t| s.label.as_deref() == Some(t),
-        |s, t| {
-            s.label
-                .as_deref()
-                .is_some_and(|l| l.eq_ignore_ascii_case(t))
-        },
-    ] {
-        if let Some(found) = sessions.iter().find(|s| matcher(s, target)) {
-            return Ok(found.id.clone());
-        }
-    }
-    Err(format!("no Rex session matching '{target}'"))
 }
 
 /// Creates a new Rex session with one shell window and returns
@@ -986,44 +845,6 @@ mod tests {
         assert_eq!(b2, "block:b2");
 
         set_session_label(&ep, &sid, Some("renamed")).unwrap();
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn connect_for_attach_distinguishes_not_found_from_unreachable() {
-        let dir = tempfile::tempdir().unwrap();
-        let missing = Endpoint::Unix(dir.path().join("missing.sock"));
-        assert!(matches!(
-            connect_for_attach(&missing, Some("block:b1"), None),
-            AttachLookup::Unreachable(_)
-        ));
-
-        let sock = dir.path().join("server.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let (mut stream, _) = server_handshake(stream);
-            let _ = server_recv(&mut stream);
-            server_send(
-                &mut stream,
-                0x1,
-                br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
-            );
-            let (_, req) = server_recv(&mut stream);
-            let req: Value = serde_json::from_slice(&req).unwrap();
-            assert_eq!(req["method"], "session.list");
-            let resp = json!({
-                "type": "response",
-                "id": req["id"],
-                "payload": { "sessions": [] }
-            });
-            server_send(&mut stream, 0x1, resp.to_string().as_bytes());
-        });
-
-        assert!(matches!(
-            connect_for_attach(&Endpoint::Unix(sock), Some("block:gone"), None),
-            AttachLookup::NotFound(_)
-        ));
         server.join().unwrap();
     }
 

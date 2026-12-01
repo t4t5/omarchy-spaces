@@ -3,10 +3,12 @@
 
 pub mod attach;
 pub mod error;
+pub mod lookup;
 pub mod queries;
 
 pub use attach::{
     AttachHooks, AttachOptions, BlockState, ExitReason, NoopHooks, run, run_with_hooks,
 };
 pub use error::{Error, Result};
+pub use lookup::{AttachLookup, connect_for_attach, destroy_if_empty, find_block_session};
 pub use queries::{ApcStripper, QueryFilter, SnapshotSkipper};

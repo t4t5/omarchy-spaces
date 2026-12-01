@@ -12,9 +12,8 @@ mod view;
 mod ws;
 
 pub use client::{
-    AttachLookup, CONTROL_TIMEOUT, REX_API_REVISION, RexControl, connect_for_attach,
-    create_session, list_sessions_with_blocks, new_split, new_window, set_session_label,
-    set_window_label,
+    CONTROL_TIMEOUT, REX_API_REVISION, RexControl, create_session, list_sessions_with_blocks,
+    new_split, new_window, set_session_label, set_window_label,
 };
 pub use data::{
     DataRejectReason, DataWelcome, TerminalDataStream, decode_server_handshake, encode_hello,

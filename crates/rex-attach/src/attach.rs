@@ -17,13 +17,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rawtty::{HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
 use rex_client::{
-    AttachLookup, BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, ProcessInfo,
-    ProgramStatusRecord, RexControl, SessionEvent, connect_for_attach, open_terminal_stream,
+    BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, ProcessInfo,
+    ProgramStatusRecord, RexControl, SessionEvent, open_terminal_stream,
 };
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 
 use crate::error::{Error, Result, TerminalContext};
+use crate::lookup::{AttachLookup, connect_for_attach, destroy_if_empty, find_block_session};
 use crate::queries::{ApcStripper, QueryFilter, SnapshotSkipper};
 
 /// Why an interactive attach loop ended.
@@ -414,7 +415,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                 // destination session. Follow it in-place if it moved.
                 let _ = ctrl.set_timeouts(Some(CONTROL_TIMEOUT));
                 if let Some((new_session_id, _)) =
-                    ctrl.find_block_session(&block_id, Some(&session_id))
+                    find_block_session(&mut ctrl, &block_id, Some(&session_id))
                 {
                     session_id = new_session_id;
                     tracker.state.session_id = session_id.clone();
@@ -422,7 +423,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     continue 'reconnect;
                 }
                 if matches!(outcome, Some(LoopOutcome::BlockClosed)) {
-                    ctrl.destroy_if_empty(&session_id, &block_id);
+                    destroy_if_empty(&mut ctrl, &session_id, &block_id);
                 }
                 if osc7577_reported && let Some(ref token) = osc7577_token {
                     emit_osc_7577_clear(pid, token);
@@ -456,10 +457,10 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                         if opts.close_on_hangup && hooks.should_close_on_hangup() =>
                     {
                         let _ = ctrl.close_block(&session_id, &block_id, false);
-                        ctrl.destroy_if_empty(&session_id, &block_id);
+                        destroy_if_empty(&mut ctrl, &session_id, &block_id);
                     }
                     ExitReason::ProcessEnded => {
-                        if !ctrl.destroy_if_empty(&session_id, &block_id) {
+                        if !destroy_if_empty(&mut ctrl, &session_id, &block_id) {
                             let _ = ctrl.close_block(&session_id, &block_id, false);
                         }
                         if osc7577_reported && let Some(ref token) = osc7577_token {
@@ -567,7 +568,7 @@ fn reconnect_loop(
             }
             Ok(_) => {
                 if let Some((new_session_id, _)) =
-                    next_ctrl.find_block_session(block_id, Some(session_id))
+                    find_block_session(&mut next_ctrl, block_id, Some(session_id))
                 {
                     *session_id = new_session_id;
                     tracker.state.session_id = session_id.clone();
@@ -579,7 +580,7 @@ fn reconnect_loop(
             }
             Err(_) => {
                 if let Some((new_session_id, _)) =
-                    next_ctrl.find_block_session(block_id, Some(session_id))
+                    find_block_session(&mut next_ctrl, block_id, Some(session_id))
                 {
                     *session_id = new_session_id;
                     tracker.state.session_id = session_id.clone();
@@ -657,15 +658,15 @@ fn close_block(
     let found = match session_hint {
         Some(hint) => match ctrl.attach_session(hint) {
             Ok(view) if view.contains_block(block_id) => Some(hint.to_string()),
-            _ => ctrl.find_block_session(block_id, None).map(|(id, _)| id),
+            _ => find_block_session(&mut ctrl, block_id, None).map(|(id, _)| id),
         },
-        None => ctrl.find_block_session(block_id, None).map(|(id, _)| id),
+        None => find_block_session(&mut ctrl, block_id, None).map(|(id, _)| id),
     };
     let Some(session_id) = found else {
         return Ok(());
     };
     let _ = ctrl.close_block(&session_id, block_id, false);
-    ctrl.destroy_if_empty(&session_id, block_id);
+    destroy_if_empty(&mut ctrl, &session_id, block_id);
     Ok(())
 }
 
