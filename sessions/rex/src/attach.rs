@@ -160,7 +160,8 @@ pub fn run(opts: AttachOptions) -> Result<()> {
             reconnect: opts.reconnect,
         },
         &mut hooks,
-    )
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

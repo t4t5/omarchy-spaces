@@ -408,6 +408,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "tempfile",
+ "thiserror",
  "tungstenite",
 ]
 
@@ -415,12 +416,12 @@ dependencies = [
 name = "rex-client"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "data-encoding",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tungstenite",
 ]
 

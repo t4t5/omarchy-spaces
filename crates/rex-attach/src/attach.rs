@@ -13,7 +13,6 @@ use std::fs;
 use std::io;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
 use rex_client::{
     AttachLookup, CONTROL_TIMEOUT, Endpoint, OP_BINARY, OP_CLOSE, OP_TEXT, RexControl, close_block,
     connect_for_attach, destroy_if_empty, find_block_session, open_terminal_stream, parse_file_uri,
@@ -23,6 +22,7 @@ use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use serde_json::{Value, json};
 
+use crate::error::{Error, Result, TerminalContext};
 use crate::queries::{ApcStripper, QueryFilter, SnapshotSkipper};
 use crate::tty::{ExitReason, HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
 
@@ -135,7 +135,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
 
 /// Runs an interactive attach loop with custom [`AttachHooks`].
 pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Result<()> {
-    let hup = HupPipe::install().context("can't install hangup handler")?;
+    let hup = HupPipe::install().during("can't install hangup handler")?;
     let pid = std::process::id();
 
     let is_tty = rustix::termios::isatty(io::stdin()) && rustix::termios::isatty(io::stdout());
@@ -159,12 +159,12 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
     }
 
     let _raw_guard = if is_tty {
-        Some(RawGuard::enter().context("can't put terminal in raw mode")?)
+        Some(RawGuard::enter().during("can't put terminal in raw mode")?)
     } else {
         None
     };
     let winch = if is_tty {
-        Some(WinchPipe::install().context("can't install SIGWINCH handler")?)
+        Some(WinchPipe::install().during("can't install SIGWINCH handler")?)
     } else {
         None
     };
@@ -250,7 +250,7 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                 }
                 Err(err) => {
                     ctrl.ws.close();
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
         let mut data_ws = data_stream.ws;
@@ -276,8 +276,13 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
             .unwrap_or("")
             .as_bytes();
 
-        ctrl.ws.set_timeouts(None)?;
-        data_ws.set_timeouts(None)?;
+        ctrl.ws
+            .set_timeouts(None)
+            .and_then(|()| data_ws.set_timeouts(None))
+            .map_err(|source| rex_client::Error::Io {
+                during: "configuring Rex connections",
+                source,
+            })?;
 
         let mut init = Vec::with_capacity(7 + initial_vt.len() + initial_status_osc.len());
         if is_tty {
@@ -548,8 +553,8 @@ fn initial_connect(
                 session_id,
                 block_id,
             } => return Ok(Some((*ctrl, session_id, block_id))),
-            AttachLookup::NotFound(msg) => bail!("{msg}"),
-            AttachLookup::Unreachable(err) if !wait_when_offline => return Err(err),
+            AttachLookup::NotFound(msg) => return Err(Error::NotFound(msg)),
+            AttachLookup::Unreachable(err) if !wait_when_offline => return Err(err.into()),
             AttachLookup::Unreachable(_) => {
                 if !announced && is_tty {
                     let msg =

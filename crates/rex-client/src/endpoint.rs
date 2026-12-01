@@ -4,7 +4,14 @@ use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use crate::error::InvalidEndpoint;
+
+/// Returns an [`InvalidEndpoint`] error with a formatted message.
+macro_rules! invalid {
+    ($($arg:tt)*) => {
+        return Err(InvalidEndpoint(format!($($arg)*)))
+    };
+}
 
 /// Address of a Rex server.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -53,10 +60,10 @@ impl Endpoint {
     /// - `/path/to/server.sock` or `unix:///path/to/server.sock`
     /// - `ssh://[user@]host[:port][/socket]`
     /// - `http://host[:port][/prefix]`, `ws://host[:port][/prefix]`, `tcp://host:port`
-    pub fn parse(raw: &str) -> Result<Self> {
+    pub fn parse(raw: &str) -> Result<Self, InvalidEndpoint> {
         let s = raw.trim();
         if s.is_empty() {
-            bail!("empty Rex endpoint");
+            invalid!("empty Rex endpoint");
         }
         if s.starts_with('/') {
             return Ok(Self::Unix(PathBuf::from(s)));
@@ -66,7 +73,7 @@ impl Endpoint {
                 "unix" => {
                     let decoded = percent_decode(rest);
                     if !decoded.starts_with('/') {
-                        bail!("unix:// endpoint must be an absolute path: {s}");
+                        invalid!("unix:// endpoint must be an absolute path: {s}");
                     }
                     return Ok(Self::Unix(PathBuf::from(decoded)));
                 }
@@ -74,14 +81,14 @@ impl Endpoint {
                 "http" | "ws" => return parse_tcp(rest, Some(80)),
                 "tcp" => return parse_tcp(rest, None),
                 "https" | "wss" => {
-                    bail!(
+                    invalid!(
                         "TLS endpoints ({scheme}://) are not supported yet; use ssh:// or a local socket"
                     )
                 }
-                _ => bail!("unsupported Rex endpoint scheme: {s}"),
+                _ => invalid!("unsupported Rex endpoint scheme: {s}"),
             }
         }
-        bail!(
+        invalid!(
             "invalid Rex endpoint '{s}': expected a socket path, unix://, ssh://, http://, ws://, or tcp://"
         )
     }
@@ -93,7 +100,7 @@ impl Endpoint {
     /// 2. `REX_SERVER` environment variable
     /// 3. Local Unix socket via [`discover_socket`] (Linux XDG/runtime paths and
     ///    macOS `~/Library/Application Support/rex/server.sock`)
-    pub fn discover(explicit: Option<&str>) -> Result<Self> {
+    pub fn discover(explicit: Option<&str>) -> Result<Self, InvalidEndpoint> {
         if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
             return Self::parse(raw);
         }
@@ -243,23 +250,23 @@ pub fn parse_socket_address(raw: &str) -> Option<PathBuf> {
     None
 }
 
-fn parse_tcp(rest: &str, default_port: Option<u16>) -> Result<Endpoint> {
+fn parse_tcp(rest: &str, default_port: Option<u16>) -> Result<Endpoint, InvalidEndpoint> {
     if rest.contains(['?', '#']) {
-        bail!("TCP endpoint must not contain query or fragment: {rest}");
+        invalid!("TCP endpoint must not contain query or fragment: {rest}");
     }
     let (authority, raw_path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
     if authority.is_empty() {
-        bail!("missing host in endpoint");
+        invalid!("missing host in endpoint");
     }
     let (host, port_opt) = split_host_port(authority)?;
     let Some(port) = port_opt.or(default_port) else {
-        bail!("tcp:// endpoint requires an explicit port: {rest}");
+        invalid!("tcp:// endpoint requires an explicit port: {rest}");
     };
     if port == 0 {
-        bail!("port must be non-zero");
+        invalid!("port must be non-zero");
     }
     let path_prefix = raw_path.trim_end_matches('/').to_string();
     Ok(Endpoint::Tcp {
@@ -269,21 +276,21 @@ fn parse_tcp(rest: &str, default_port: Option<u16>) -> Result<Endpoint> {
     })
 }
 
-fn parse_ssh(rest: &str) -> Result<Endpoint> {
+fn parse_ssh(rest: &str) -> Result<Endpoint, InvalidEndpoint> {
     if rest.contains(['?', '#']) {
-        bail!("ssh:// endpoint must not contain query or fragment: {rest}");
+        invalid!("ssh:// endpoint must not contain query or fragment: {rest}");
     }
     let (authority, raw_socket) = match rest.find('/') {
         Some(i) => (&rest[..i], Some(&rest[i..])),
         None => (rest, None),
     };
     if authority.is_empty() {
-        bail!("missing host in ssh:// endpoint");
+        invalid!("missing host in ssh:// endpoint");
     }
     let (user, hostport) = match authority.rsplit_once('@') {
         Some((u, h)) => {
             if u.is_empty() || u.starts_with('-') || u.chars().any(char::is_whitespace) {
-                bail!("invalid SSH user '{u}'");
+                invalid!("invalid SSH user '{u}'");
             }
             (Some(u), h)
         }
@@ -291,7 +298,7 @@ fn parse_ssh(rest: &str) -> Result<Endpoint> {
     };
     let (host, port) = split_host_port(hostport)?;
     if port == Some(0) {
-        bail!("SSH port must be non-zero");
+        invalid!("SSH port must be non-zero");
     }
     let target = match user {
         Some(u) => format!("{u}@{host}"),
@@ -313,31 +320,31 @@ fn parse_ssh(rest: &str) -> Result<Endpoint> {
     })
 }
 
-pub(crate) fn check_ssh_target(target: &str) -> Result<()> {
+pub(crate) fn check_ssh_target(target: &str) -> Result<(), InvalidEndpoint> {
     if target.is_empty()
         || target.starts_with('-')
         || target.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        bail!("invalid SSH target '{target}'");
+        invalid!("invalid SSH target '{target}'");
     }
     Ok(())
 }
 
-pub(crate) fn check_ssh_socket(socket: &str) -> Result<()> {
+pub(crate) fn check_ssh_socket(socket: &str) -> Result<(), InvalidEndpoint> {
     if !socket.starts_with('/') || socket.chars().any(char::is_control) {
-        bail!("invalid SSH socket path '{socket}'");
+        invalid!("invalid SSH socket path '{socket}'");
     }
     Ok(())
 }
 
-fn split_host_port(authority: &str) -> Result<(String, Option<u16>)> {
+fn split_host_port(authority: &str) -> Result<(String, Option<u16>), InvalidEndpoint> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let Some(close) = after_open.find(']') else {
-            bail!("unclosed IPv6 bracket in '{authority}'");
+            invalid!("unclosed IPv6 bracket in '{authority}'");
         };
         let host = &after_open[..close];
         if host.is_empty() {
-            bail!("empty IPv6 host");
+            invalid!("empty IPv6 host");
         }
         let tail = &after_open[close + 1..];
         let port = if tail.is_empty() {
@@ -345,25 +352,25 @@ fn split_host_port(authority: &str) -> Result<(String, Option<u16>)> {
         } else if let Some(p) = tail.strip_prefix(':') {
             Some(
                 p.parse::<u16>()
-                    .map_err(|_| anyhow::anyhow!("invalid port '{p}'"))?,
+                    .map_err(|_| InvalidEndpoint(format!("invalid port '{p}'")))?,
             )
         } else {
-            bail!("unexpected characters after IPv6 bracket: '{tail}'");
+            invalid!("unexpected characters after IPv6 bracket: '{tail}'");
         };
         return Ok((host.to_string(), port));
     }
 
     if let Some((h, p)) = authority.rsplit_once(':') {
         if h.is_empty() {
-            bail!("empty host in '{authority}'");
+            invalid!("empty host in '{authority}'");
         }
         let port = p
             .parse::<u16>()
-            .map_err(|_| anyhow::anyhow!("invalid port '{p}'"))?;
+            .map_err(|_| InvalidEndpoint(format!("invalid port '{p}'")))?;
         Ok((h.to_string(), Some(port)))
     } else {
         if authority.is_empty() {
-            bail!("empty host");
+            invalid!("empty host");
         }
         Ok((authority.to_string(), None))
     }

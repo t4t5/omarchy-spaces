@@ -64,7 +64,7 @@ fn main() -> ExitCode {
     let endpoint = match Endpoint::discover(cli.server.as_deref()) {
         Ok(ep) => ep,
         Err(err) => {
-            eprintln!("rex-attach: {err:#}");
+            eprintln!("rex-attach: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -84,7 +84,8 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("rex-attach: {err:#}");
+            // anyhow's alternate format prints the whole chain of causes.
+            eprintln!("rex-attach: {:#}", anyhow::Error::from(err));
             ExitCode::FAILURE
         }
     }

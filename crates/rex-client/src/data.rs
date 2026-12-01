@@ -3,11 +3,11 @@
 
 use std::fmt;
 
-use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::client::{CONTROL_TIMEOUT, RexControl};
 use crate::endpoint::Endpoint;
+use crate::error::{Error, IoContext, Result};
 use crate::ws::{OP_BINARY, WebSocket};
 
 pub const FRAME_TAG_HELLO: u8 = 0x01;
@@ -81,15 +81,15 @@ pub fn encode_resume(token: &[u8; 16], bytes_received: u64) -> [u8; RESUME_FRAME
 /// Decodes a 32-byte `WELCOME` or 2-byte `REJECT` server handshake frame.
 pub fn decode_server_handshake(frame: &[u8]) -> Result<DataWelcome> {
     if frame.is_empty() {
-        bail!("empty Rex data handshake frame");
+        return Err(Error::protocol("empty Rex data handshake frame"));
     }
     match frame[0] {
         FRAME_TAG_WELCOME => {
             if frame.len() < WELCOME_FRAME_LEN {
-                bail!(
+                return Err(Error::protocol(format!(
                     "truncated Rex data WELCOME frame ({} bytes, expected {WELCOME_FRAME_LEN})",
                     frame.len()
-                );
+                )));
             }
             let mut reconnect_token = [0u8; 16];
             reconnect_token.copy_from_slice(&frame[1..17]);
@@ -103,9 +103,11 @@ pub fn decode_server_handshake(frame: &[u8]) -> Result<DataWelcome> {
         }
         FRAME_TAG_REJECT => {
             let reason = DataRejectReason::from_byte(frame.get(1).copied().unwrap_or(0));
-            bail!("Rex data stream rejected: {reason}");
+            Err(Error::DataRejected(reason))
         }
-        other => bail!("unexpected Rex data handshake tag 0x{other:02x}"),
+        other => Err(Error::protocol(format!(
+            "unexpected Rex data handshake tag 0x{other:02x}"
+        ))),
     }
 }
 
@@ -139,10 +141,11 @@ pub fn open_terminal_stream(
     let ticket_b64 = conn
         .get("ticket")
         .and_then(Value::as_str)
-        .context("Rex data.connect returned no ticket")?;
-    let ticket = decode_ticket(ticket_b64).context("invalid Rex data ticket")?;
+        .ok_or_else(|| Error::protocol("Rex data.connect returned no ticket"))?;
+    let ticket = decode_ticket(ticket_b64)
+        .map_err(|e| Error::protocol(format!("invalid Rex data ticket: {e}")))?;
     if ticket.is_empty() {
-        bail!("empty Rex data ticket");
+        return Err(Error::protocol("empty Rex data ticket"));
     }
 
     let mut ws = WebSocket::connect(
@@ -154,11 +157,13 @@ pub fn open_terminal_stream(
     let mut hello = Vec::with_capacity(1 + ticket.len());
     hello.push(FRAME_TAG_HELLO);
     hello.extend_from_slice(&ticket);
-    ws.send_binary(&hello)?;
+    ws.send_binary(&hello).during("sending Rex data hello")?;
 
-    let (op, frame) = ws.recv_frame().context("reading Rex data stream welcome")?;
+    let (op, frame) = ws.recv_frame().during("reading Rex data stream welcome")?;
     if op != OP_BINARY {
-        bail!("unexpected Rex data handshake opcode {op}");
+        return Err(Error::protocol(format!(
+            "unexpected Rex data handshake opcode {op}"
+        )));
     }
     let welcome = decode_server_handshake(&frame)?;
     Ok(TerminalDataStream {
@@ -182,11 +187,14 @@ pub fn resume_terminal_stream(
         "rex.data.terminal.v1",
         Some(CONTROL_TIMEOUT),
     )?;
-    ws.send_binary(&encode_resume(reconnect_token, bytes_received))?;
+    ws.send_binary(&encode_resume(reconnect_token, bytes_received))
+        .during("sending Rex data resume")?;
 
-    let (op, frame) = ws.recv_frame().context("reading Rex data resume welcome")?;
+    let (op, frame) = ws.recv_frame().during("reading Rex data resume welcome")?;
     if op != OP_BINARY {
-        bail!("unexpected Rex data resume opcode {op}");
+        return Err(Error::protocol(format!(
+            "unexpected Rex data resume opcode {op}"
+        )));
     }
     let welcome = decode_server_handshake(&frame)?;
     Ok(TerminalDataStream {
@@ -198,8 +206,8 @@ pub fn resume_terminal_stream(
 }
 
 /// Decodes a `data.connect` ticket: base64url, with or without padding.
-fn decode_ticket(ticket_b64: &str) -> Result<Vec<u8>> {
-    Ok(data_encoding::BASE64URL_NOPAD.decode(ticket_b64.trim_end_matches('=').as_bytes())?)
+fn decode_ticket(ticket_b64: &str) -> Result<Vec<u8>, data_encoding::DecodeError> {
+    data_encoding::BASE64URL_NOPAD.decode(ticket_b64.trim_end_matches('=').as_bytes())
 }
 
 #[cfg(test)]
@@ -230,6 +238,10 @@ mod tests {
         assert_eq!(decoded.channel_nonce, 99);
 
         let err = decode_server_handshake(&[FRAME_TAG_REJECT, 0x01]).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::DataRejected(DataRejectReason::InvalidOrExpiredTicket)
+        ));
         assert!(err.to_string().contains("InvalidOrExpiredTicket"));
     }
 

@@ -12,7 +12,6 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
 use tungstenite::client::IntoClientRequest;
@@ -21,6 +20,7 @@ use tungstenite::http::HeaderValue;
 use tungstenite::protocol::{Message, WebSocketConfig};
 
 use crate::endpoint::{Endpoint, check_ssh_socket, check_ssh_target};
+use crate::error::{Error, InvalidEndpoint, Result};
 
 /// Opcodes returned by [`WebSocket::recv_frame`] and [`WebSocket::try_pop_frame`].
 pub const OP_TEXT: u8 = 0x1;
@@ -36,25 +36,18 @@ struct SshStream {
 }
 
 impl SshStream {
-    fn connect(
+    fn spawn(
         target: &str,
         port: Option<u16>,
         socket: Option<&str>,
         timeout: Option<Duration>,
-    ) -> Result<Self> {
-        check_ssh_target(target)?;
-        if let Some(s) = socket {
-            check_ssh_socket(s)?;
-        }
+    ) -> io::Result<Self> {
         let ssh = std::env::var("REX_SSH").unwrap_or_else(|_| "ssh".into());
         let mut cmd = Command::new(&ssh);
         cmd.arg("-T")
             .args(["-o", "BatchMode=yes"])
             .args(["-o", "ServerAliveInterval=15"]);
         if let Some(p) = port {
-            if p == 0 {
-                bail!("SSH port must be non-zero");
-            }
             cmd.args(["-p", &p.to_string()]);
         }
         cmd.arg("--")
@@ -65,9 +58,10 @@ impl SshStream {
             .stderr(Stdio::null());
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("can't spawn `{ssh}` to reach {target}"))?;
-        let stdin = child.stdin.take().context("ssh stdin missing")?;
-        let stdout = child.stdout.take().context("ssh stdout missing")?;
+            .map_err(|e| io::Error::new(e.kind(), format!("can't spawn `{ssh}`: {e}")))?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(io::Error::other("ssh stdio missing"));
+        };
         Ok(Self {
             child,
             stdin,
@@ -150,30 +144,47 @@ struct Transport {
 
 impl Transport {
     fn connect(endpoint: &Endpoint, timeout: Option<Duration>) -> Result<Self> {
+        let connect_err = |source| Error::Connect {
+            endpoint: endpoint.to_string(),
+            source,
+        };
         let stream = match endpoint {
             Endpoint::Unix(socket) => {
-                let stream = UnixStream::connect(socket)?;
-                stream.set_read_timeout(timeout)?;
-                stream.set_write_timeout(timeout)?;
-                Stream::Unix(stream)
+                let open = || -> io::Result<UnixStream> {
+                    let stream = UnixStream::connect(socket)?;
+                    stream.set_read_timeout(timeout)?;
+                    stream.set_write_timeout(timeout)?;
+                    Ok(stream)
+                };
+                Stream::Unix(open().map_err(connect_err)?)
             }
             Endpoint::Tcp { host, port, .. } => {
-                let stream = TcpStream::connect((host.as_str(), *port))?;
-                let _ = stream.set_nodelay(true);
-                stream.set_read_timeout(timeout)?;
-                stream.set_write_timeout(timeout)?;
-                Stream::Tcp(stream)
+                let open = || -> io::Result<TcpStream> {
+                    let stream = TcpStream::connect((host.as_str(), *port))?;
+                    let _ = stream.set_nodelay(true);
+                    stream.set_read_timeout(timeout)?;
+                    stream.set_write_timeout(timeout)?;
+                    Ok(stream)
+                };
+                Stream::Tcp(open().map_err(connect_err)?)
             }
             Endpoint::Ssh {
                 target,
                 port,
                 socket,
-            } => Stream::Ssh(SshStream::connect(
-                target,
-                *port,
-                socket.as_deref(),
-                timeout,
-            )?),
+            } => {
+                check_ssh_target(target)?;
+                if let Some(s) = socket {
+                    check_ssh_socket(s)?;
+                }
+                if *port == Some(0) {
+                    return Err(InvalidEndpoint("SSH port must be non-zero".into()).into());
+                }
+                Stream::Ssh(
+                    SshStream::spawn(target, *port, socket.as_deref(), timeout)
+                        .map_err(connect_err)?,
+                )
+            }
         };
         Ok(Self {
             stream,
@@ -287,24 +298,40 @@ impl WebSocket {
         protocol: &str,
         timeout: Option<Duration>,
     ) -> Result<Self> {
+        let connect_err = |source| Error::Connect {
+            endpoint: endpoint.to_string(),
+            source,
+        };
         let transport = Transport::connect(endpoint, timeout)?;
         let (host, path) = endpoint.ws_request_target(api_path);
         let mut request = format!("ws://{host}{path}")
             .into_client_request()
-            .context("invalid WebSocket request")?;
-        request.headers_mut().insert(
-            "Sec-WebSocket-Protocol",
-            HeaderValue::from_str(protocol).context("invalid WebSocket subprotocol")?,
-        );
+            .map_err(|e| {
+                connect_err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid WebSocket request: {e}"),
+                ))
+            })?;
+        let protocol = HeaderValue::from_str(protocol).map_err(|_| {
+            connect_err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid WebSocket subprotocol '{protocol}'"),
+            ))
+        })?;
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", protocol);
         let (inner, _response) =
-            tungstenite::client::client_with_config(request, transport, Some(config()))
-                .map_err(|e| match e {
-                    HandshakeError::Failure(e) => anyhow::Error::new(e),
-                    HandshakeError::Interrupted(_) => {
-                        anyhow::anyhow!("WebSocket handshake timed out")
-                    }
-                })
-                .context("WebSocket upgrade failed")?;
+            tungstenite::client::client_with_config(request, transport, Some(config())).map_err(
+                |e| {
+                    connect_err(match e {
+                        HandshakeError::Failure(e) => into_io(e),
+                        HandshakeError::Interrupted(_) => {
+                            io::Error::new(io::ErrorKind::TimedOut, "WebSocket handshake timed out")
+                        }
+                    })
+                },
+            )?;
         Ok(Self { inner })
     }
 

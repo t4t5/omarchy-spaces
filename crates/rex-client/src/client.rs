@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use crate::endpoint::{Endpoint, percent_decode};
+use crate::error::{Error, IoContext, Result};
 use crate::types::{
     ApiError, BlockProcess, LiveBlock, ProgramStatusRecord, RexEvent, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,
@@ -31,7 +31,7 @@ pub enum AttachLookup {
         block_id: String,
     },
     NotFound(String),
-    Unreachable(anyhow::Error),
+    Unreachable(Error),
 }
 
 pub struct RexControl {
@@ -52,8 +52,7 @@ impl RexControl {
         reconnect_token: Option<&str>,
         timeout: Option<Duration>,
     ) -> Result<Self> {
-        let mut ws = WebSocket::connect(endpoint, "/api/control", "rex.control.v1", timeout)
-            .with_context(|| format!("can't connect to Rex server at {endpoint}"))?;
+        let mut ws = WebSocket::connect(endpoint, "/api/control", "rex.control.v1", timeout)?;
         let mut hello = json!({
             "type": "hello",
             "protocol_version": 1,
@@ -64,14 +63,23 @@ impl RexControl {
         if let Some(tok) = reconnect_token.filter(|t| !t.is_empty()) {
             hello["reconnect_token"] = json!(tok);
         }
-        ws.send_text(&hello.to_string())?;
-        let (op, data) = ws.recv_frame().context("reading Rex control welcome")?;
-        if op != OP_TEXT {
-            bail!("unexpected Rex control handshake frame (op={op})");
+        ws.send_text(&hello.to_string())
+            .during("sending Rex control hello")?;
+        let (op, data) = ws.recv_frame().during("reading Rex control welcome")?;
+        if op == OP_CLOSE {
+            return Err(Error::Closed);
         }
-        let raw: Value = serde_json::from_slice(&data).context("invalid Rex welcome JSON")?;
+        if op != OP_TEXT {
+            return Err(Error::protocol(format!(
+                "unexpected Rex control handshake frame (op={op})"
+            )));
+        }
+        let raw: Value = serde_json::from_slice(&data)
+            .map_err(|e| Error::protocol(format!("invalid Rex welcome JSON: {e}")))?;
         if raw.get("type").and_then(Value::as_str) != Some("welcome") {
-            bail!("Rex control handshake failed: {raw}");
+            return Err(Error::protocol(format!(
+                "Rex control handshake failed: {raw}"
+            )));
         }
         let welcome = Welcome {
             protocol: raw
@@ -122,16 +130,19 @@ impl RexControl {
             "method": method,
             "payload": payload,
         });
-        self.ws.send_text(&req.to_string())?;
+        self.ws
+            .send_text(&req.to_string())
+            .during("sending Rex request")?;
         loop {
-            let (op, data) = self.ws.recv_frame().context("reading Rex response")?;
+            let (op, data) = self.ws.recv_frame().during("reading Rex response")?;
             if op == OP_CLOSE {
-                bail!("Rex control socket closed while waiting for {method}");
+                return Err(Error::Closed);
             }
             if op != OP_TEXT {
                 continue;
             }
-            let frame: Value = serde_json::from_slice(&data)?;
+            let frame: Value = serde_json::from_slice(&data)
+                .map_err(|e| Error::protocol(format!("invalid Rex response JSON: {e}")))?;
             match frame.get("type").and_then(Value::as_str) {
                 Some("response") if frame.get("id").and_then(Value::as_str) == Some(&req_id) => {
                     if let Some(err) = frame.get("error").filter(|e| !e.is_null()) {
@@ -203,8 +214,9 @@ impl RexControl {
                 "args": args,
             },
         });
-        self.ws.send_text(&req.to_string())?;
-        Ok(())
+        self.ws
+            .send_text(&req.to_string())
+            .during("sending Rex request")
     }
 
     /// Lists all live sessions (`session.list`).
@@ -216,7 +228,8 @@ impl RexControl {
     /// Reads the process snapshot of a terminal block (`process`).
     pub fn block_process(&mut self, session_id: &str, block_id: &str) -> Result<BlockProcess> {
         let resp = self.block_method(session_id, block_id, "process", json!({}))?;
-        Ok(serde_json::from_value(resp)?)
+        serde_json::from_value(resp)
+            .map_err(|e| Error::protocol(format!("invalid Rex process info: {e}")))
     }
 
     /// Reads the working directory of a terminal block (`pwd`).
@@ -436,14 +449,14 @@ pub fn create_session(
         .get("session_id")
         .and_then(Value::as_str)
         .map(String::from)
-        .context("Rex session.create returned no session_id")?;
+        .ok_or_else(|| Error::protocol("Rex session.create returned no session_id"))?;
     let block_id = first_created_block(&resp)
         .or_else(|| {
             ctrl.call("session.attach", json!({ "session_id": session_id }))
                 .ok()
                 .and_then(|v| first_block(&v))
         })
-        .context("Rex session.create returned no block_id")?;
+        .ok_or_else(|| Error::protocol("Rex session.create returned no block_id"))?;
     Ok((session_id, block_id))
 }
 
@@ -478,7 +491,7 @@ pub fn new_window(
         .and_then(|arr| arr.first())
         .and_then(Value::as_str)
         .map(String::from)
-        .context("Rex session.new_window returned no block_id")
+        .ok_or_else(|| Error::protocol("Rex session.new_window returned no block_id"))
 }
 
 /// Opens a new split beside `anchor_id` in an existing Rex session/window and
@@ -513,7 +526,7 @@ pub fn new_split(
         .and_then(|arr| arr.first())
         .and_then(Value::as_str)
         .map(String::from)
-        .context("Rex session.new_split returned no block_id")
+        .ok_or_else(|| Error::protocol("Rex session.new_split returned no block_id"))
 }
 
 /// Sets or clears a Rex session's display label.
@@ -671,7 +684,7 @@ impl UndoCloser {
         let held = if undoable {
             match ctrl.call(method, undo_payload) {
                 Ok(_) => true,
-                Err(err) if is_protocol_error(&err) => {
+                Err(err) if is_api_error(&err) => {
                     // Older Rex server without `undoable` support: fall back to a plain close.
                     let _ = ctrl.call(method, plain_payload)?;
                     false
@@ -686,7 +699,7 @@ impl UndoCloser {
             }
         } else {
             if let Err(err) = ctrl.call(method, plain_payload) {
-                if !is_protocol_error(&err) {
+                if !is_api_error(&err) {
                     if let Some(ctrl) = self.ctrl.take() {
                         ctrl.ws.close();
                     }
@@ -751,8 +764,9 @@ impl UndoCloser {
     }
 }
 
-fn is_protocol_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ApiError>().is_some()
+/// Whether Rex itself refused the request, as opposed to the connection failing.
+fn is_api_error(err: &Error) -> bool {
+    err.api().is_some()
 }
 
 /// Transfers the Rex window holding `block_id` into `dest_session_id` (creating
@@ -785,7 +799,7 @@ pub fn transfer_block(
                 .get("session_id")
                 .and_then(Value::as_str)
                 .map(String::from)
-                .context("Rex session.create returned no session_id")?;
+                .ok_or_else(|| Error::protocol("Rex session.create returned no session_id"))?;
             (sid, true)
         }
     };
@@ -798,7 +812,9 @@ pub fn transfer_block(
         if created_dest {
             let _ = destroy_session_on(&mut ctrl, &to_session_id);
         }
-        bail!("no Rex window found for block {block_id} in session {source_session}");
+        return Err(Error::protocol(format!(
+            "no Rex window found for block {block_id} in session {source_session}"
+        )));
     };
 
     let _ = ctrl.call("session.attach", json!({ "session_id": source_session }))?;
@@ -822,10 +838,14 @@ pub fn transfer_block(
 
 /// Streams live Rex shell block events (`Up`, `Down`, `SessionLabelChanged`,
 /// `Ready`) over a persistent control WebSocket (`session.attach_all`).
-pub fn watch_sessions(
+///
+/// Runs until the connection fails or `emit` returns an error, and returns
+/// that error. `emit`'s error type only needs to accept this crate's
+/// [`Error`], so a caller can stop the watch with its own errors.
+pub fn watch_sessions<E: From<Error>>(
     endpoint: &Endpoint,
-    emit: &mut dyn FnMut(RexEvent) -> Result<()>,
-) -> Result<()> {
+    emit: &mut dyn FnMut(RexEvent) -> Result<(), E>,
+) -> Result<(), E> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
     let (initial_sessions, all_attached) =
         match ctrl.call("session.attach_all", json!({ "event_scope": "session" })) {
@@ -857,14 +877,16 @@ pub fn watch_sessions(
     }
     emit(RexEvent::Ready)?;
 
-    ctrl.ws.set_timeouts(None)?;
+    ctrl.ws
+        .set_timeouts(None)
+        .during("configuring Rex watch connection")?;
     loop {
         for ev in ctrl.take_events() {
             handle_watch_event(&mut ctrl, all_attached, &mut tracked, &ev, emit)?;
         }
-        let (op, data) = ctrl.ws.recv_frame().context("reading Rex watch event")?;
+        let (op, data) = ctrl.ws.recv_frame().during("reading Rex watch event")?;
         if op == OP_CLOSE {
-            bail!("Rex control socket closed");
+            return Err(Error::Closed.into());
         }
         if op != OP_TEXT {
             continue;
@@ -895,13 +917,13 @@ fn fetch_session_blocks(
     }
 }
 
-fn handle_watch_event(
+fn handle_watch_event<E>(
     ctrl: &mut RexControl,
     all_attached: bool,
     tracked: &mut HashMap<String, (Option<String>, Vec<String>)>,
     frame: &Value,
-    emit: &mut dyn FnMut(RexEvent) -> Result<()>,
-) -> Result<()> {
+    emit: &mut dyn FnMut(RexEvent) -> Result<(), E>,
+) -> Result<(), E> {
     let payload = frame.get("payload").unwrap_or(&Value::Null);
     let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
     let inner = payload.get("payload").unwrap_or(&Value::Null);
@@ -1002,14 +1024,14 @@ fn handle_watch_event(
     Ok(())
 }
 
-fn sync_watched_session(
+fn sync_watched_session<E>(
     ctrl: &mut RexControl,
     all_attached: bool,
     tracked: &mut HashMap<String, (Option<String>, Vec<String>)>,
     session_id: &str,
     label: Option<String>,
-    emit: &mut dyn FnMut(RexEvent) -> Result<()>,
-) -> Result<()> {
+    emit: &mut dyn FnMut(RexEvent) -> Result<(), E>,
+) -> Result<(), E> {
     let _ = ctrl.ws.set_timeouts(Some(CONTROL_TIMEOUT));
     let blocks = fetch_session_blocks(ctrl, session_id, all_attached);
     let new_ids: Vec<String> = blocks.iter().map(|b| b.block_id.clone()).collect();
@@ -1591,6 +1613,58 @@ mod tests {
             connect_for_attach(&Endpoint::Unix(sock), Some("block:gone"), None),
             AttachLookup::NotFound(_)
         ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn errors_tell_unreachable_refused_and_closed_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Endpoint::Unix(dir.path().join("missing.sock"));
+        match RexControl::connect(&missing, Some(CONTROL_TIMEOUT)) {
+            Err(Error::Connect { source, .. }) => {
+                assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+            }
+            Err(other) => panic!("expected a connect error, got {other:?}"),
+            Ok(_) => panic!("connected to a missing socket"),
+        }
+
+        let sock = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            server_handshake(&mut stream);
+            let _ = server_recv(&mut stream);
+            server_send(
+                &mut stream,
+                0x1,
+                br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+            );
+            let (_, req) = server_recv(&mut stream);
+            let req: Value = serde_json::from_slice(&req).unwrap();
+            let resp = json!({
+                "type": "response",
+                "id": req["id"],
+                "error": {
+                    "code": "session_not_found",
+                    "status": 404,
+                    "message": "no such session",
+                },
+            });
+            server_send(&mut stream, 0x1, resp.to_string().as_bytes());
+            let _ = server_recv(&mut stream);
+            server_send(&mut stream, 0x8, &[]);
+        });
+
+        let mut ctrl = RexControl::connect(&Endpoint::Unix(sock), Some(CONTROL_TIMEOUT)).unwrap();
+        let err = ctrl
+            .call("session.attach", json!({ "session_id": "session:gone" }))
+            .unwrap_err();
+        let api = err.api().expect("an API error");
+        assert_eq!(api.method, "session.attach");
+        assert!(api.is_session_not_found());
+
+        let err = ctrl.call("session.list", json!({})).unwrap_err();
+        assert!(matches!(err, Error::Closed), "got {err:?}");
         server.join().unwrap();
     }
 

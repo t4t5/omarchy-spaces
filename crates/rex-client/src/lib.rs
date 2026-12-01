@@ -5,6 +5,7 @@
 pub mod client;
 pub mod data;
 pub mod endpoint;
+pub mod error;
 pub mod types;
 pub mod ws;
 
@@ -20,6 +21,7 @@ pub use data::{
     encode_resume, open_terminal_stream, resume_terminal_stream,
 };
 pub use endpoint::{Endpoint, discover_socket, parse_socket_address};
+pub use error::{Error, InvalidEndpoint, Result};
 pub use types::{
     ApiError, BlockProcess, LiveBlock, ProcessInfo, ProgramStatusRecord, RexEvent, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,

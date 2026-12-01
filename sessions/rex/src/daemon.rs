@@ -1404,7 +1404,10 @@ fn execute_action(
         Action::SyncLabel { session_id, label } => {
             let ep = Endpoint::Unix(opts.socket.clone());
             if let Err(err) = client::set_session_label(&ep, &session_id, Some(&label)) {
-                eprintln!("space-rex: failed to rename {session_id}: {err:#}");
+                eprintln!(
+                    "space-rex: failed to rename {session_id}: {:#}",
+                    anyhow::Error::from(err)
+                );
                 reconciler.synced_labels.remove(&session_id);
             }
             false
@@ -1416,7 +1419,10 @@ fn execute_action(
         } => {
             let ep = Endpoint::Unix(opts.socket.clone());
             if let Err(err) = client::set_window_label(&ep, &session_id, &window_id, &label) {
-                eprintln!("space-rex: failed to rename {window_id}: {err:#}");
+                eprintln!(
+                    "space-rex: failed to rename {window_id}: {:#}",
+                    anyhow::Error::from(err)
+                );
                 reconciler.synced_window_labels.remove(&window_id);
             }
             false
@@ -1464,7 +1470,10 @@ fn execute_action(
                 }
                 Ok(None) => false,
                 Err(err) => {
-                    eprintln!("space-rex: failed to transfer {block_id}: {err:#}");
+                    eprintln!(
+                        "space-rex: failed to transfer {block_id}: {:#}",
+                        anyhow::Error::from(err)
+                    );
                     false
                 }
             }
@@ -1479,7 +1488,10 @@ fn execute_action(
                 now,
                 !opts.close_grace.is_zero(),
             ) {
-                eprintln!("space-rex: failed to close {block_id}: {err:#}");
+                eprintln!(
+                    "space-rex: failed to close {block_id}: {:#}",
+                    anyhow::Error::from(err)
+                );
             }
             false
         }
