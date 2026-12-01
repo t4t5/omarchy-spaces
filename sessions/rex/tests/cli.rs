@@ -9,6 +9,34 @@ use serde_json::{Value, json};
 use tungstenite::Message;
 use tungstenite::handshake::server::{Request, Response};
 
+/// A `session.view` reply as Rex sends it, with one tiled layer per window
+/// holding its shell blocks, the first of them focused. Each window is
+/// `(window_id, label, block_ids)`.
+fn rex_view(windows: &[(&str, Option<&str>, &[&str])]) -> Value {
+    let windows: Vec<Value> = windows
+        .iter()
+        .map(|(window_id, label, blocks)| {
+            let blocks: Vec<Value> = blocks
+                .iter()
+                .map(|id| json!({"block_id": id, "flavor": "com.superlogical.terminal.shell"}))
+                .collect();
+            json!({
+                "window_id": window_id,
+                "label": label,
+                "focused_block_id": blocks.first().map(|b| b["block_id"].clone()),
+                "layers": [{
+                    "layer_id": format!("layer:{window_id}"),
+                    "kind": "tiled",
+                    "bounds": [0, 0, 1, 1],
+                    "layout": null,
+                    "blocks": blocks
+                }]
+            })
+        })
+        .collect();
+    json!({"revision": 1, "session_id": "session:s1", "windows": windows})
+}
+
 fn space_rex_bin() -> &'static str {
     env!("CARGO_BIN_EXE_space-rex")
 }
@@ -140,14 +168,9 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
                 "session.list" => json!({
                     "sessions": [{"session_id": "session:s1", "label": "demo"}]
                 }),
-                "session.attach" => json!({
-                    "view": {
-                        "windows": [{
-                            "window_id": "window:w1",
-                            "focused_block_id": "block:b1"
-                        }]
-                    }
-                }),
+                "session.attach" => {
+                    json!({"view": rex_view(&[("window:w1", None, &["block:b1"])])})
+                }
                 "block.method" => match req["payload"]["method"].as_str().unwrap() {
                     "process" => json!({
                         "child": {"pid": 100, "name": "zsh", "path": "/bin/zsh", "cwd": "/tmp"},
@@ -313,15 +336,9 @@ fn ls_prints_sessions_and_blocks_as_json() {
                 "session.list" => json!({
                     "sessions": [{"session_id": "session:s1", "label": "api"}]
                 }),
-                "session.attach" => json!({
-                    "view": {
-                        "windows": [{
-                            "window_id": "window:w1",
-                            "label": "server",
-                            "focused_block_id": "block:b1"
-                        }]
-                    }
-                }),
+                "session.attach" => {
+                    json!({"view": rex_view(&[("window:w1", Some("server"), &["block:b1"])])})
+                }
                 other => panic!("unexpected method {other}"),
             };
             ws_send(
@@ -465,7 +482,7 @@ esac
                     json!({"sessions": [{"session_id": "session:s9", "label": "local"}]})
                 }
                 "session.attach" => {
-                    json!({"view": {"windows": [{"window_id": "window:w9", "focused_block_id": "block:b9"}]}})
+                    json!({"view": rex_view(&[("window:w9", None, &["block:b9"])])})
                 }
                 "block.method" => match req["payload"]["method"].as_str().unwrap() {
                     "format" => json!({"content": "REX-SHELL-OK"}),
@@ -620,7 +637,7 @@ esac
             ws_send(
                 &mut ctrl,
                 0x1,
-                json!({"type": "response", "id": req["id"], "payload": {"view": {"windows": []}}})
+                json!({"type": "response", "id": req["id"], "payload": {"view": rex_view(&[])}})
                     .to_string()
                     .as_bytes(),
             );
@@ -672,10 +689,7 @@ esac
                 "session.list" => panic!("attach with session_hint must skip session.list"),
                 "session.attach" => {
                     assert_eq!(req["payload"]["session_id"], "session:s9");
-                    json!({"view": {"windows": [{"window_id": "window:w1", "blocks": [
-                        {"block_id": "block:b1"},
-                        {"block_id": "block:b2"}
-                    ]}]}})
+                    json!({"view": rex_view(&[("window:w1", None, &["block:b1", "block:b2"])])})
                 }
                 "block.method" => match req["payload"]["method"].as_str().unwrap() {
                     "format" => json!({"content": "SPLIT-OK"}),
@@ -790,12 +804,10 @@ fn attach_closes_block_immediately_on_child_exited_in_multi_block_session() {
                     "sessions": [{"session_id": "session:s1", "label": "multi"}]
                 }),
                 "session.attach" => json!({
-                    "view": {
-                        "windows": [
-                            {"window_id": "window:w1", "focused_block_id": "block:b1"},
-                            {"window_id": "window:w2", "focused_block_id": "block:b2"}
-                        ]
-                    }
+                    "view": rex_view(&[
+                        ("window:w1", None, &["block:b1"]),
+                        ("window:w2", None, &["block:b2"]),
+                    ])
                 }),
                 "block.method" => match req["payload"]["method"].as_str().unwrap() {
                     "format" => json!({"content": ""}),
@@ -946,11 +958,7 @@ fi
                     "session.attach_all" => json!({
                         "sessions": [{"session_id": "session:s1", "label": "app"}]
                     }),
-                    "session.view" => json!({
-                        "view": {
-                            "windows": [{"window_id": "w1", "focused_block_id": "block:b1"}]
-                        }
-                    }),
+                    "session.view" => rex_view(&[("w1", None, &["block:b1"])]),
                     "block.method" => json!({}),
                     _ => json!({}),
                 };
@@ -982,11 +990,7 @@ fi
             let id = req["id"].as_str().unwrap();
             let method = req["method"].as_str().unwrap();
             let payload = match method {
-                "session.attach" => json!({
-                    "view": {
-                        "windows": [{"window_id": "w1", "focused_block_id": "block:b1"}]
-                    }
-                }),
+                "session.attach" => json!({"view": rex_view(&[("w1", None, &["block:b1"])])}),
                 "session.destroy" => {
                     assert_eq!(req["payload"]["session_id"], "session:s1");
                     assert_eq!(req["payload"]["undoable"], true);
@@ -1106,16 +1110,8 @@ esac
                         ]
                     }),
                     "session.view" => match req["payload"]["session_id"].as_str() {
-                        Some("session:s1") => json!({
-                            "view": {
-                                "windows": [{"window_id": "window:w1", "focused_block_id": "block:b1"}]
-                            }
-                        }),
-                        _ => json!({
-                            "view": {
-                                "windows": [{"window_id": "window:w2", "focused_block_id": "block:b2"}]
-                            }
-                        }),
+                        Some("session:s1") => rex_view(&[("window:w1", None, &["block:b1"])]),
+                        _ => rex_view(&[("window:w2", None, &["block:b2"])]),
                     },
                     _ => json!({}),
                 };
@@ -1154,17 +1150,11 @@ esac
                     ]
                 }),
                 "session.attach" => match req["payload"]["session_id"].as_str() {
-                    Some("session:s1") if !transferred => json!({
-                        "view": {
-                            "windows": [{"window_id": "window:w1", "focused_block_id": "block:b1"}]
-                        }
-                    }),
-                    Some("session:s1") => json!({"view": {"windows": []}}),
-                    _ => json!({
-                        "view": {
-                            "windows": [{"window_id": "window:w2", "focused_block_id": "block:b2"}]
-                        }
-                    }),
+                    Some("session:s1") if !transferred => {
+                        json!({"view": rex_view(&[("window:w1", None, &["block:b1"])])})
+                    }
+                    Some("session:s1") => json!({"view": rex_view(&[])}),
+                    _ => json!({"view": rex_view(&[("window:w2", None, &["block:b2"])])}),
                 },
                 "session.transfer_window" => {
                     transferred = true;

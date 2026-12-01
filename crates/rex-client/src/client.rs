@@ -230,16 +230,26 @@ impl RexControl {
     }
 
     /// Attaches to a session (`session.attach`), which lets this connection
-    /// change it and sends its events here, and returns what it holds.
-    pub fn attach_session(&mut self, session_id: &str) -> Result<SessionView> {
-        let resp = self.call("session.attach", json!({ "session_id": session_id }))?;
-        Ok(SessionView::from_response(resp))
+    /// change it and sends its events here, without reading what it holds.
+    pub fn attach(&mut self, session_id: &str) -> Result<()> {
+        self.call("session.attach", json!({ "session_id": session_id }))?;
+        Ok(())
     }
 
-    /// Reads what a session holds (`session.view`) without attaching to it.
+    /// Attaches to a session (`session.attach`), which lets this connection
+    /// change it and sends its events here, and returns what it holds.
+    pub fn attach_session(&mut self, session_id: &str) -> Result<SessionView> {
+        let mut resp = self.call("session.attach", json!({ "session_id": session_id }))?;
+        parse_view("session.attach", resp.get_mut("view").map(Value::take))
+    }
+
+    /// Reads what a session holds (`session.view`). Rex answers only once this
+    /// connection is attached to the session, by [`attach`](Self::attach),
+    /// [`attach_session`](Self::attach_session) or
+    /// [`attach_all`](Self::attach_all), and fails with a conflict otherwise.
     pub fn view_session(&mut self, session_id: &str) -> Result<SessionView> {
         let resp = self.call("session.view", json!({ "session_id": session_id }))?;
-        Ok(SessionView::from_response(resp))
+        parse_view("session.view", Some(resp))
     }
 
     /// Creates a session (`session.create`), with one window running `shell`
@@ -757,7 +767,7 @@ pub fn new_window(
     shell: &ShellBlockOptions<'_>,
 ) -> Result<String> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
-    ctrl.attach_session(session_id)?;
+    ctrl.attach(session_id)?;
     ctrl.new_window(session_id, window_label, shell)
 }
 
@@ -770,14 +780,14 @@ pub fn new_split(
     shell: &ShellBlockOptions<'_>,
 ) -> Result<String> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
-    ctrl.attach_session(session_id)?;
+    ctrl.attach(session_id)?;
     ctrl.new_split(session_id, anchor_id, shell)
 }
 
 /// Sets or clears a Rex session's display label.
 pub fn set_session_label(endpoint: &Endpoint, session_id: &str, label: Option<&str>) -> Result<()> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
-    ctrl.attach_session(session_id)?;
+    ctrl.attach(session_id)?;
     ctrl.set_session_label(session_id, label)
 }
 
@@ -789,7 +799,7 @@ pub fn set_window_label(
     label: &str,
 ) -> Result<()> {
     let mut ctrl = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT))?;
-    ctrl.attach_session(session_id)?;
+    ctrl.attach(session_id)?;
     ctrl.set_window_label(session_id, window_id, label)
 }
 
@@ -834,6 +844,13 @@ fn shell_layout(shell: &ShellBlockOptions<'_>) -> Value {
         }
     }
     json!({ "block": { "flavor": SHELL_FLAVOR, "options": opts } })
+}
+
+/// Reads the view in a `session.attach` or `session.view` reply.
+fn parse_view(method: &str, view: Option<Value>) -> Result<SessionView> {
+    let view = view.ok_or_else(|| Error::protocol(format!("Rex {method} returned no view")))?;
+    serde_json::from_value(view)
+        .map_err(|e| Error::protocol(format!("invalid Rex {method} view: {e}")))
 }
 
 /// The first of a reply's `block_ids`.

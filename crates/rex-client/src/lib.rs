@@ -27,5 +27,8 @@ pub use types::{
     ApiError, BlockProcess, NewSession, ProcessInfo, ProgramStatusRecord, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,
 };
-pub use view::{SHELL_FLAVOR, SessionView, is_default_window_label};
+pub use view::{
+    Block, Layer, LayerKind, LayerState, LayoutNode, SHELL_FLAVOR, SessionView, Split,
+    SplitDirection, Window, is_default_window_label,
+};
 pub use ws::{Message, WebSocket};

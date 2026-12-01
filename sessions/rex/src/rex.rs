@@ -265,7 +265,10 @@ pub fn transfer_block(
         return Ok(Some(to_session_id));
     }
 
-    let Some(window_id) = source_view.window_for_block(block_id) else {
+    let Some(window_id) = source_view
+        .window_for_block(block_id)
+        .map(|win| win.window_id.as_str())
+    else {
         if created_dest {
             let _ = destroy_session(&mut ctrl, &to_session_id);
         }
@@ -274,7 +277,7 @@ pub fn transfer_block(
         ));
     };
 
-    ctrl.attach_session(&source_session)?;
+    ctrl.attach(&source_session)?;
     if let Err(err) = ctrl.transfer_window(&source_session, window_id, &to_session_id) {
         if created_dest {
             let _ = destroy_session(&mut ctrl, &to_session_id);
@@ -287,7 +290,7 @@ pub fn transfer_block(
 }
 
 fn destroy_session(ctrl: &mut RexControl, session_id: &str) -> client::Result<()> {
-    ctrl.attach_session(session_id)?;
+    ctrl.attach(session_id)?;
     ctrl.destroy_session(session_id, false)
 }
 
@@ -522,6 +525,34 @@ mod tests {
         ws.send(WsMessage::text(frame.to_string())).unwrap();
     }
 
+    /// A `session.view` reply as Rex sends it, with one tiled layer per window
+    /// holding its shell blocks, the first of them focused. Each window is
+    /// `(window_id, label, block_ids)`.
+    fn rex_view(windows: &[(&str, Option<&str>, &[&str])]) -> Value {
+        let windows: Vec<Value> = windows
+            .iter()
+            .map(|(window_id, label, blocks)| {
+                let blocks: Vec<Value> = blocks
+                    .iter()
+                    .map(|id| json!({"block_id": id, "flavor": "com.superlogical.terminal.shell"}))
+                    .collect();
+                json!({
+                    "window_id": window_id,
+                    "label": label,
+                    "focused_block_id": blocks.first().map(|b| b["block_id"].clone()),
+                    "layers": [{
+                        "layer_id": format!("layer:{window_id}"),
+                        "kind": "tiled",
+                        "bounds": [0, 0, 1, 1],
+                        "layout": null,
+                        "blocks": blocks
+                    }]
+                })
+            })
+            .collect();
+        json!({"revision": 1, "session_id": "session:s1", "windows": windows})
+    }
+
     /// Accepts a control connection and answers its `hello`.
     fn accept_control(listener: &UnixListener) -> ServerWs {
         let (stream, _) = listener.accept().unwrap();
@@ -566,22 +597,12 @@ mod tests {
                     let resp_payload = match method.as_str() {
                         "session.attach" => {
                             if seen.iter().filter(|(m, _)| m == "block.close").count() == 0 {
-                                json!({
-                                    "view": {
-                                        "windows": [
-                                            {"window_id": "w1", "focused_block_id": "block:b1"},
-                                            {"window_id": "w2", "focused_block_id": "block:b2"}
-                                        ]
-                                    }
-                                })
+                                json!({"view": rex_view(&[
+                                    ("w1", None, &["block:b1"]),
+                                    ("w2", None, &["block:b2"]),
+                                ])})
                             } else {
-                                json!({
-                                    "view": {
-                                        "windows": [
-                                            {"window_id": "w2", "focused_block_id": "block:b2"}
-                                        ]
-                                    }
-                                })
+                                json!({"view": rex_view(&[("w2", None, &["block:b2"])])})
                             }
                         }
                         "block.close" => {
@@ -628,9 +649,7 @@ mod tests {
                             "type": "response",
                             "id": id,
                             "payload": {
-                                "view": {
-                                    "windows": [{"window_id": "w1", "focused_block_id": "block:old"}]
-                                }
+                                "view": rex_view(&[("w1", None, &["block:old"])])
                             }
                         }),
                         "session.destroy" if req["payload"].get("undoable").is_some() => json!({

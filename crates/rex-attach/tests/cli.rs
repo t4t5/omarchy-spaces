@@ -54,6 +54,34 @@ fn server_recv(ws: &mut ServerWs) -> (u8, Vec<u8>) {
     }
 }
 
+/// A `session.view` reply as Rex sends it, with one tiled layer per window
+/// holding its shell blocks, the first of them focused. Each window is
+/// `(window_id, label, block_ids)`.
+fn rex_view(windows: &[(&str, Option<&str>, &[&str])]) -> Value {
+    let windows: Vec<Value> = windows
+        .iter()
+        .map(|(window_id, label, blocks)| {
+            let blocks: Vec<Value> = blocks
+                .iter()
+                .map(|id| json!({"block_id": id, "flavor": "com.superlogical.terminal.shell"}))
+                .collect();
+            json!({
+                "window_id": window_id,
+                "label": label,
+                "focused_block_id": blocks.first().map(|b| b["block_id"].clone()),
+                "layers": [{
+                    "layer_id": format!("layer:{window_id}"),
+                    "kind": "tiled",
+                    "bounds": [0, 0, 1, 1],
+                    "layout": null,
+                    "blocks": blocks
+                }]
+            })
+        })
+        .collect();
+    json!({"revision": 1, "session_id": "session:s1", "windows": windows})
+}
+
 #[test]
 fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
     let dir = tempfile::tempdir().unwrap();
@@ -93,11 +121,7 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
                 "session.attach" => json!({
                     "type": "response",
                     "id": id,
-                    "payload": {
-                        "view": {
-                            "windows": [{ "window_id": "w1", "focused_block_id": "block:b1" }]
-                        }
-                    }
+                    "payload": { "view": rex_view(&[("w1", None, &["block:b1"])]) }
                 }),
                 "block.method" => match req["payload"]["method"].as_str().unwrap() {
                     "process" => json!({
