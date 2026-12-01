@@ -25,11 +25,8 @@ else
 fi
 cat <<'MSG'
 
-To use Rex from your normal `space` keybindings and the bar/sidebar `+` buttons
-(no bindings.lua changes needed), add this to ~/.config/omarchy-spaces/config.toml:
+To use Rex for new terminal windows, add this to ~/.config/omarchy-spaces/config.toml:
 
   [terminal]
   command = ["space-rex", "shell"]
-
-It falls back to your $SHELL whenever Rex is offline.
 MSG
