@@ -8,7 +8,7 @@ Don't add a command, flag or feature for something people can already do by comb
 - Treat what the primitives print as the API. Keep their output stable and parseable, and document it, since scripts depend on it.
 - Add a higher-level command only when composing would be incorrect or clearly worse: a sequence that has to hold `hold_tabs()` throughout (see below), one that would leave things half-done if a step failed, or a keybinding path that would be noticeably slower as a script.
 - Configuration lives in `config.toml`: don't add a settings UI, a config-writing command or a parallel settings registry. Keep the option surface small, and prefer letting users plug in a command or script over building fixed lists of apps or modes into Spaces.
-- A config hook only replaces something Spaces would otherwise do, like `[terminal] shell`. Reacting to changes belongs in a script on `space events`.
+- A config hook only replaces something Spaces would otherwise do, like `[terminal] wrapper`. Reacting to changes belongs in a script on `space events`.
 
 ## Spaces groups windows, not sessions
 

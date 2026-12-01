@@ -4,30 +4,25 @@
 //! terminal protocols (OSC 7501 status, OSC 7577 program resume, and local
 //! OSC 7 working directory) work in every terminal emulator:
 //!
-//! - With no `argv`, runs the user's shell (the configured `[terminal] shell`
-//!   if set, else `$SHELL`).
+//! - With no `argv`, runs the user's shell (through the configured
+//!   `[terminal] wrapper` if set, else `$SHELL` directly).
 //! - With `argv` (and no `--in-shell`), runs `argv` directly as the terminal's
 //!   first process, closing the window when it finishes (bypassing `[terminal]
-//!   shell`).
+//!   wrapper`).
 //! - With `--in-shell` and `argv`, runs `argv` as the foreground job of the
-//!   user's shell (passing `<command...> -- <argv...>` to a non-shell
-//!   `[terminal] shell` helper if set) and leaves the shell behind when it
-//!   ends.
+//!   user's shell (passing `<wrapper...> -- <argv...>` to the `[terminal]
+//!   wrapper` if set) and leaves the shell behind when it ends.
 
-use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use space_session::{
-    build_interactive_argv, build_resume_interactive_argv, is_known_shell_path, parse_etc_shells,
-    user_shell,
-};
+use space_session::{build_interactive_argv, build_resume_interactive_argv, user_shell};
 
 use crate::agent;
-use crate::config::{Config, TerminalShell};
+use crate::config::Config;
 use crate::paths;
 use crate::pty;
 use crate::terminal::shell_quote;
@@ -193,18 +188,8 @@ fn is_executable_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-fn is_etc_shell(path: &Path) -> bool {
-    let Some(path_str) = path.to_str() else {
-        return false;
-    };
-    let Ok(content) = fs::read_to_string("/etc/shells") else {
-        return false;
-    };
-    is_known_shell_path(path_str, &parse_etc_shells(&content))
-}
-
-/// Builds the `Command` for a `[terminal] shell` helper or argv, passing any
-/// command to run as `<command...> -- <argv...>`.
+/// Builds the `Command` for a `[terminal] wrapper`, passing any command to run
+/// as `<wrapper...> -- <argv...>`.
 fn build_configured_command(
     program: &Path,
     command_args: &[String],
@@ -222,52 +207,33 @@ fn build_configured_command(
     command
 }
 
-/// Resolves `[terminal] shell` into a runnable `Command`, or warns and returns
-/// `None` so `space shell` falls back to `$SHELL`.
-fn resolve_configured_shell(spec: TerminalShell, run: Option<&[String]>) -> Option<Command> {
-    match spec {
-        TerminalShell::Program(program) => match resolve_program(&program) {
-            Some(resolved) if is_etc_shell(&resolved) => Some(build_shell_command(
-                &resolved.to_string_lossy(),
-                run.map(ToOwned::to_owned),
-                false,
-                None,
-            )),
-            Some(resolved) => Some(build_configured_command(&resolved, &[], run)),
+/// Resolves `[terminal] wrapper` into a runnable `Command`, or warns and
+/// returns `None` so `space shell` falls back to `$SHELL`.
+fn resolve_wrapper(argv: &[String], run: Option<&[String]>) -> Option<Command> {
+    let program = &argv[0];
+    // `["space", "<companion>", ...]` resolves `space-<companion>` here, so a
+    // missing companion warns and falls back to `$SHELL` rather than `space`
+    // failing inside the terminal and closing the window.
+    if is_space_program(program)
+        && let Some(sub) = argv.get(1)
+    {
+        return match resolve_companion(sub) {
+            Some(bin) => Some(build_configured_command(&bin, &argv[2..], run)),
             None => {
                 eprintln!(
-                    "space: warning: configured terminal shell '{program}' not found; falling back to $SHELL"
+                    "space: warning: terminal wrapper 'space {sub}' not found; falling back to $SHELL"
                 );
                 None
             }
-        },
-        TerminalShell::Command(argv) => {
-            let program = &argv[0];
-            // `["space", "<companion>", ...]` resolves `space-<companion>` directly
-            // so a missing companion warns and falls back to `$SHELL` instead of
-            // failing inside the terminal and closing the window.
-            if is_space_program(program)
-                && let Some(sub) = argv.get(1)
-            {
-                return match resolve_companion(sub) {
-                    Some(bin) => Some(build_configured_command(&bin, &argv[2..], run)),
-                    None => {
-                        eprintln!(
-                            "space: warning: configured terminal shell 'space {sub}' not found; falling back to $SHELL"
-                        );
-                        None
-                    }
-                };
-            }
-            match resolve_program(program) {
-                Some(resolved) => Some(build_configured_command(&resolved, &argv[1..], run)),
-                None => {
-                    eprintln!(
-                        "space: warning: configured terminal shell '{program}' not found; falling back to $SHELL"
-                    );
-                    None
-                }
-            }
+        };
+    }
+    match resolve_program(program) {
+        Some(resolved) => Some(build_configured_command(&resolved, &argv[1..], run)),
+        None => {
+            eprintln!(
+                "space: warning: terminal wrapper '{program}' not found; falling back to $SHELL"
+            );
+            None
         }
     }
 }
@@ -282,7 +248,7 @@ fn is_space_program(program: &str) -> bool {
     let Some(resolved) = resolve_program(program) else {
         return false;
     };
-    resolved == exe || fs::canonicalize(&resolved).ok() == fs::canonicalize(&exe).ok()
+    resolved == exe || std::fs::canonicalize(&resolved).ok() == std::fs::canonicalize(&exe).ok()
 }
 
 /// Runs the terminal adapter: `space shell [--in-shell] [-- argv...]`.
@@ -311,8 +277,8 @@ pub fn shell(in_shell: bool, resume_flag: bool, cli_command: Vec<String>) -> Res
         let configured = if !resume_flag && legacy_resume.is_none() {
             Config::load_or_default()
                 .terminal
-                .shell
-                .and_then(|spec| resolve_configured_shell(spec, run.as_deref()))
+                .wrapper
+                .and_then(|argv| resolve_wrapper(&argv, run.as_deref()))
         } else {
             None
         };

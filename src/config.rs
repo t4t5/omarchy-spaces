@@ -33,61 +33,28 @@ pub struct Config {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Terminal {
-    /// Runs in place of `$SHELL`: a command array such as
-    /// `["space", "rex", "shell"]` or `["ssh", "-t", "hal-1"]`, or a shell /
-    /// program path such as `"/usr/bin/fish"`. Skipped by `--exec` and by
-    /// restores that resume a command.
-    #[serde(deserialize_with = "deserialize_shell")]
-    pub shell: Option<TerminalShell>,
+    /// A command your shell runs through, such as `["space", "rex", "shell"]`
+    /// or `["ssh", "-t", "hal-1"]`. It gets no arguments for a plain terminal
+    /// (start your shell there), and `-- <argv...>` for a command to run in
+    /// that shell. Skipped by `--exec` and by restores that resume a command.
+    #[serde(deserialize_with = "deserialize_wrapper")]
+    pub wrapper: Option<Vec<String>>,
     #[serde(flatten)]
     unknown: Unknown,
 }
 
-/// Configured `[terminal] shell` value: either a single program/path string or
-/// an explicit argv array.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TerminalShell {
-    /// A single program or path (`"fish"`, `"/usr/bin/fish"`, `"~/bin/my-shell"`).
-    Program(String),
-    /// An explicit argv (`["space", "rex", "shell"]`, `["ssh", "-t", "hal-1"]`).
-    Command(Vec<String>),
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RawTerminalShell {
-    Program(String),
-    Command(Vec<String>),
-}
-
-fn deserialize_shell<'de, D: Deserializer<'de>>(
+fn deserialize_wrapper<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Option<TerminalShell>, D::Error> {
-    let raw: Option<RawTerminalShell> = Option::deserialize(deserializer)?;
-    match raw {
-        None => Ok(None),
-        Some(RawTerminalShell::Program(program)) => {
-            if program.trim().is_empty() {
-                return Err(serde::de::Error::custom(
-                    "terminal.shell must be a non-empty program or command array (e.g. [\"space\", \"rex\", \"shell\"])",
-                ));
-            }
-            if !program.contains('/') && program.chars().any(char::is_whitespace) {
-                return Err(serde::de::Error::custom(
-                    "terminal.shell with arguments must be an array (e.g. [\"space\", \"rex\", \"shell\"])",
-                ));
-            }
-            Ok(Some(TerminalShell::Program(program)))
-        }
-        Some(RawTerminalShell::Command(argv)) => {
-            if argv.first().is_none_or(|arg| arg.trim().is_empty()) {
-                return Err(serde::de::Error::custom(
-                    "terminal.shell must be a non-empty program or command array (e.g. [\"space\", \"rex\", \"shell\"])",
-                ));
-            }
-            Ok(Some(TerminalShell::Command(argv)))
-        }
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    let argv: Option<Vec<String>> = Option::deserialize(deserializer)?;
+    if let Some(ref argv) = argv
+        && argv.first().is_none_or(|arg| arg.trim().is_empty())
+    {
+        return Err(serde::de::Error::custom(
+            "terminal.wrapper must be a non-empty command array (e.g. [\"space\", \"rex\", \"shell\"])",
+        ));
     }
+    Ok(argv)
 }
 
 /// `[restore]`: whether the plugin restores on start, and what comes back.
@@ -195,33 +162,19 @@ mod tests {
         let restore = config.restore;
         assert!(restore.auto && restore.agents && restore.browsers);
         assert!(!config.sounds.enabled, "no new noises unless you ask");
-        assert_eq!(config.terminal.shell, None);
+        assert_eq!(config.terminal.wrapper, None);
     }
 
     #[test]
-    fn reads_terminal_shell() {
-        let argv = read("[terminal]\nshell = [\"space\", \"rex\", \"shell\"]\n").unwrap();
+    fn reads_terminal_wrapper() {
+        let config = read("[terminal]\nwrapper = [\"space\", \"rex\", \"shell\"]\n").unwrap();
         assert_eq!(
-            argv.terminal.shell,
-            Some(TerminalShell::Command(vec![
-                "space".into(),
-                "rex".into(),
-                "shell".into(),
-            ]))
+            config.terminal.wrapper,
+            Some(vec!["space".into(), "rex".into(), "shell".into()])
         );
-
-        let path = read("[terminal]\nshell = \"/usr/bin/fish\"\n").unwrap();
-        assert_eq!(
-            path.terminal.shell,
-            Some(TerminalShell::Program("/usr/bin/fish".into()))
-        );
-
-        assert!(read("[terminal]\nshell = \"\"\n").is_err());
-        assert!(read("[terminal]\nshell = \"   \"\n").is_err());
-        assert!(read("[terminal]\nshell = \"space rex shell\"\n").is_err());
-        assert!(read("[terminal]\nshell = []\n").is_err());
-        assert!(read("[terminal]\nshell = [\"\"]\n").is_err());
-        assert!(read("[terminal]\nshell = 42\n").is_err());
+        assert!(read("[terminal]\nwrapper = []\n").is_err());
+        assert!(read("[terminal]\nwrapper = [\"\"]\n").is_err());
+        assert!(read("[terminal]\nwrapper = \"space-rex\"\n").is_err());
     }
 
     #[test]

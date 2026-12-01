@@ -4,7 +4,7 @@ Spaces works without a config. To change something, make `~/.config/omarchy-spac
 
 ```toml
 [terminal]
-# shell = ["space", "rex", "shell"] # command array or shell path to run in place of $SHELL in new terminals
+# wrapper = ["space", "rex", "shell"] # a command your shell runs through in new terminals
 
 [restore]
 auto = true       # open your spaces again after you log out or restart; `space restore` always does
@@ -27,4 +27,4 @@ Spaces opens the terminal you chose in Omarchy (`omarchy default terminal`).
 
 Each Ghostty window gets a process of its own: from one process, Hyprland couldn't open it on the tab it's for. Other terminals have to open a process per window too, so use `foot` rather than `footclient`.
 
-`shell` runs in place of `$SHELL` in the terminals Spaces opens, not ones from Walker or Omarchy's launchers. Give a command array such as `["space", "rex", "shell"]` or `["ssh", "-t", "hal-1"]`, or a shell or script path such as `"/usr/bin/fish"`. If the program isn't there, new terminals warn and open your `$SHELL`. For [Rex](https://superlogical.com), the companion comes with `space`: see [Turn it on](../../sessions/rex/README.md#turn-it-on).
+`wrapper` is a command your shell runs through in the terminals Spaces opens, not ones from Walker or Omarchy's launchers, such as a session companion or `["ssh", "-t", "hal-1"]`. For a plain terminal it gets no arguments and starts your shell its own way; to run a command in that shell, such as an agent coming back after a restart, Spaces adds `-- <command...>`. Your shell itself is still `$SHELL`. If the program isn't there, new terminals warn and open your shell. For [Rex](https://superlogical.com), the companion comes with `space`: see [Turn it on](../../sessions/rex/README.md#turn-it-on).

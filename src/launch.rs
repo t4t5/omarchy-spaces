@@ -33,7 +33,7 @@ pub fn in_shell_terminal() -> String {
 }
 
 /// The same, resuming an OSC 7577 command in `$SHELL`, past any
-/// `[terminal] shell` and shell builtins.
+/// `[terminal] wrapper` and shell builtins.
 pub fn resume_in_shell_terminal() -> String {
     terminal_running(Some(&format!("{} --in-shell --resume", space_shell())))
 }

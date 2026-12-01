@@ -2,7 +2,7 @@
 
 Rex personal server companion for [Omarchy Spaces](../../README.md).
 
-`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `[terminal] shell`, `space <name>` external subcommand dispatch, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space current --json`, `space meta`, `space events`, OSC 7577, and `windows/<pid>.json`). It connects to a local Rex personal server over Unix WebSockets (`rex.control.v1` + `rex.data.terminal.v1`) with zero native or async runtime dependencies.
+`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `[terminal] wrapper`, `space <name>` external subcommand dispatch, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space current --json`, `space meta`, `space events`, OSC 7577, and `windows/<pid>.json`). It connects to a local Rex personal server over Unix WebSockets (`rex.control.v1` + `rex.data.terminal.v1`) with zero native or async runtime dependencies.
 
 ## Install
 
@@ -14,7 +14,7 @@ Rex personal server companion for [Omarchy Spaces](../../README.md).
 
    ```toml
    [terminal]
-   shell = ["space", "rex", "shell"]
+   wrapper = ["space", "rex", "shell"]
    ```
 
 2. Start the daemon, now and at each login:
@@ -27,7 +27,7 @@ Every terminal Spaces opens then runs in a Rex block in its space's Rex session,
 
 The daemon keeps the two in step: blocks opened in Rex show up in their space (`--adopt-new-spaces` also opens a space for a Rex session from another device), renames and moves go both ways, and closing a window with `Super+W` closes its block, unless Hyprland or your session was ending. A window on the scratchpad keeps its block.
 
-To turn it off, take `[terminal] shell` out again and run `systemctl --user disable --now space-rex`.
+To turn it off, take `[terminal] wrapper` out again and run `systemctl --user disable --now space-rex`.
 
 ## Packaging
 

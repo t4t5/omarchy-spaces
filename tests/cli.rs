@@ -99,7 +99,7 @@ fn safe_path(home: &Path) -> String {
 }
 
 /// `space`, with none of the environment it's run from but `PATH`, and at home
-/// in `home`: so the `[terminal] shell` in your own `config.toml`, or
+/// in `home`: so the `[terminal] wrapper` in your own `config.toml`, or
 /// Rex's variables, can't reach a test that runs `space shell`.
 fn isolated_space(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_space"));
@@ -6002,7 +6002,7 @@ fn events_reports_restoring_at_login_before_auto_restore_starts() {
 }
 
 #[test]
-fn shell_runs_configured_shell_and_falls_back_when_missing() {
+fn shell_runs_configured_wrapper_and_falls_back_when_missing() {
     use std::os::unix::fs::PermissionsExt;
 
     let env = Env::new();
@@ -6034,8 +6034,8 @@ fn shell_runs_configured_shell_and_falls_back_when_missing() {
         std::env::var("PATH").unwrap_or_default()
     );
 
-    // 1. `[terminal] shell = ["space", "demo", "shell"]` resolves `space-demo shell`.
-    env.write_config("[terminal]\nshell = [\"space\", \"demo\", \"shell\"]\n");
+    // 1. `[terminal] wrapper = ["space", "demo", "shell"]` resolves `space-demo shell`.
+    env.write_config("[terminal]\nwrapper = [\"space\", \"demo\", \"shell\"]\n");
     let out = env
         .command(&["shell"])
         .env("PATH", &path_with_companion)
@@ -6060,7 +6060,7 @@ fn shell_runs_configured_shell_and_falls_back_when_missing() {
     );
 
     // A missing companion in `["space", "<missing>", "shell"]` warns and falls back to `$SHELL`.
-    env.write_config("[terminal]\nshell = [\"space\", \"missing\", \"shell\"]\n");
+    env.write_config("[terminal]\nwrapper = [\"space\", \"missing\", \"shell\"]\n");
     let out = env
         .command(&["shell"])
         .env("PATH", &path_with_companion)
@@ -6075,20 +6075,9 @@ fn shell_runs_configured_shell_and_falls_back_when_missing() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // A bare string `"demo"` does NOT magically resolve `space-demo`.
-    env.write_config("[terminal]\nshell = \"demo\"\n");
-    let out = env
-        .command(&["shell"])
-        .env("PATH", &path_with_companion)
-        .env("SHELL", &fallback)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "FALLBACK\n");
-
-    // 2. Explicit argv `[terminal] shell = [...]` runs verbatim in place of `$SHELL`.
+    // 2. Any other `[terminal] wrapper = [...]` runs as given in place of `$SHELL`.
     env.write_config(&format!(
-        "[terminal]\nshell = [\"{}\", \"--flag\"]\n",
+        "[terminal]\nwrapper = [\"{}\", \"--flag\"]\n",
         custom.display()
     ));
     let out = env
@@ -6100,7 +6089,7 @@ fn shell_runs_configured_shell_and_falls_back_when_missing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "CUSTOM:s7:|--flag\n");
 
-    // With `--in-shell -- <cmd...>`, explicit argv gets `<command...> -- <argv...>` and never sees `SPACES_RUN`.
+    // With `--in-shell -- <cmd...>`, the wrapper gets `<wrapper...> -- <argv...>` and never sees `SPACES_RUN`.
     let out = env
         .command(&["shell", "--in-shell", "--", "claude", "--model", "opus"])
         .env("SHELL", &fallback)
@@ -6113,7 +6102,7 @@ fn shell_runs_configured_shell_and_falls_back_when_missing() {
         "CUSTOM:s7:|--flag|--|claude|--model|opus\n"
     );
 
-    // 3. Direct `space shell -- <cmd...>` (and internal `SPACES_RUN` without `--in-shell`) bypasses `[terminal] shell`.
+    // 3. Direct `space shell -- <cmd...>` (and internal `SPACES_RUN` without `--in-shell`) bypasses `[terminal] wrapper`.
     let out = env
         .command(&["shell", "--", "/bin/echo", "DIRECT"])
         .env("SHELL", &fallback)
@@ -6131,8 +6120,8 @@ fn shell_runs_configured_shell_and_falls_back_when_missing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "DIRECT_ENV\n");
 
-    // 4. Missing configured `[terminal] shell` warns and falls back to `$SHELL` instead of failing.
-    env.write_config("[terminal]\nshell = \"definitely-missing-companion-binary\"\n");
+    // 4. A missing `[terminal] wrapper` warns and falls back to `$SHELL` instead of failing.
+    env.write_config("[terminal]\nwrapper = [\"definitely-missing-companion-binary\"]\n");
     let out = env
         .command(&["shell"])
         .env("SHELL", &fallback)
