@@ -2,6 +2,7 @@
 //! block over a local Unix socket, SSH (`ssh://`), or TCP (`http://`/`ws://`/`tcp://`).
 
 use std::env;
+use std::error::Error as StdError;
 use std::process::ExitCode;
 
 use clap::Parser;
@@ -84,9 +85,19 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            // anyhow's alternate format prints the whole chain of causes.
-            eprintln!("rex-attach: {:#}", anyhow::Error::from(err));
+            eprintln!("rex-attach: {}", format_error_chain(&err));
             ExitCode::FAILURE
         }
     }
+}
+
+fn format_error_chain(err: &dyn StdError) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
 }

@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::io;
+use std::os::fd::AsFd;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rex_client::{
@@ -360,36 +361,18 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                     }
                 }
 
-                let ready = {
-                    let mut fds = vec![
-                        PollFd::new(&data_ws, PollFlags::IN),
-                        PollFd::new(&ctrl.ws, PollFlags::IN),
-                        PollFd::new(&hup, PollFlags::IN),
-                    ];
-                    let stdin_at = stdin_open.then(|| {
-                        fds.push(PollFd::new(&stdin, PollFlags::IN));
-                        fds.len() - 1
-                    });
-                    let winch_at = winch.as_ref().map(|w| {
-                        fds.push(PollFd::new(w, PollFlags::IN));
-                        fds.len() - 1
-                    });
-                    match event::poll(&mut fds, None) {
-                        Ok(_) => Ready {
-                            hup: fds[2].revents().contains(PollFlags::IN),
-                            stdin: stdin_at.is_some_and(|i| {
-                                fds[i]
-                                    .revents()
-                                    .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
-                            }),
-                            winch: winch_at
-                                .is_some_and(|i| fds[i].revents().contains(PollFlags::IN)),
-                        },
-                        Err(Errno::INTR) => continue,
-                        Err(_) => {
-                            outcome = Some(LoopOutcome::TransportDropped);
-                            break;
-                        }
+                let ready = match poll_inputs(
+                    &data_ws,
+                    &ctrl.ws,
+                    &hup,
+                    stdin_open.then_some(&stdin),
+                    winch.as_ref(),
+                ) {
+                    Ok(ready) => ready,
+                    Err(Errno::INTR) => continue,
+                    Err(_) => {
+                        outcome = Some(LoopOutcome::TransportDropped);
+                        break;
                     }
                 };
 
@@ -646,6 +629,54 @@ fn reconnect_loop(
     }
 }
 
+fn poll_inputs(
+    data_ws: &impl AsFd,
+    ctrl_ws: &impl AsFd,
+    hup: &HupPipe,
+    stdin: Option<&io::Stdin>,
+    winch: Option<&WinchPipe>,
+) -> std::result::Result<Ready, Errno> {
+    let d = PollFd::new(data_ws, PollFlags::IN);
+    let c = PollFd::new(ctrl_ws, PollFlags::IN);
+    let h = PollFd::new(hup, PollFlags::IN);
+    let (mut fds3, mut fds4, mut fds5);
+    let (fds, stdin_at, winch_at): (&mut [PollFd<'_>], Option<usize>, Option<usize>) =
+        match (stdin, winch) {
+            (Some(s), Some(w)) => {
+                fds5 = [
+                    d,
+                    c,
+                    h,
+                    PollFd::new(s, PollFlags::IN),
+                    PollFd::new(w, PollFlags::IN),
+                ];
+                (&mut fds5, Some(3), Some(4))
+            }
+            (Some(s), None) => {
+                fds4 = [d, c, h, PollFd::new(s, PollFlags::IN)];
+                (&mut fds4, Some(3), None)
+            }
+            (None, Some(w)) => {
+                fds4 = [d, c, h, PollFd::new(w, PollFlags::IN)];
+                (&mut fds4, None, Some(3))
+            }
+            (None, None) => {
+                fds3 = [d, c, h];
+                (&mut fds3, None, None)
+            }
+        };
+    event::poll(fds, None)?;
+    Ok(Ready {
+        hup: fds[2].revents().contains(PollFlags::IN),
+        stdin: stdin_at.is_some_and(|i| {
+            fds[i]
+                .revents()
+                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+        }),
+        winch: winch_at.is_some_and(|i| fds[i].revents().contains(PollFlags::IN)),
+    })
+}
+
 /// Waits up to `duration` before the next reconnect attempt. Returns `true` if
 /// the window closed (`HupPipe`), stdin reached EOF, or the user pressed
 /// `Ctrl+\` (when not `--close-on-hangup`).
@@ -656,22 +687,31 @@ fn wait_for_retry_or_exit(
     duration: Duration,
 ) -> bool {
     let stdin = io::stdin();
-    let mut fds = vec![PollFd::new(hup, PollFlags::IN)];
-    if is_tty {
-        fds.push(PollFd::new(&stdin, PollFlags::IN));
-    }
     let timeout = Timespec::try_from(duration).ok();
-    if !matches!(event::poll(&mut fds, timeout.as_ref()), Ok(1..)) {
-        return false;
-    }
-    if fds[0].revents().contains(PollFlags::IN) {
+    let (hup_ready, stdin_ready) = if is_tty {
+        let mut fds = [
+            PollFd::new(hup, PollFlags::IN),
+            PollFd::new(&stdin, PollFlags::IN),
+        ];
+        if !matches!(event::poll(&mut fds, timeout.as_ref()), Ok(1..)) {
+            return false;
+        }
+        (
+            fds[0].revents().contains(PollFlags::IN),
+            fds[1]
+                .revents()
+                .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR),
+        )
+    } else {
+        let mut fds = [PollFd::new(hup, PollFlags::IN)];
+        if !matches!(event::poll(&mut fds, timeout.as_ref()), Ok(1..)) {
+            return false;
+        }
+        (fds[0].revents().contains(PollFlags::IN), false)
+    };
+    if hup_ready {
         return true;
     }
-    let stdin_ready = fds.get(1).is_some_and(|fd| {
-        fd.revents()
-            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
-    });
-    drop(fds);
     if stdin_ready {
         let mut buf = [0u8; 64];
         let Ok(n @ 1..) = rustix::io::read(&stdin, &mut buf[..]) else {
