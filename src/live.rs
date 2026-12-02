@@ -364,6 +364,15 @@ fn space_ids<A, B>(
         .collect()
 }
 
+/// Whether none of a space's workspaces is open, by what they're called, as
+/// `rows` tells a space that's empty.
+pub(crate) fn is_empty(workspaces: &[hypr::Workspace], space: &str) -> bool {
+    !workspaces
+        .iter()
+        .filter(|ws| !ws.name.starts_with("special:"))
+        .any(|ws| name::locate(ws.id, &ws.name).space() == space)
+}
+
 pub(crate) fn snapshot(hypr: &Hypr) -> Result<Snapshot> {
     let mut snapshot = Snapshot {
         border: hypr.option("general:border_size").unwrap_or(0),
@@ -721,12 +730,18 @@ pub(crate) fn rows(store: &mut Store, live: Option<&Live>, last: &Last) -> Vec<R
                 entry.order = state::now();
             }
         }
-        // A tab's name goes with its tab.
+        // A tab's name goes with its tab. A space but `home` with none open is
+        // empty, as it stays when its last window goes: it keeps the name of
+        // the tab you left it on, the one you go back to, and no other.
         for (id, entry) in store.spaces.iter_mut() {
-            let open = live.workspaces.get(id);
-            entry
-                .tabs
-                .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
+            match live.workspaces.get(id) {
+                Some(open) => entry.tabs.retain(|tab, _| open.contains(tab)),
+                None if id != HOME => match last.get(id) {
+                    Some(visit) => entry.tabs.retain(|tab, _| *tab == visit.key),
+                    None => entry.tabs.clear(),
+                },
+                None => entry.tabs.clear(),
+            }
         }
     }
     let mut ids: Vec<String> = store

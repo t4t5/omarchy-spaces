@@ -196,6 +196,7 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
         Ok((space.clone(), new_tab_in(&strip, taken)?))
     })?;
     let workspace = name::workspace_name(&space, key);
+    forget_kept_name(&hypr, &space, key)?;
     // `[new_tab]`: a command in place of the terminal. Nothing opens a window
     // until it does, so you go to the tab first, empty until then.
     let on_new = opens_with(
@@ -743,6 +744,7 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
         })?;
         (key, Some(name::workspace_name(&to, key)))
     };
+    forget_kept_name(&hypr, &to, to_key)?;
     if from.monitor != active.monitor {
         hypr.dispatch(&hypr::focus_monitor(&from.monitor))?;
     }
@@ -789,6 +791,20 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
         eprintln!("space: warning: {e:#}");
     }
     println!("Moved tab {slot} to '{label}'");
+    Ok(())
+}
+
+/// A tab that opens in an empty space doesn't take the name the space kept
+/// for the tab you left it on. Done before it opens, under the store's lock.
+fn forget_kept_name(hypr: &Hypr, space: &str, key: u8) -> Result<()> {
+    if space == HOME || !live::is_empty(&hypr.workspaces()?, space) {
+        return Ok(());
+    }
+    let mut store = Store::lock(&paths::state_dir())?;
+    if let Some(entry) = store.spaces.get_mut(space) {
+        entry.tabs.remove(&key);
+        store.save()?;
+    }
     Ok(())
 }
 
