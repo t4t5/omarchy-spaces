@@ -635,6 +635,8 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
   assert.equal(state.groups.length, 3)
   assert.equal(hasGroups(state.spaces, state.groups), true)
   assert.equal(hasGroups([{ id: "home", meta: {} }], []), false)
+  assert.equal(spaceGroup({ id: "home", meta: { group: "hal-1" } }), "")
+  assert.equal(hasGroups([{ id: "home", meta: { group: "hal-1" } }], []), false)
   assert.equal(spaceGroup(state.spaces[2]), "hal-1")
 
   // A group's menu: its valid reported items, run by index; none when it

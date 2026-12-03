@@ -133,7 +133,16 @@ pub fn shell(args: ShellArgs) -> Result<()> {
     let state_dir = windows_dir();
     attach::claim_block(&state_dir, &block_id, &server);
 
-    if created_session && let Some(ref sid) = space_id {
+    // Only link the created session to the current space when the space already
+    // belongs to this server's host (never hijack `home` or a local space into
+    // a remote host when someone runs an explicit `--server` shell there).
+    let space_belongs = space_info.as_ref().map_or(server.host.is_none(), |s| {
+        spaces::rex_host(s) == server.host.as_deref()
+    });
+    if created_session
+        && space_belongs
+        && let Some(ref sid) = space_id
+    {
         let _ = spaces::set_meta(sid, REX_SESSION_META_KEY, &session_id);
         if let Some(ref host) = server.host {
             let _ = spaces::set_meta(sid, REX_HOST_META_KEY, host);

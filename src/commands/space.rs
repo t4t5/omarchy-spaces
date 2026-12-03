@@ -432,6 +432,9 @@ pub fn meta_set(space: Option<String>, key: String, value: String, json: bool) -
     let hypr = Hypr::from_env()?;
     let (mut store, rows, seen) = live::lock_rows(Some(&hypr))?;
     let id = target_space(space, &rows, seen.as_ref())?;
+    if id == HOME && key == live::GROUP_META {
+        bail!("home can't be put in a group");
+    }
     let meta = &mut store.entry(&id).meta;
     if !meta.contains_key(&key) && meta.len() >= spaces::MAX_META_KEYS {
         bail!(

@@ -586,18 +586,12 @@ impl Reconciler {
     }
 
     /// Whether `space` belongs to this reconciler's host (by `rex.host` meta).
+    /// Local spaces (including `home`) belong to the local reconciler; remote
+    /// reconcilers only own spaces explicitly tagged for their host, so moving
+    /// a remote window into `home` or a local space keeps it as a guest rather
+    /// than hijacking the space's group.
     fn space_belongs_to_host(&self, space: &SpaceInfo) -> bool {
         spaces::rex_host(space) == self.host.as_deref()
-    }
-
-    /// Whether `space` is already owned by a *different* Rex server.
-    fn space_owned_by_other_host(&self, space: &SpaceInfo) -> bool {
-        match (self.host.as_deref(), spaces::rex_host(space)) {
-            (None, Some(_)) => true,
-            (Some(mine), Some(other)) => mine != other,
-            (Some(_), None) => spaces::rex_session(space).is_some(),
-            (None, None) => false,
-        }
     }
 
     /// The Spaces tabs (`(space_id, tab_id)`) showing blocks of Rex window
@@ -696,11 +690,11 @@ impl Reconciler {
     }
 
     fn space_rex_session(&self, space_id: &str) -> Option<&str> {
-        self.spaces
-            .get(space_id)
-            .filter(|s| self.space_belongs_to_host(s))
-            .and_then(spaces::rex_session)
-            .or_else(|| self.meta_pushed.get(space_id).map(String::as_str))
+        let space = self.spaces.get(space_id)?;
+        if !self.space_belongs_to_host(space) {
+            return None;
+        }
+        spaces::rex_session(space).or_else(|| self.meta_pushed.get(space_id).map(String::as_str))
     }
 
     /// Computes all actions ready to execute at `now`.
@@ -738,7 +732,7 @@ impl Reconciler {
             let Some(space) = self.spaces.get(&att.space_id) else {
                 continue;
             };
-            if self.space_owned_by_other_host(space) {
+            if !self.space_belongs_to_host(space) {
                 continue;
             }
             if self.space_rex_session(&att.space_id).is_none()
@@ -791,12 +785,10 @@ impl Reconciler {
         // 2. Outbound label sync (Spaces -> Rex), except for a space following
         //    a rename made in Rex (1b).
         for space in self.spaces.values() {
-            if space.label.is_empty() {
+            if space.label.is_empty() || !self.space_belongs_to_host(space) {
                 continue;
             }
-            let Some(session_id) = Some(space)
-                .filter(|s| spaces::rex_host(s) == self.host.as_deref())
-                .and_then(spaces::rex_session)
+            let Some(session_id) = spaces::rex_session(space)
                 .or_else(|| self.meta_pushed.get(&space.id).map(String::as_str))
             else {
                 continue;
@@ -945,7 +937,7 @@ impl Reconciler {
                 self.mismatch_since.remove(&block_id);
                 continue;
             };
-            if self.space_owned_by_other_host(dest_space) {
+            if !self.space_belongs_to_host(dest_space) {
                 self.mismatch_since.remove(&block_id);
                 continue;
             }
@@ -1201,6 +1193,10 @@ impl Reconciler {
         for (bid, rex) in &self.rex_blocks {
             if rex.session_id == session_id
                 && let Some(att) = self.attached.get(bid)
+                && self
+                    .spaces
+                    .get(&att.space_id)
+                    .is_some_and(|s| self.space_belongs_to_host(s))
             {
                 return Some(att.space_id.clone());
             }
@@ -1944,7 +1940,13 @@ fn execute_action(
             let attach = restore_argv(&block.block_id, target.restore.as_ref());
             match spaces::open_terminal(None, Some(&beside_window), true, &attach) {
                 Ok(_) => {
-                    reconciler.note_adopted(&block.session_id, &space_id);
+                    if reconciler
+                        .spaces
+                        .get(&space_id)
+                        .is_some_and(|s| reconciler.space_belongs_to_host(s))
+                    {
+                        reconciler.note_adopted(&block.session_id, &space_id);
+                    }
                     true
                 }
                 Err(err) => {
@@ -3651,5 +3653,72 @@ mod tests {
         // Closing the local space s1 destroys nothing on remote.
         remote.on_space_event(SpaceEvent::SpaceRemoved { id: "s1".into() }, after_grace);
         assert!(remote.ending.is_empty());
+    }
+
+    #[test]
+    fn moving_remote_window_into_home_or_unlinked_local_space_keeps_it_as_a_guest() {
+        let t0 = Instant::now();
+        let after_settle = t0 + MOVE_SETTLE + Duration::from_millis(50);
+        let live = HashSet::new();
+
+        let home = space_with("home", "home", None, &[("0x1", "hal-1:block:b1")]);
+        let local_browser = space_with("s1", "browser", None, &[("0x2", "hal-1:block:b2")]);
+        let mut remote_source = space_with("s2", "api", Some("session:s1"), &[]);
+        remote_source
+            .meta
+            .insert(REX_HOST_META_KEY.into(), json!("hal-1"));
+        let mut remote_dest = space_with(
+            "s3",
+            "worker",
+            Some("session:s3"),
+            &[("0x3", "hal-1:block:b3")],
+        );
+        remote_dest
+            .meta
+            .insert(REX_HOST_META_KEY.into(), json!("hal-1"));
+
+        let mut remote = Reconciler::new_for_host(
+            Some("hal-1".into()),
+            true,
+            true,
+            true,
+            Duration::from_millis(100),
+            REMOTE_NEW_BLOCK_GRACE,
+        );
+        remote.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![home, local_browser, remote_source, remote_dest],
+            },
+            t0,
+        );
+        // b1 and b2 sit as guests in `home` and unlinked `s1`; b3 moved from
+        // session:s1 into another hal-1 space `s3` (session:s3).
+        remote.on_rex_event(
+            RexEvent::Up(rex_block("block:b1", "session:s1", Some("w1"), Some("api"))),
+            t0,
+        );
+        remote.on_rex_event(
+            RexEvent::Up(rex_block("block:b2", "session:s2", Some("w2"), Some("web"))),
+            t0,
+        );
+        remote.on_rex_event(
+            RexEvent::Up(rex_block("block:b3", "session:s1", Some("w3"), Some("api"))),
+            t0,
+        );
+        remote.on_rex_event(RexEvent::Ready, t0);
+
+        // First plan arms mismatch_since for b3 only; never links or transfers
+        // into `home` or unlinked local `s1`.
+        assert!(remote.plan(t0, &live, true).is_empty());
+        assert_eq!(
+            remote.plan(after_settle, &live, true),
+            vec![Action::TransferBlock {
+                block_id: "block:b3".into(),
+                dest_space_id: "s3".into(),
+                dest_session_id: Some("session:s3".into()),
+                dest_label: "worker".into(),
+            }]
+        );
     }
 }

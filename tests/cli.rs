@@ -4854,6 +4854,10 @@ fn meta_round_trips_through_ls_and_restore() {
         env.fails(&["meta", "get", "-s", "s1", "missing"])
             .contains("no metadata key")
     );
+    assert!(
+        env.fails(&["meta", "set", "-s", "home", "group", "hal-1"])
+            .contains("home can't be put in a group")
+    );
 
     // Write a session containing meta via a simulated previous session,
     // clear live state, and verify `space restore` brings it back.

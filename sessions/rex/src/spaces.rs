@@ -24,6 +24,9 @@ pub fn rex_session(space: &SpaceInfo) -> Option<&str> {
 }
 
 pub fn rex_host(space: &SpaceInfo) -> Option<&str> {
+    if space.id == "home" {
+        return None;
+    }
     space.meta_str(REX_HOST_META_KEY)
 }
 

@@ -1213,8 +1213,10 @@ const LOCAL_GROUP_ICON = "\u{f0379}" // nf-md-monitor
 const REMOTE_GROUP_ICON = "\u{f048b}" // nf-md-server_outline
 
 // The group id a space belongs to (`meta.group`), or "" for local spaces.
+// `home` always stays on this computer.
 export function spaceGroup(row) {
-  const value = row && row.meta && typeof row.meta.group === "string" ? row.meta.group.trim() : ""
+  if (!row || row.id === "home") return ""
+  const value = row.meta && typeof row.meta.group === "string" ? row.meta.group.trim() : ""
   return value
 }
 
