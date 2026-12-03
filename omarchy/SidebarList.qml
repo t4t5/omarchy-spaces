@@ -264,6 +264,20 @@ Item {
     color: held ? root.selectedBackground : lit ? root.hoverBackground : "transparent"
   }
 
+  // A row-wide button's box: a control's box around its icon on the rail,
+  // growing to the row's highlight as the sidebar expands, filled only under
+  // the pointer (`lit`).
+  component ButtonBox: Rectangle {
+    property bool lit: false
+    readonly property real inset: (root.slot - root.sidebar.controlSize) / 2
+    x: Math.round(inset * (1 - root.expansion))
+    y: Math.round((parent.height - height) / 2)
+    width: root.sidebar.controlSize + (Math.min(parent.width, root.highlightWidth) - root.sidebar.controlSize) * root.expansion
+    height: root.sidebar.controlSize + (root.slot - root.sidebar.controlSize) * root.expansion
+    radius: root.sidebar.badgeRadius
+    color: lit ? root.hoverBackground : "transparent"
+  }
+
   // A row's highlight, ending just short of the cut: lighter under the
   // pointer (`lit`), steady for the space you're in (`held`) once the
   // sidebar expands, where the badge alone marks it on the rail.
@@ -583,7 +597,7 @@ Item {
             visible: entryItem.isEmpty
             anchors.fill: parent
 
-            ControlBox {
+            ButtonBox {
               lit: emptyMouse.containsMouse
             }
 
