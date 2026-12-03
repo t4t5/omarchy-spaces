@@ -143,7 +143,6 @@ fn deserialize_hosts<'de, D: Deserializer<'de>>(
 pub struct RexConfig {
     #[serde(
         default,
-        alias = "remotes",
         deserialize_with = "deserialize_hosts",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
@@ -345,11 +344,6 @@ close_on_missing = false
         let saved = dir.path().join("saved.toml");
         cfg.save_to(&saved).unwrap();
         assert_eq!(RexConfig::load_from(&saved).unwrap(), cfg);
-
-        // Legacy `[remotes]` table alias still loads cleanly.
-        let legacy = dir.path().join("legacy.toml");
-        fs::write(&legacy, "[remotes]\nbox1 = \"ssh://hal-1\"\n").unwrap();
-        assert_eq!(RexConfig::load_from(&legacy).unwrap().hosts.len(), 1);
     }
 
     #[test]

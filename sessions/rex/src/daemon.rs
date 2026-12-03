@@ -1380,7 +1380,7 @@ fn spawn_rex_watcher(
         while !stop.load(Ordering::Relaxed) {
             let res = rex::watch_sessions(&endpoint, &mut |ev| {
                 if stop.load(Ordering::Relaxed) {
-                    return Err(anyhow::anyhow!("remote removed"));
+                    return Err(anyhow::anyhow!("host removed"));
                 }
                 backoff = RECONNECT_MIN;
                 tx.send(DaemonMsg::Rex {
@@ -1486,8 +1486,8 @@ fn config_stamp(path: &Path) -> Option<(SystemTime, u64)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sync_remotes(
-    remotes: &mut BTreeMap<String, ServerWorker>,
+fn sync_hosts(
+    host_workers: &mut BTreeMap<String, ServerWorker>,
     next_gen: &mut u64,
     tx: &mpsc::Sender<DaemonMsg>,
     opts: &DaemonOptions,
@@ -1499,13 +1499,13 @@ fn sync_remotes(
     now: Instant,
 ) {
     // Remove deleted hosts.
-    let removed: Vec<String> = remotes
+    let removed: Vec<String> = host_workers
         .keys()
         .filter(|name| !cfg.hosts.contains_key(*name))
         .cloned()
         .collect();
     for name in removed {
-        if let Some(worker) = remotes.remove(&name) {
+        if let Some(worker) = host_workers.remove(&name) {
             worker.stop.store(true, Ordering::Relaxed);
         }
         remove_group_report(group_dir, &name);
@@ -1520,7 +1520,7 @@ fn sync_remotes(
                 continue;
             }
         };
-        let needs_restart = match remotes.get(name) {
+        let needs_restart = match host_workers.get(name) {
             None => true,
             Some(existing) => {
                 existing.target.endpoint != endpoint
@@ -1531,7 +1531,7 @@ fn sync_remotes(
             }
         };
         if !needs_restart {
-            if let Some(worker) = remotes.get_mut(name)
+            if let Some(worker) = host_workers.get_mut(name)
                 && worker.host_cfg.as_ref() != Some(hcfg)
             {
                 worker.host_cfg = Some(hcfg.clone());
@@ -1540,7 +1540,7 @@ fn sync_remotes(
             continue;
         }
 
-        if let Some(old) = remotes.remove(name) {
+        if let Some(old) = host_workers.remove(name) {
             old.stop.store(true, Ordering::Relaxed);
         }
         *next_gen += 1;
@@ -1580,7 +1580,7 @@ fn sync_remotes(
             stop,
         };
         publish_remote_group(group_dir, name, &worker, daemon_pid, daemon_started);
-        remotes.insert(name.clone(), worker);
+        host_workers.insert(name.clone(), worker);
     }
 }
 
@@ -1667,11 +1667,11 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     };
 
     let mut spaces_cache = SpacesCache::default();
-    let mut remotes: BTreeMap<String, ServerWorker> = BTreeMap::new();
+    let mut host_workers: BTreeMap<String, ServerWorker> = BTreeMap::new();
     let mut cfg_seen = config_stamp(&cfg_path);
     let initial_cfg = RexConfig::load_or_default();
-    sync_remotes(
-        &mut remotes,
+    sync_hosts(
+        &mut host_workers,
         &mut next_gen,
         &tx,
         &opts,
@@ -1686,7 +1686,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     loop {
         let now = Instant::now();
         let next_deadline = std::iter::once(&local)
-            .chain(remotes.values())
+            .chain(host_workers.values())
             .flat_map(|w| {
                 [
                     w.reconciler.next_deadline(now),
@@ -1704,7 +1704,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
             Ok(msg) => {
                 if apply_msg(
                     &mut local,
-                    &mut remotes,
+                    &mut host_workers,
                     &mut spaces_cache,
                     &group_dir,
                     daemon_pid,
@@ -1717,7 +1717,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
                 while let Ok(more) = rx.try_recv() {
                     if apply_msg(
                         &mut local,
-                        &mut remotes,
+                        &mut host_workers,
                         &mut spaces_cache,
                         &group_dir,
                         daemon_pid,
@@ -1737,7 +1737,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
             let now = Instant::now();
             local.stop.store(true, Ordering::Relaxed);
             local.closer.rollback_recent(now, opts.close_grace);
-            for (name, worker) in &mut remotes {
+            for (name, worker) in &mut host_workers {
                 worker.stop.store(true, Ordering::Relaxed);
                 worker.closer.rollback_recent(now, opts.close_grace);
                 remove_group_report(&group_dir, name);
@@ -1752,8 +1752,8 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         if stamp_now != cfg_seen {
             cfg_seen = stamp_now;
             if let Ok(cfg) = RexConfig::load_from(&cfg_path) {
-                sync_remotes(
-                    &mut remotes,
+                sync_hosts(
+                    &mut host_workers,
                     &mut next_gen,
                     &tx,
                     &opts,
@@ -1769,7 +1769,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
 
         // Reconcile local and each remote worker.
         let mut all_workers: Vec<&mut ServerWorker> = std::iter::once(&mut local)
-            .chain(remotes.values_mut())
+            .chain(host_workers.values_mut())
             .collect();
         let all_live_reports = list_live_reports(&reports_dir);
 
@@ -1830,7 +1830,7 @@ fn live_rex_reports_for_host(reports: &[WindowReport], host: Option<&str>) -> Ha
 #[allow(clippy::too_many_arguments)]
 fn apply_msg(
     local: &mut ServerWorker,
-    remotes: &mut BTreeMap<String, ServerWorker>,
+    host_workers: &mut BTreeMap<String, ServerWorker>,
     spaces_cache: &mut SpacesCache,
     group_dir: &Path,
     daemon_pid: u32,
@@ -1842,7 +1842,7 @@ fn apply_msg(
         DaemonMsg::Space(ev) => {
             spaces_cache.apply(&ev);
             local.reconciler.on_space_event(ev.clone(), now);
-            for worker in remotes.values_mut() {
+            for worker in host_workers.values_mut() {
                 worker.reconciler.on_space_event(ev.clone(), now);
             }
         }
@@ -1854,7 +1854,7 @@ fn apply_msg(
             let is_ready = matches!(event, RexEvent::Ready);
             let worker = match host.as_deref() {
                 None => Some(local),
-                Some(name) => remotes.get_mut(name),
+                Some(name) => host_workers.get_mut(name),
             };
             if let Some(worker) = worker.filter(|w| w.generation == generation) {
                 worker.reconciler.on_rex_event(event, now);
@@ -1870,7 +1870,7 @@ fn apply_msg(
         DaemonMsg::RexDisconnected { host, generation } => {
             let worker = match host.as_deref() {
                 None => Some(local),
-                Some(name) => remotes.get_mut(name),
+                Some(name) => host_workers.get_mut(name),
             };
             if let Some(worker) = worker.filter(|w| w.generation == generation) {
                 worker.reconciler.on_rex_disconnected();
