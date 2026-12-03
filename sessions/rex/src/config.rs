@@ -46,9 +46,9 @@ impl ServerTarget {
     }
 }
 
-/// Configuration for one remote Rex server in `rex.toml`.
+/// Configuration for one remote Rex host in `rex.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RemoteConfig {
+pub struct HostConfig {
     pub endpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -60,9 +60,9 @@ pub struct RemoteConfig {
     pub close_on_missing: Option<bool>,
 }
 
-impl RemoteConfig {
+impl HostConfig {
     pub fn parsed_endpoint(&self) -> Result<Endpoint> {
-        parse_remote_endpoint(&self.endpoint)
+        parse_host_endpoint(&self.endpoint)
     }
 
     pub fn display_label<'a>(&'a self, name: &'a str) -> &'a str {
@@ -90,7 +90,7 @@ impl RemoteConfig {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum RemoteEntryWire {
+enum HostEntryWire {
     Short(String),
     Full {
         endpoint: String,
@@ -105,27 +105,27 @@ enum RemoteEntryWire {
     },
 }
 
-fn deserialize_remotes<'de, D: Deserializer<'de>>(
+fn deserialize_hosts<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<BTreeMap<String, RemoteConfig>, D::Error> {
-    let raw = BTreeMap::<String, RemoteEntryWire>::deserialize(deserializer)?;
+) -> std::result::Result<BTreeMap<String, HostConfig>, D::Error> {
+    let raw = BTreeMap::<String, HostEntryWire>::deserialize(deserializer)?;
     let mut out = BTreeMap::new();
     for (name, entry) in raw {
         let cfg = match entry {
-            RemoteEntryWire::Short(endpoint) => RemoteConfig {
+            HostEntryWire::Short(endpoint) => HostConfig {
                 endpoint,
                 label: None,
                 icon: None,
                 adopt_new_spaces: None,
                 close_on_missing: None,
             },
-            RemoteEntryWire::Full {
+            HostEntryWire::Full {
                 endpoint,
                 label,
                 icon,
                 adopt_new_spaces,
                 close_on_missing,
-            } => RemoteConfig {
+            } => HostConfig {
                 endpoint,
                 label,
                 icon,
@@ -143,10 +143,11 @@ fn deserialize_remotes<'de, D: Deserializer<'de>>(
 pub struct RexConfig {
     #[serde(
         default,
-        deserialize_with = "deserialize_remotes",
+        alias = "remotes",
+        deserialize_with = "deserialize_hosts",
         skip_serializing_if = "BTreeMap::is_empty"
     )]
-    pub remotes: BTreeMap<String, RemoteConfig>,
+    pub hosts: BTreeMap<String, HostConfig>,
 }
 
 /// Path to `rex.toml` (`$SPACE_REX_CONFIG`, or `$XDG_CONFIG_HOME/omarchy-spaces/rex.toml`).
@@ -200,14 +201,14 @@ impl RexConfig {
         Ok(())
     }
 
-    /// Resolves a named remote from `rex.toml`.
-    pub fn remote_target(&self, name: &str) -> Result<Option<ServerTarget>> {
-        let Some(cfg) = self.remotes.get(name) else {
+    /// Resolves a named host from `rex.toml`.
+    pub fn host_target(&self, name: &str) -> Result<Option<ServerTarget>> {
+        let Some(cfg) = self.hosts.get(name) else {
             return Ok(None);
         };
         let endpoint = cfg
             .parsed_endpoint()
-            .with_context(|| format!("invalid endpoint for remote '{name}'"))?;
+            .with_context(|| format!("invalid endpoint for host '{name}'"))?;
         Ok(Some(ServerTarget {
             host: Some(name.to_string()),
             endpoint,
@@ -216,19 +217,19 @@ impl RexConfig {
     }
 }
 
-/// Validates a remote name (used in `rex.toml`, `meta.group`, and token prefixes).
-pub fn validate_remote_name(name: &str) -> Result<()> {
+/// Validates a host name (used in `rex.toml`, `meta.group`, and token prefixes).
+pub fn validate_host_name(name: &str) -> Result<()> {
     if !valid_group_id(name) || name.eq_ignore_ascii_case("local") {
         bail!(
-            "invalid remote name '{name}': use 1-64 ASCII letters, digits, '-', '_', or '.' (not 'local')"
+            "invalid host name '{name}': use 1-64 ASCII letters, digits, '-', '_', or '.' (not 'local')"
         );
     }
     Ok(())
 }
 
-/// Parses a remote endpoint string; bare hostnames like `hal-1` or
+/// Parses a host endpoint string; bare hostnames like `hal-1` or
 /// `user@hal-1:2222` are treated as `ssh://...`.
-pub fn parse_remote_endpoint(raw: &str) -> Result<Endpoint> {
+pub fn parse_host_endpoint(raw: &str) -> Result<Endpoint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         bail!("empty Rex endpoint");
@@ -248,10 +249,10 @@ pub fn resolve_target(
     default_socket: PathBuf,
 ) -> Result<ServerTarget> {
     if let Some(raw) = server.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(target) = config.remote_target(raw)? {
+        if let Some(target) = config.host_target(raw)? {
             return Ok(target);
         }
-        let endpoint = parse_remote_endpoint(raw)?;
+        let endpoint = parse_host_endpoint(raw)?;
         let host = endpoint_host_name(&endpoint);
         return Ok(ServerTarget {
             host,
@@ -306,16 +307,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_short_and_full_remotes_and_round_trips() {
+    fn parses_short_and_full_hosts_and_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rex.toml");
         fs::write(
             &path,
             r#"
-[remotes]
+[hosts]
 box1 = "ssh://hal-1"
 
-[remotes.box2]
+[hosts.box2]
 endpoint = "user@vps.example:2222"
 label = "Prod VPS"
 adopt_new_spaces = false
@@ -325,15 +326,15 @@ close_on_missing = false
         .unwrap();
 
         let cfg = RexConfig::load_from(&path).unwrap();
-        assert_eq!(cfg.remotes.len(), 2);
-        assert_eq!(cfg.remotes["box1"].endpoint, "ssh://hal-1");
-        assert!(cfg.remotes["box1"].adopt_new_spaces());
-        assert!(cfg.remotes["box1"].close_on_missing());
-        assert_eq!(cfg.remotes["box2"].display_label("box2"), "Prod VPS");
-        assert!(!cfg.remotes["box2"].adopt_new_spaces());
-        assert!(!cfg.remotes["box2"].close_on_missing());
+        assert_eq!(cfg.hosts.len(), 2);
+        assert_eq!(cfg.hosts["box1"].endpoint, "ssh://hal-1");
+        assert!(cfg.hosts["box1"].adopt_new_spaces());
+        assert!(cfg.hosts["box1"].close_on_missing());
+        assert_eq!(cfg.hosts["box2"].display_label("box2"), "Prod VPS");
+        assert!(!cfg.hosts["box2"].adopt_new_spaces());
+        assert!(!cfg.hosts["box2"].close_on_missing());
         assert_eq!(
-            cfg.remotes["box2"].parsed_endpoint().unwrap(),
+            cfg.hosts["box2"].parsed_endpoint().unwrap(),
             Endpoint::Ssh {
                 target: "user@vps.example".into(),
                 port: Some(2222),
@@ -344,6 +345,11 @@ close_on_missing = false
         let saved = dir.path().join("saved.toml");
         cfg.save_to(&saved).unwrap();
         assert_eq!(RexConfig::load_from(&saved).unwrap(), cfg);
+
+        // Legacy `[remotes]` table alias still loads cleanly.
+        let legacy = dir.path().join("legacy.toml");
+        fs::write(&legacy, "[remotes]\nbox1 = \"ssh://hal-1\"\n").unwrap();
+        assert_eq!(RexConfig::load_from(&legacy).unwrap().hosts.len(), 1);
     }
 
     #[test]
@@ -361,12 +367,13 @@ close_on_missing = false
     }
 
     #[test]
-    fn validates_remote_names() {
-        assert!(validate_remote_name("hal-1").is_ok());
-        assert!(validate_remote_name("prod_01.ts").is_ok());
-        assert!(validate_remote_name("local").is_err());
-        assert!(validate_remote_name("a:b").is_err());
-        assert!(validate_remote_name("../x").is_err());
-        assert!(validate_remote_name("").is_err());
+    fn validates_host_names() {
+        assert!(validate_host_name("hal-1").is_ok());
+        assert!(validate_host_name("prod_01.ts").is_ok());
+        assert!(validate_host_name("local").is_err());
+        assert!(validate_host_name("__local__").is_err());
+        assert!(validate_host_name("a:b").is_err());
+        assert!(validate_host_name("../x").is_err());
+        assert!(validate_host_name("").is_err());
     }
 }

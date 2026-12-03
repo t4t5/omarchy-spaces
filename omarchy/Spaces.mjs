@@ -74,32 +74,37 @@ export function parseState(text) {
   }
 }
 
-// The running providers that offer something: for now, adding a machine,
-// whose command needs at least a program.
+// The running providers that offer adding hosts, each needing at least a
+// program in `hosts.add`.
 function parseProviders(list) {
   if (!Array.isArray(list)) return []
   return list
-    .filter((p) => p && typeof p.id === "string" && p.id !== "" && Array.isArray(p.add_machine))
+    .filter((p) => p && typeof p.id === "string" && p.id !== "" && p.hosts && typeof p.hosts === "object" && Array.isArray(p.hosts.add))
     .map((p) => ({
       id: p.id,
       label: typeof p.label === "string" && p.label ? p.label : p.id,
-      addMachine: p.add_machine.map(String).filter(Boolean),
+      hosts: {
+        add: p.hosts.add.map(String).filter(Boolean),
+        discover: Array.isArray(p.hosts.discover) ? p.hosts.discover.map(String).filter(Boolean) : [],
+        sourceLabel: typeof p.hosts.source_label === "string" ? p.hosts.source_label : "",
+        emptyLabel: typeof p.hosts.empty_label === "string" ? p.hosts.empty_label : "",
+        inputLabel: typeof p.hosts.input_label === "string" ? p.hosts.input_label : "",
+        placeholder: typeof p.hosts.placeholder === "string" ? p.hosts.placeholder : "",
+        description: typeof p.hosts.description === "string" ? p.hosts.description : "",
+      },
     }))
-    .filter((p) => p.addMachine.length > 0)
+    .filter((p) => p.hosts.add.length > 0)
 }
 
-// The provider the sidebar's "Add a machine" dialog adds machines through:
-// the first that offers it, by id. `null` when none does, and the sidebar
-// then has no button for it.
-export function machineAdder(state) {
+// The running providers that offer adding hosts, in id order.
+export function hostProviders(state) {
   const providers = state && Array.isArray(state.providers) ? state.providers : []
-  return providers.find((p) => Array.isArray(p.addMachine) && p.addMachine.length > 0) || null
+  return providers.filter((p) => p && p.hosts && Array.isArray(p.hosts.add) && p.hosts.add.length > 0)
 }
 
-// The hosts `space ssh-hosts` printed, each with what to show beside its
-// name: who it logs in as, left out when that's you (`localUser`), where it
-// reaches, and a port other than 22.
-export function parseSshHosts(text, localUser) {
+// The candidate hosts printed by a provider's `hosts.discover` command:
+// `[{ name, target, detail }]`.
+export function parseDiscoveredHosts(text) {
   let list
   try {
     list = JSON.parse(String(text || ""))
@@ -109,20 +114,18 @@ export function parseSshHosts(text, localUser) {
   if (!Array.isArray(list)) return []
   return list
     .filter((h) => h && typeof h.name === "string" && h.name !== "")
-    .map((h) => {
-      const user = typeof h.user === "string" ? h.user : ""
-      const hostname = typeof h.hostname === "string" && h.hostname ? h.hostname : h.name
-      const port = typeof h.port === "number" && h.port !== 22 ? ":" + h.port : ""
-      const who = user && user !== localUser ? user + "@" : ""
-      return { name: h.name, detail: who + hostname + port }
-    })
+    .map((h) => ({
+      name: h.name,
+      target: typeof h.target === "string" && h.target ? h.target : h.name,
+      detail: typeof h.detail === "string" ? h.detail : "",
+    }))
 }
 
-// The name a machine typed as ssh reaches it (`user@host:2222`,
-// `ssh://user@host:2222/socket`) is added under: its host, as the sidebar
-// shows it. "" when there's none to be had.
-export function machineName(target) {
-  let rest = String(target || "").trim().replace(/^ssh:\/\//, "")
+// The name a typed host target (`user@host:2222`, `ssh://user@host:2222/sock`,
+// `https://box.ts.net`) is added under: its host part, as the sidebar shows
+// it. "" when there's none to be had.
+export function hostName(target) {
+  let rest = String(target || "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
   rest = rest.split("/")[0]
   rest = rest.slice(rest.lastIndexOf("@") + 1)
   // An IPv6 address in brackets keeps its colons.

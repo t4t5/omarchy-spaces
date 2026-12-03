@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
-use space_session::{GroupAction, GroupReport, ProviderReport};
+use space_session::{GroupAction, GroupReport, ProviderHosts, ProviderReport};
 
 use crate::live::{Live, Row, Screen, Snapshot, TerminalRow};
 use crate::name;
@@ -47,8 +47,9 @@ pub(crate) struct State<'a> {
 struct Provider<'a> {
     id: &'a str,
     label: &'a str,
-    /// Adds a machine, given its name and ssh target.
-    add_machine: &'a [String],
+    /// Host discovery and add commands offered in the sidebar's "Add a host"
+    /// dialog.
+    hosts: &'a ProviderHosts,
 }
 
 /// A sidebar group (such as a remote machine) reported by a session provider.
@@ -169,13 +170,11 @@ pub(crate) fn state<'a>(
         providers: providers
             .iter()
             .filter_map(|report| {
+                let hosts = report.hosts.as_ref().filter(|h| !h.add.is_empty())?;
                 Some(Provider {
                     id: &report.id,
                     label: report.display_label(),
-                    add_machine: report
-                        .add_machine
-                        .as_deref()
-                        .filter(|argv| !argv.is_empty())?,
+                    hosts,
                 })
             })
             .collect(),

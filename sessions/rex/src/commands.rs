@@ -1,4 +1,4 @@
-//! User-facing `space-rex` commands: `shell`, `new`, `ls`, and `remote`.
+//! User-facing `space-rex` commands: `shell`, `new`, `ls`, and `host`.
 //!
 //! `shell` runs in place of `$SHELL` inside a terminal Spaces opened (via
 //! `config.toml`'s `[terminal] wrapper = ["space", "rex", "shell"]`), so every
@@ -25,8 +25,8 @@ use space_session::{
 
 use crate::attach::{self, AttachOptions, restore_argv};
 use crate::config::{
-    RemoteConfig, RexConfig, ServerTarget, config_path, parse_remote_endpoint, resolve_target,
-    split_block_token, validate_remote_name,
+    HostConfig, RexConfig, ServerTarget, config_path, parse_host_endpoint, resolve_target,
+    split_block_token, validate_host_name,
 };
 use crate::rex::chosen_window_label;
 use crate::spaces::{
@@ -78,9 +78,9 @@ pub fn shell(args: ShellArgs) -> Result<()> {
             args.default_socket,
         )?
     } else if let Some(host) = space_host {
-        match config.remote_target(host)? {
+        match config.host_target(host)? {
             Some(target) => target,
-            None => bail!("space belongs to remote '{host}', which is not configured in rex.toml"),
+            None => bail!("space belongs to host '{host}', which is not configured in rex.toml"),
         }
     } else {
         ServerTarget::local(args.default_socket, None)
@@ -329,15 +329,15 @@ pub fn ls(
     if let Some(target) = explicit_target {
         return ls_single(&target, json_output);
     }
-    if config.remotes.is_empty() {
+    if config.hosts.is_empty() {
         let local = ServerTarget::local(default_socket.to_path_buf(), None);
         return ls_single(&local, json_output);
     }
 
     let mut targets: Vec<ServerTarget> =
         vec![ServerTarget::local(default_socket.to_path_buf(), None)];
-    for name in config.remotes.keys() {
-        if let Ok(Some(target)) = config.remote_target(name) {
+    for name in config.hosts.keys() {
+        if let Ok(Some(target)) = config.host_target(name) {
             targets.push(target);
         }
     }
@@ -428,7 +428,7 @@ fn fetch_listed_sessions(target: &ServerTarget) -> Result<Vec<ListedSession>> {
         .collect())
 }
 
-pub struct RemoteAddArgs {
+pub struct HostAddArgs {
     pub name: String,
     pub endpoint: String,
     pub check: bool,
@@ -438,17 +438,17 @@ pub struct RemoteAddArgs {
     pub no_close: bool,
 }
 
-pub fn remote_add(args: RemoteAddArgs) -> Result<()> {
-    validate_remote_name(&args.name)?;
-    let parsed = parse_remote_endpoint(&args.endpoint)?;
+pub fn host_add(args: HostAddArgs) -> Result<()> {
+    validate_host_name(&args.name)?;
+    let parsed = parse_host_endpoint(&args.endpoint)?;
     if args.check {
-        check_remote(&args.name, &parsed)?;
+        check_host(&args.name, &parsed)?;
     }
     let path = config_path();
     let mut cfg = RexConfig::load_from(&path)?;
-    cfg.remotes.insert(
+    cfg.hosts.insert(
         args.name.clone(),
-        RemoteConfig {
+        HostConfig {
             endpoint: parsed.address(),
             label: args.label,
             icon: args.icon,
@@ -457,11 +457,19 @@ pub fn remote_add(args: RemoteAddArgs) -> Result<()> {
         },
     );
     cfg.save_to(&path)?;
-    println!("Added remote '{}' ({})", args.name, parsed.address());
+    println!("Added host '{}' ({})", args.name, parsed.address());
     Ok(())
 }
 
-/// How long `remote add --check` waits for the machine and its Rex server.
+/// Prints hosts discovered from `~/.ssh/config` as JSON for the sidebar's
+/// "Add a host" dialog.
+pub fn host_discover() -> Result<()> {
+    let hosts = space_session::ssh_hosts::discover_ssh_hosts();
+    println!("{}", serde_json::to_string(&hosts)?);
+    Ok(())
+}
+
+/// How long `host add --check` waits for the host and its Rex server.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Exits 3 on the remote host when Rex isn't installed where the daemon looks
@@ -471,8 +479,8 @@ const REX_INSTALLED_CHECK: &str =
 
 /// Fails, saying what to do in a terminal, unless the daemon could reach Rex
 /// on `endpoint` as it does, without asking anyone anything: for the sidebar's
-/// "Add a machine" dialog, which can't answer ssh's prompts.
-fn check_remote(name: &str, endpoint: &client::Endpoint) -> Result<()> {
+/// "Add a host" dialog, which can't answer ssh's prompts.
+fn check_host(name: &str, endpoint: &client::Endpoint) -> Result<()> {
     if let client::Endpoint::Ssh { target, port, .. } = endpoint {
         let ssh = env::var("REX_SSH")
             .ok()
@@ -546,20 +554,20 @@ fn ssh_failure(name: &str, ssh_line: &str, stderr: &str) -> String {
     }
 }
 
-pub fn remote_rm(name: &str) -> Result<()> {
+pub fn host_rm(name: &str) -> Result<()> {
     let path = config_path();
     let mut cfg = RexConfig::load_from(&path)?;
-    if cfg.remotes.remove(name).is_none() {
-        bail!("no remote named '{name}' in {}", path.display());
+    if cfg.hosts.remove(name).is_none() {
+        bail!("no host named '{name}' in {}", path.display());
     }
     cfg.save_to(&path)?;
     remove_group_report(&groups_dir(), name);
-    println!("Removed remote '{name}'");
+    println!("Removed host '{name}'");
     Ok(())
 }
 
 #[derive(Debug, Serialize)]
-struct ListedRemote {
+struct ListedHost {
     name: String,
     label: String,
     endpoint: String,
@@ -571,25 +579,25 @@ struct ListedRemote {
     close_on_missing: bool,
 }
 
-pub fn remote_ls(json_output: bool) -> Result<()> {
+pub fn host_ls(json_output: bool) -> Result<()> {
     let cfg = RexConfig::load()?;
     let live: HashMap<String, _> = list_live_groups(&groups_dir(), false)
         .into_iter()
         .map(|g| (g.id.clone(), g))
         .collect();
-    let items: Vec<ListedRemote> = cfg
-        .remotes
+    let items: Vec<ListedHost> = cfg
+        .hosts
         .iter()
-        .map(|(name, rc)| {
+        .map(|(name, hc)| {
             let group = live.get(name);
-            ListedRemote {
+            ListedHost {
                 name: name.clone(),
-                label: rc.display_label(name).to_string(),
-                endpoint: rc.endpoint.clone(),
+                label: hc.display_label(name).to_string(),
+                endpoint: hc.endpoint.clone(),
                 online: group.and_then(|g| g.online),
                 status: group.and_then(|g| g.status.clone()),
-                adopt_new_spaces: rc.adopt_new_spaces(),
-                close_on_missing: rc.close_on_missing(),
+                adopt_new_spaces: hc.adopt_new_spaces(),
+                close_on_missing: hc.close_on_missing(),
             }
         })
         .collect();
@@ -600,7 +608,7 @@ pub fn remote_ls(json_output: bool) -> Result<()> {
         return Ok(());
     }
     if items.is_empty() {
-        writeln!(out, "No remote Rex servers configured")?;
+        writeln!(out, "No remote Rex hosts configured")?;
         return Ok(());
     }
     for item in items {

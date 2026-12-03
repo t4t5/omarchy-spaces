@@ -1228,9 +1228,9 @@ fn remote_cli_and_daemon_publish_group_and_adopt_remote_sessions() {
     let remote_sock = dir.path().join("remote.sock");
     let remote_listener = UnixListener::bind(&remote_sock).unwrap();
 
-    // 1. `space-rex remote add / ls / rm` round-trips cleanly.
+    // 1. `space-rex host add / ls / rm` round-trips cleanly.
     let add = Command::new(space_rex_bin())
-        .args(["remote", "add", "hal-1"])
+        .args(["host", "add", "hal-1"])
         .arg(&remote_sock)
         .args(["--label", "HAL-1"])
         .env("SPACE_REX_CONFIG", &cfg_path)
@@ -1244,7 +1244,7 @@ fn remote_cli_and_daemon_publish_group_and_adopt_remote_sessions() {
     );
 
     let ls = Command::new(space_rex_bin())
-        .args(["remote", "ls", "--json"])
+        .args(["host", "ls", "--json"])
         .env("SPACE_REX_CONFIG", &cfg_path)
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()
@@ -1342,6 +1342,7 @@ esac
 
     // Wait for the group file to report `online: true` and adoption to run.
     let group_file = dir.path().join("omarchy-spaces/groups/hal-1.json");
+    let provider_file = dir.path().join("omarchy-spaces/providers/rex.json");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_online = false;
     let mut saw_adopted = false;
@@ -1366,6 +1367,7 @@ esac
         thread::sleep(Duration::from_millis(50));
     }
     assert!(saw_online, "expected groups/hal-1.json with online: true");
+    assert!(provider_file.exists(), "expected providers/rex.json");
     assert!(
         saw_adopted,
         "expected remote block adopted with --server hal-1 and rex.host/group meta, log: {:?}",
@@ -1380,10 +1382,14 @@ esac
         !group_file.exists(),
         "daemon shutdown should remove group file"
     );
+    assert!(
+        !provider_file.exists(),
+        "daemon shutdown should remove provider file"
+    );
     server.join().unwrap();
 
     let rm = Command::new(space_rex_bin())
-        .args(["remote", "rm", "hal-1"])
+        .args(["host", "rm", "hal-1"])
         .env("SPACE_REX_CONFIG", &cfg_path)
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()

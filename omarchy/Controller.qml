@@ -260,22 +260,22 @@ Item {
     root.iconPreview = ""
   }
 
-  // Whether the "Add a machine" dialog (AddMachine.qml), from the button at
-  // the sidebar's foot, is open, and the provider it adds machines through,
+  // Whether the "Add a host" dialog (AddHost.qml), from the button at the
+  // sidebar's foot, is open, and the providers that offer adding hosts,
   // without which there's no dialog.
-  property bool addMachineOpen: false
-  readonly property var machineAdder: Spaces.machineAdder(root.now)
+  property bool addHostOpen: false
+  readonly property var hostProviders: Spaces.hostProviders(root.now)
 
-  function openAddMachine() {
+  function openAddHost() {
     root.closeMenu()
     root.closeIconPicker()
     root.endNaming(false)
     if (root.sidebar) root.sidebar.cancelSearch()
-    root.addMachineOpen = true
+    root.addHostOpen = true
   }
 
-  function closeAddMachine() {
-    root.addMachineOpen = false
+  function closeAddHost() {
+    root.addHostOpen = false
   }
 
   // Gives the space the icon picked in the picker.

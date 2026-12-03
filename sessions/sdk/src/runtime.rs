@@ -143,6 +143,7 @@ pub fn valid_group_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
         && !id.starts_with('.')
+        && id != "__local__"
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -531,10 +532,10 @@ mod tests {
             "hal-1".into(),
         ]);
         live.actions = vec![crate::protocol::GroupAction {
-            label: "Remove machine".into(),
+            label: "Remove host".into(),
             command: vec![
                 "/usr/bin/space-rex".into(),
-                "remote".into(),
+                "host".into(),
                 "rm".into(),
                 "hal-1".into(),
             ],
@@ -569,14 +570,29 @@ mod tests {
 
         let mut live = ProviderReport::new("rex");
         live.label = Some("Rex".into());
-        live.add_machine = Some(vec![
-            "/usr/bin/space-rex".into(),
-            "remote".into(),
-            "add".into(),
-        ]);
+        live.hosts = Some(crate::protocol::ProviderHosts {
+            add: vec![
+                "/usr/bin/space-rex".into(),
+                "host".into(),
+                "add".into(),
+                "--check".into(),
+            ],
+            discover: Some(vec![
+                "/usr/bin/space-rex".into(),
+                "host".into(),
+                "discover".into(),
+            ]),
+            source_label: Some("From your ssh config".into()),
+            empty_label: None,
+            input_label: None,
+            placeholder: Some("user@host".into()),
+            description: None,
+        });
         live.pid = Some(pid);
         live.started = process_started(pid);
         write_provider_report(dir.path(), &live).unwrap();
+
+        assert!(!valid_group_id("__local__"));
 
         let mut stale = ProviderReport::new("gone");
         stale.pid = Some(u32::MAX);

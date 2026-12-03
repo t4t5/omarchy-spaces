@@ -8,31 +8,43 @@ import qs.Commons as Commons
 import qs.Ui
 import "Spaces.mjs" as Spaces
 
-// The "Add a machine" dialog, from the button at the sidebar's foot. It lists
-// the hosts your ssh config names (`space ssh-hosts`), or takes one typed as
-// ssh reaches it, and adds each through the provider that offers adding
-// machines (`add_machine` in its `providers/<id>.json`), with its name and
-// ssh target appended. Spaces knows nothing of what that does: a host shows
-// as added once the command succeeds, or a sidebar group of its name is
+// The "Add a host" dialog, from the button at the sidebar's foot. It lists
+// candidate hosts from the chosen provider's `hosts.discover` command (if
+// offered) and takes one typed manually, adding each through the provider's
+// `hosts.add` command (`providers/<id>.json`), with its name and target
+// appended. Spaces knows nothing of SSH or any specific transport: a host
+// shows as added once the command succeeds or a sidebar group of its name is
 // there. The command can't prompt, so when it fails, its message says what
 // to do in a terminal instead, with a Copy button for the command it names.
 // It's a floating window rather than a layer above the windows, so whatever
-// its ssh asks you meanwhile, such as a password manager approving the key,
-// opens on top of it (`hypr/omarchy-spaces.lua` floats and centres it, by its
-// title). Escape closes it.
+// the provider brings up meanwhile, such as a password manager approving a
+// key, opens on top of it (`hypr/omarchy-spaces.lua` floats and centres it,
+// by its title). Escape closes it.
 FloatingWindow {
   id: root
 
   property var controller: null
 
-  readonly property var adder: controller ? controller.machineAdder : null
+  readonly property var providers: controller ? controller.hostProviders : []
+  property string selectedProviderId: ""
+  readonly property var provider: {
+    if (!providers || providers.length === 0) return null
+    if (selectedProviderId) {
+      var found = providers.find(function(p) { return p.id === selectedProviderId })
+      if (found) return found
+    }
+    return providers[0]
+  }
+  readonly property var hostSpec: provider ? provider.hosts : null
+  readonly property bool hasDiscover: !!hostSpec && hostSpec.discover.length > 0
   readonly property var groups: controller ? (controller.now.groups || []) : []
   property var hosts: []
   property bool hostsRead: false
-  // What adding each machine came to, by its name: `{ state: "adding" |
-  // "failed" | "added", message }`. Replaced whole, so bindings see a change.
+  // What adding each host came to, by `<providerId>:<name>`: `{ state:
+  // "adding" | "failed" | "added", message }`. Replaced whole, so bindings
+  // see a change.
   property var progress: ({})
-  readonly property string typedName: Spaces.machineName(field.text)
+  readonly property string typedName: Spaces.hostName(field.text)
 
   readonly property color foreground: Commons.Color.popups.text
   readonly property color accent: Commons.Color.accent
@@ -41,7 +53,7 @@ FloatingWindow {
   readonly property int pad: Style.spacing.popupPadding + Style.spacing.lg
   readonly property real screenHeight: root.screen ? root.screen.height : 900
 
-  title: "Add a machine"
+  title: "Add a host"
   color: Commons.Color.popups.background
   // Fixed once Hyprland maps it, which doesn't follow a window asking to
   // grow, so it starts as tall as the list may need.
@@ -51,53 +63,98 @@ FloatingWindow {
   // Shown while the controller says so. Closed from Hyprland (Super+W), it
   // tells the controller, rather than being bound to it, which would then
   // stop it showing again.
-  readonly property bool wanted: !!adder && !!controller && controller.addMachineOpen
+  readonly property bool wanted: !!provider && !!controller && controller.addHostOpen
   onWantedChanged: root.visible = root.wanted
   visible: false
 
   onVisibleChanged: {
     if (!visible) {
-      if (root.wanted) root.controller.closeAddMachine()
+      if (root.wanted) root.controller.closeAddHost()
       return
     }
     field.text = ""
-    root.hostsRead = false
-    // Failures are for the time they happened; what's added stays added.
+    // Keep only in-flight adds; live `groups` is the source of truth for
+    // what's currently added, so removed hosts can be added again cleanly.
     var kept = {}
-    for (var name in root.progress) if (root.progress[name].state !== "failed") kept[name] = root.progress[name]
+    for (var key in root.progress) if (root.progress[key].state === "adding") kept[key] = root.progress[key]
     root.progress = kept
-    hostsProc.running = true
+    root.refreshHosts()
     Qt.callLater(function() { field.forceActiveFocus() })
   }
 
+  onGroupsChanged: {
+    // Once a sidebar group reports the host, let `groups` be the sole source
+    // of truth so removing it later immediately flips it back to "Add".
+    var next = null
+    for (var key in root.progress) {
+      if (root.progress[key].state !== "added") continue
+      var name = key.slice(key.indexOf(":") + 1)
+      if (root.groups.some(function(g) { return g.id === name })) {
+        if (!next) next = Object.assign({}, root.progress)
+        delete next[key]
+      }
+    }
+    if (next) root.progress = next
+  }
+
+  function progressKey(name) {
+    return (root.provider ? root.provider.id : "") + ":" + name
+  }
+
+  function entryFor(name) {
+    return name ? (root.progress[root.progressKey(name)] || null) : null
+  }
+
+  function selectProvider(id) {
+    if (root.selectedProviderId === id) return
+    root.selectedProviderId = id
+    root.refreshHosts()
+  }
+
+  function refreshHosts() {
+    if (hostsProc.running) hostsProc.running = false
+    root.hosts = []
+    root.hostsRead = false
+    if (!root.hasDiscover) {
+      root.hostsRead = true
+      return
+    }
+    hostsProc.command = root.hostSpec.discover.slice()
+    hostsProc.running = true
+  }
+
   function close() {
-    if (root.controller) root.controller.closeAddMachine()
+    if (root.controller) root.controller.closeAddHost()
   }
 
   function isAdded(name) {
-    if (root.progress[name] && root.progress[name].state === "added") return true
+    if (!name) return false
+    var entry = root.entryFor(name)
+    if (entry && entry.state === "added") return true
     return root.groups.some(function(g) { return g.id === name })
   }
 
-  function setProgress(name, value) {
+  function setProgress(key, value) {
     var next = Object.assign({}, root.progress)
-    next[name] = value
+    next[key] = value
     root.progress = next
   }
 
-  // Adds `name`, reached over ssh as `target`, through the provider.
+  // Adds `name` at `target` through the selected provider.
   function add(name, target) {
-    if (!root.adder || !name || !target) return
-    var current = root.progress[name]
+    if (!root.provider || !root.hostSpec || !name || !target) return
+    if (root.isAdded(name)) return
+    var key = root.progressKey(name)
+    var current = root.progress[key]
     if (current && current.state === "adding") return
-    var command = root.adder.addMachine.concat([name, target])
-    root.setProgress(name, { state: "adding", message: "" })
-    adding.createObject(root, { name: name, command: command })
+    var command = root.hostSpec.add.concat([name, target])
+    root.setProgress(key, { state: "adding", message: "" })
+    adding.createObject(root, { progressKey: key, command: command })
   }
 
   function addTyped() {
     var target = field.text.trim()
-    if (target && root.typedName) root.add(root.typedName, target)
+    if (target && root.typedName && !root.isAdded(root.typedName)) root.add(root.typedName, target)
   }
 
   function copy(text) {
@@ -106,10 +163,10 @@ FloatingWindow {
 
   Process {
     id: hostsProc
-    command: ["space", "ssh-hosts"]
+    command: []
     stdout: StdioCollector {
       onStreamFinished: {
-        root.hosts = Spaces.parseSshHosts(text, Quickshell.env("USER") || "")
+        root.hosts = Spaces.parseDiscoveredHosts(text)
         root.hostsRead = true
       }
     }
@@ -122,7 +179,7 @@ FloatingWindow {
 
     Process {
       id: proc
-      property string name: ""
+      property string progressKey: ""
       property int code: -1
       property bool told: false
       running: true
@@ -135,7 +192,7 @@ FloatingWindow {
 
       function finish() {
         if (proc.code < 0 || !proc.told) return
-        root.setProgress(proc.name, proc.code === 0
+        root.setProgress(proc.progressKey, proc.code === 0
           ? { state: "added", message: "" }
           : { state: "failed", message: Spaces.addFailure(why.text, proc.command) })
         proc.destroy()
@@ -168,7 +225,7 @@ FloatingWindow {
         Text {
           id: title
           textFormat: Text.PlainText
-          text: "Add a machine"
+          text: "Add a host"
           color: root.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.heading
@@ -186,11 +243,33 @@ FloatingWindow {
         }
       }
 
+      // Shown only when multiple running providers offer adding hosts.
+      Row {
+        visible: root.providers.length > 1
+        spacing: Style.spacing.sm
+
+        Repeater {
+          model: root.providers
+
+          delegate: Button {
+            required property var modelData
+            readonly property bool active: !!root.provider && root.provider.id === modelData.id
+            text: modelData.label
+            bordered: true
+            background: active ? Commons.Color.menu.selectedBackground : "transparent"
+            foreground: active ? root.accent : root.foreground
+            onClicked: root.selectProvider(modelData.id)
+          }
+        }
+      }
+
       Text {
         width: parent.width
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
-        text: "A VPS, a Mac mini, a box at home: " + (root.adder ? root.adder.label : "") + " reaches it over ssh, and what runs there keeps going while your laptop sleeps."
+        text: root.hostSpec && root.hostSpec.description
+          ? root.hostSpec.description
+          : "Add another host through " + (root.provider ? root.provider.label : "your session provider") + "."
         color: root.foreground
         opacity: 0.7
         font.family: Style.font.family
@@ -198,11 +277,12 @@ FloatingWindow {
         lineHeight: 1.2
       }
 
-      Item { width: 1; height: Style.spacing.xs }
+      Item { visible: root.hasDiscover; width: 1; height: Style.spacing.xs }
 
       Text {
+        visible: root.hasDiscover
         textFormat: Text.PlainText
-        text: "From your ssh config"
+        text: root.hostSpec && root.hostSpec.sourceLabel ? root.hostSpec.sourceLabel : "Available hosts"
         color: root.foreground
         opacity: 0.5
         font.family: Style.font.family
@@ -210,11 +290,11 @@ FloatingWindow {
       }
 
       Text {
-        visible: root.hostsRead && root.hosts.length === 0
+        visible: root.hasDiscover && root.hostsRead && root.hosts.length === 0
         width: parent.width
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
-        text: "~/.ssh/config names no hosts yet."
+        text: root.hostSpec && root.hostSpec.emptyLabel ? root.hostSpec.emptyLabel : "No hosts found."
         color: root.foreground
         opacity: 0.7
         font.family: Style.font.family
@@ -225,6 +305,7 @@ FloatingWindow {
     ListView {
       id: list
       // What's left between the rest; a longer list scrolls.
+      visible: root.hasDiscover
       x: root.pad
       width: card.width - root.pad * 2
       anchors.top: content.bottom
@@ -238,7 +319,7 @@ FloatingWindow {
       delegate: Column {
         id: host
         required property var modelData
-        readonly property var entry: root.progress[modelData.name] || null
+        readonly property var entry: root.entryFor(modelData.name)
         readonly property bool added: root.isAdded(modelData.name)
         readonly property bool failed: !added && !!entry && entry.state === "failed"
         readonly property string suggested: failed ? Spaces.suggestedCommand(entry.message) : ""
@@ -246,13 +327,13 @@ FloatingWindow {
         width: ListView.view.width
         spacing: Style.spacing.xs
 
-        MachineRow {
+        HostRow {
           width: parent.width
           name: host.modelData.name
           detail: host.modelData.detail
           added: host.added
           busy: !host.added && !!host.entry && host.entry.state === "adding"
-          onAdd: root.add(host.modelData.name, host.modelData.name)
+          onAdd: root.add(host.modelData.name, host.modelData.target)
         }
 
         Failure {
@@ -276,7 +357,7 @@ FloatingWindow {
 
       Text {
         textFormat: Text.PlainText
-        text: "Or type how ssh reaches it"
+        text: root.hostSpec && root.hostSpec.inputLabel ? root.hostSpec.inputLabel : "Or enter a host"
         color: root.foreground
         opacity: 0.5
         font.family: Style.font.family
@@ -293,7 +374,7 @@ FloatingWindow {
           anchors.right: typedAdd.left
           anchors.rightMargin: Style.spacing.controlGap
           anchors.verticalCenter: parent.verticalCenter
-          placeholderText: "user@host"
+          placeholderText: root.hostSpec && root.hostSpec.placeholder ? root.hostSpec.placeholder : "host"
           foreground: root.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.body
@@ -303,21 +384,23 @@ FloatingWindow {
 
         Button {
           id: typedAdd
-          readonly property var entry: root.typedName ? root.progress[root.typedName] || null : null
-          readonly property bool busy: !!entry && entry.state === "adding"
+          readonly property var entry: root.entryFor(root.typedName)
+          readonly property bool added: root.isAdded(root.typedName)
+          readonly property bool busy: !added && !!entry && entry.state === "adding"
+          readonly property bool ready: !!root.typedName && !busy && !added
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           height: field.height
-          text: busy ? "Adding…" : root.typedName && root.isAdded(root.typedName) ? "Added" : "Add"
+          text: busy ? "Adding…" : added ? "Added" : "Add"
           bordered: true
-          foreground: root.foreground
-          opacity: root.typedName && !busy ? 1 : 0.4
-          onClicked: if (!busy) root.addTyped()
+          foreground: added ? root.addedColor : root.foreground
+          opacity: ready || added ? 1 : 0.4
+          onClicked: if (ready) root.addTyped()
         }
       }
 
       Failure {
-        readonly property var entry: root.typedName ? root.progress[root.typedName] || null : null
+        readonly property var entry: root.entryFor(root.typedName)
         visible: !!entry && entry.state === "failed" && !root.hosts.some(function(h) { return h.name === root.typedName })
         width: parent.width
         leftPadding: 0
@@ -327,10 +410,9 @@ FloatingWindow {
     }
   }
 
-  // A host: its server icon, name and where it reaches, then Add, Adding…
-  // or Added.
-  component MachineRow: Item {
-    id: machine
+  // A host: its server icon, name and detail, then Add, Adding… or Added.
+  component HostRow: Item {
+    id: hostRow
     property string name: ""
     property string detail: ""
     property bool added: false
@@ -377,7 +459,7 @@ FloatingWindow {
         id: nameText
         width: Math.min(implicitWidth, parent.width)
         textFormat: Text.PlainText
-        text: machine.name
+        text: hostRow.name
         color: root.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.subtitle
@@ -387,9 +469,9 @@ FloatingWindow {
       Text {
         width: Math.max(0, parent.width - nameText.width - parent.spacing)
         anchors.baseline: nameText.baseline
-        visible: machine.detail !== "" && machine.detail !== machine.name
+        visible: hostRow.detail !== "" && hostRow.detail !== hostRow.name
         textFormat: Text.PlainText
-        text: machine.detail
+        text: hostRow.detail
         color: root.foreground
         opacity: 0.45
         font.family: Style.font.family
@@ -403,23 +485,23 @@ FloatingWindow {
       anchors.right: parent.right
       anchors.rightMargin: Style.spacing.lg
       anchors.verticalCenter: parent.verticalCenter
-      width: machine.added ? addedRow.implicitWidth : addButton.implicitWidth
+      width: hostRow.added ? addedRow.implicitWidth : addButton.implicitWidth
       height: addButton.implicitHeight
 
       Button {
         id: addButton
-        visible: !machine.added
+        visible: !hostRow.added
         anchors.right: parent.right
-        text: machine.busy ? "Adding…" : "Add"
+        text: hostRow.busy ? "Adding…" : "Add"
         bordered: true
         foreground: root.foreground
-        opacity: machine.busy ? 0.5 : 1
-        onClicked: if (!machine.busy) machine.add()
+        opacity: hostRow.busy ? 0.5 : 1
+        onClicked: if (!hostRow.busy) hostRow.add()
       }
 
       Row {
         id: addedRow
-        visible: machine.added
+        visible: hostRow.added
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
         spacing: Style.spacing.md
@@ -446,7 +528,7 @@ FloatingWindow {
     }
   }
 
-  // Why adding a machine failed, set in under its name, and a Copy button for
+  // Why adding a host failed, set in under its name, and a Copy button for
   // the command it says to run.
   component Failure: Column {
     id: failure

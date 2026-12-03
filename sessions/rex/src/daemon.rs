@@ -28,14 +28,14 @@ use rex_client as client;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use space_session::{
-    GroupAction, GroupReport, Handle, ProviderReport, WindowReport, groups_dir, hyprland_alive,
-    list_live_reports, process_started, providers_dir, remove_group_report, shutting_down,
-    windows_dir, write_group_report, write_provider_report,
+    GroupAction, GroupReport, Handle, ProviderHosts, ProviderReport, WindowReport, groups_dir,
+    hyprland_alive, list_live_reports, process_started, providers_dir, remove_group_report,
+    remove_provider_report, shutting_down, windows_dir, write_group_report, write_provider_report,
 };
 
 use crate::attach::{current_exe_string, restore_argv};
 use crate::config::{
-    RemoteConfig, RestoreTarget, RexConfig, ServerTarget, config_path, split_block_token,
+    HostConfig, RestoreTarget, RexConfig, ServerTarget, config_path, split_block_token,
 };
 use crate::rex::{self, LiveBlock, RexEvent, UndoCloser};
 use crate::spaces::{
@@ -1304,7 +1304,7 @@ struct ServerWorker {
     target: ServerTarget,
     reconciler: Reconciler,
     closer: UndoCloser,
-    remote_cfg: Option<RemoteConfig>,
+    host_cfg: Option<HostConfig>,
     online: bool,
     status: &'static str,
     generation: u64,
@@ -1421,17 +1421,24 @@ fn spawn_rex_watcher(
     });
 }
 
-/// Offers adding machines from the sidebar while the daemon runs; Spaces
-/// stops offering it once the daemon's process is gone.
+/// Offers discovering and adding hosts from the sidebar while the daemon runs;
+/// Spaces stops offering it once the daemon exits.
 fn publish_provider(pid: u32, started: Option<&str>) {
+    let exe = current_exe_string();
     let mut report = ProviderReport::new("rex");
     report.label = Some("Rex".into());
-    report.add_machine = Some(vec![
-        current_exe_string(),
-        "remote".into(),
-        "add".into(),
-        "--check".into(),
-    ]);
+    report.hosts = Some(ProviderHosts {
+        add: vec![exe.clone(), "host".into(), "add".into(), "--check".into()],
+        discover: Some(vec![exe, "host".into(), "discover".into()]),
+        source_label: Some("From your ssh config".into()),
+        empty_label: Some("~/.ssh/config names no hosts yet.".into()),
+        input_label: Some("Or type how ssh reaches it".into()),
+        placeholder: Some("user@host".into()),
+        description: Some(
+            "A VPS, a Mac mini, a box at home: Rex reaches it over ssh, and what runs there keeps going while your laptop sleeps."
+                .into(),
+        ),
+    });
     report.pid = Some(pid);
     report.started = started.map(String::from);
     if let Err(err) = write_provider_report(&providers_dir(), &report) {
@@ -1446,7 +1453,7 @@ fn publish_remote_group(
     pid: u32,
     started: Option<&str>,
 ) {
-    let Some(cfg) = &worker.remote_cfg else {
+    let Some(cfg) = &worker.host_cfg else {
         return;
     };
     let mut report = GroupReport::new(name);
@@ -1456,10 +1463,10 @@ fn publish_remote_group(
     report.status = (!worker.online).then(|| worker.status.to_string());
     report.new_command = Some(vec![current_exe_string(), "new".into(), name.to_string()]);
     report.actions = vec![GroupAction {
-        label: "Remove machine".into(),
+        label: "Remove host".into(),
         command: vec![
             current_exe_string(),
-            "remote".into(),
+            "host".into(),
             "rm".into(),
             name.to_string(),
         ],
@@ -1491,10 +1498,10 @@ fn sync_remotes(
     daemon_started: Option<&str>,
     now: Instant,
 ) {
-    // Remove deleted remotes.
+    // Remove deleted hosts.
     let removed: Vec<String> = remotes
         .keys()
-        .filter(|name| !cfg.remotes.contains_key(*name))
+        .filter(|name| !cfg.hosts.contains_key(*name))
         .cloned()
         .collect();
     for name in removed {
@@ -1504,12 +1511,12 @@ fn sync_remotes(
         remove_group_report(group_dir, &name);
     }
 
-    // Add or update configured remotes.
-    for (name, rcfg) in &cfg.remotes {
-        let endpoint = match rcfg.parsed_endpoint() {
+    // Add or update configured hosts.
+    for (name, hcfg) in &cfg.hosts {
+        let endpoint = match hcfg.parsed_endpoint() {
             Ok(ep) => ep,
             Err(err) => {
-                eprintln!("space-rex: skipping remote '{name}': {err:#}");
+                eprintln!("space-rex: skipping host '{name}': {err:#}");
                 continue;
             }
         };
@@ -1517,17 +1524,17 @@ fn sync_remotes(
             None => true,
             Some(existing) => {
                 existing.target.endpoint != endpoint
-                    || existing.remote_cfg.as_ref().is_none_or(|old| {
-                        old.adopt_new_spaces() != rcfg.adopt_new_spaces()
-                            || old.close_on_missing() != rcfg.close_on_missing()
+                    || existing.host_cfg.as_ref().is_none_or(|old| {
+                        old.adopt_new_spaces() != hcfg.adopt_new_spaces()
+                            || old.close_on_missing() != hcfg.close_on_missing()
                     })
             }
         };
         if !needs_restart {
             if let Some(worker) = remotes.get_mut(name)
-                && worker.remote_cfg.as_ref() != Some(rcfg)
+                && worker.host_cfg.as_ref() != Some(hcfg)
             {
-                worker.remote_cfg = Some(rcfg.clone());
+                worker.host_cfg = Some(hcfg.clone());
                 publish_remote_group(group_dir, name, worker, daemon_pid, daemon_started);
             }
             continue;
@@ -1547,8 +1554,8 @@ fn sync_remotes(
         let mut reconciler = Reconciler::new_for_host(
             Some(name.clone()),
             opts.adopt,
-            rcfg.adopt_new_spaces(),
-            opts.close_on_missing && rcfg.close_on_missing(),
+            hcfg.adopt_new_spaces(),
+            opts.close_on_missing && hcfg.close_on_missing(),
             CLOSE_DEBOUNCE,
             REMOTE_NEW_BLOCK_GRACE,
         );
@@ -1566,7 +1573,7 @@ fn sync_remotes(
             target,
             reconciler,
             closer: UndoCloser::new(endpoint),
-            remote_cfg: Some(rcfg.clone()),
+            host_cfg: Some(hcfg.clone()),
             online: false,
             status: "connecting",
             generation,
@@ -1652,7 +1659,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
             CLOSE_DEBOUNCE,
             NEW_BLOCK_GRACE,
         ),
-        remote_cfg: None,
+        host_cfg: None,
         online: false,
         status: "connecting",
         generation: next_gen,
@@ -1735,10 +1742,11 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
                 worker.closer.rollback_recent(now, opts.close_grace);
                 remove_group_report(&group_dir, name);
             }
+            remove_provider_report(&providers_dir(), "rex");
             return Ok(());
         }
 
-        // Hot-reload rex.toml whenever it changes so `space rex remote add/rm`
+        // Hot-reload rex.toml whenever it changes so `space rex host add/rm`
         // takes effect without restarting `space-rex.service`.
         let stamp_now = config_stamp(&cfg_path);
         if stamp_now != cfg_seen {
@@ -1770,6 +1778,8 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
                 let now = Instant::now();
                 worker.closer.poll_connection();
                 let need_health = worker.reconciler.closing.values().any(|&d| d <= now)
+                    || worker.reconciler.ending.values().any(|&d| d <= now)
+                    || !worker.reconciler.ended.is_empty()
                     || worker.closer.has_uncommitted();
                 let healthy = if need_health {
                     hyprland_alive() && !shutting_down()

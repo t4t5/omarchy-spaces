@@ -32,7 +32,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     socket: Option<PathBuf>,
 
-    /// Target Rex server: a remote name from rex.toml, or an endpoint
+    /// Target Rex server: a host name from rex.toml, or an endpoint
     /// (`ssh://[user@]host[:port][/socket]`, `http://...`, `tcp://...`, `/path.sock`).
     #[arg(long, global = true, value_name = "SERVER")]
     server: Option<String>,
@@ -51,10 +51,10 @@ enum Cmd {
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
     },
-    /// Open a new Space backed by a new Rex session (on the local server or a named remote).
+    /// Open a new Space backed by a new Rex session (on the local server or a named host).
     New {
-        /// Remote name from rex.toml (or endpoint) to create the session on.
-        remote: Option<String>,
+        /// Host name from rex.toml (or endpoint) to create the session on.
+        host: Option<String>,
         /// Optional space/session name.
         #[arg(long, short = 'n')]
         name: Option<String>,
@@ -79,10 +79,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Manage configured remote Rex servers in `~/.config/omarchy-spaces/rex.toml`.
-    Remote {
+    /// Manage configured remote Rex hosts in `~/.config/omarchy-spaces/rex.toml`.
+    Host {
         #[command(subcommand)]
-        command: RemoteCmd,
+        command: HostCmd,
     },
     /// Run the background provider daemon (adopt blocks into linked spaces, sync labels/moves/closes).
     Daemon {
@@ -104,10 +104,10 @@ enum Cmd {
 }
 
 #[derive(Debug, Subcommand)]
-enum RemoteCmd {
-    /// Add or update a remote Rex server in rex.toml.
+enum HostCmd {
+    /// Add or update a remote Rex host in rex.toml.
     Add {
-        /// Short name for the machine (shown in the sidebar, e.g. `hal-1`).
+        /// Short name for the host (shown in the sidebar, e.g. `hal-1`).
         name: String,
         /// SSH target or endpoint (`hal-1`, `user@hal-1`, `ssh://hal-1`, `tcp://...`).
         endpoint: String,
@@ -117,29 +117,33 @@ enum RemoteCmd {
         /// Optional Nerd Font glyph for the sidebar header.
         #[arg(long)]
         icon: Option<String>,
-        /// Don't automatically create spaces for sessions already running on this remote.
+        /// Don't automatically create spaces for sessions already running on this host.
         #[arg(long)]
         no_adopt: bool,
-        /// Closing local windows/spaces detaches instead of closing blocks/sessions on this remote.
+        /// Closing local windows/spaces detaches instead of closing blocks/sessions on this host.
         #[arg(long)]
         no_close: bool,
         /// Only add it once ssh reaches it without prompting and Rex answers
-        /// there, saying what to do otherwise (as the sidebar's "Add a
-        /// machine" dialog adds machines).
+        /// there, saying what to do otherwise (as the sidebar's "Add a host"
+        /// dialog adds hosts).
         #[arg(long)]
         check: bool,
     },
-    /// Remove a remote Rex server from rex.toml.
+    /// Remove a remote Rex host from rex.toml.
     Rm {
-        /// Name of the remote to remove.
+        /// Name of the host to remove.
         name: String,
     },
-    /// List configured remote Rex servers and their connection state.
+    /// List configured remote Rex hosts and their connection state.
     Ls {
-        /// Print remotes as JSON.
+        /// Print hosts as JSON.
         #[arg(long)]
         json: bool,
     },
+    /// Print discoverable hosts from `~/.ssh/config` as JSON for the sidebar's
+    /// "Add a host" dialog.
+    #[command(hide = true)]
+    Discover,
 }
 
 fn discover_socket(explicit: Option<&Path>) -> PathBuf {
@@ -165,13 +169,9 @@ fn main() -> ExitCode {
             explicit_server,
             command,
         }),
-        Cmd::New {
-            remote,
-            name,
-            silent,
-        } => {
+        Cmd::New { host, name, silent } => {
             let cfg = RexConfig::load_or_default();
-            let server_arg = remote.or(explicit_server);
+            let server_arg = host.or(explicit_server);
             resolve_target(
                 &cfg,
                 server_arg.as_deref(),
@@ -232,8 +232,8 @@ fn main() -> ExitCode {
             };
             commands::ls(explicit, &socket, &cfg, json)
         }
-        Cmd::Remote { command } => match command {
-            RemoteCmd::Add {
+        Cmd::Host { command } => match command {
+            HostCmd::Add {
                 name,
                 endpoint,
                 label,
@@ -241,7 +241,7 @@ fn main() -> ExitCode {
                 no_adopt,
                 no_close,
                 check,
-            } => commands::remote_add(commands::RemoteAddArgs {
+            } => commands::host_add(commands::HostAddArgs {
                 name,
                 endpoint,
                 check,
@@ -250,8 +250,9 @@ fn main() -> ExitCode {
                 no_adopt,
                 no_close,
             }),
-            RemoteCmd::Rm { name } => commands::remote_rm(&name),
-            RemoteCmd::Ls { json } => commands::remote_ls(json),
+            HostCmd::Rm { name } => commands::host_rm(&name),
+            HostCmd::Ls { json } => commands::host_ls(json),
+            HostCmd::Discover => commands::host_discover(),
         },
         Cmd::Daemon {
             close_grace_ms,

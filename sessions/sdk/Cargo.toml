@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+libc = "0.2"
 osc7577 = { path = "../../crates/osc7577" }
 rawtty = { path = "../../crates/rawtty" }
 rustix = { version = "1.1.6", features = ["process"] }

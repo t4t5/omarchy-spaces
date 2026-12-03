@@ -10,7 +10,7 @@ import qs.Ui
 // until you point at it or search; then it is one input stretching to just
 // short of the sidebar's cut, or of the button at its right end: while the
 // sidebar is expanded and a provider offers adding machines, a globe opens
-// the "Add a machine" dialog (AddMachine.qml).
+// the "Add a host" dialog (AddHost.qml).
 Item {
   id: root
 
@@ -35,9 +35,9 @@ Item {
   readonly property bool open: searchMouse.containsMouse || root.searching
   readonly property real boxInset: (root.slot - root.controlSize) / 2
   readonly property string fontFamily: Style.font.family
-  readonly property bool canAddMachine: !!root.controller && !!root.controller.machineAdder && root.textShown > 0
+  readonly property bool canAddHost: !!root.controller && root.controller.hostProviders.length > 0 && root.textShown > 0
   // The search stops short of the button by a gap.
-  readonly property real addRoom: root.canAddMachine ? root.controlSize + Style.spacing.sm : 0
+  readonly property real addRoom: root.canAddHost ? root.controlSize + Style.spacing.sm : 0
   readonly property string placeholderText: root.settings && typeof root.settings.placeholder === "string"
     ? root.settings.placeholder : "Search"
 
@@ -155,7 +155,7 @@ Item {
 
   Rectangle {
     id: addBox
-    visible: root.canAddMachine
+    visible: root.canAddHost
     x: searchField.x + searchField.width + Style.spacing.sm
     y: root.boxInset
     width: root.controlSize
@@ -180,14 +180,14 @@ Item {
       anchors.fill: parent
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
-      onClicked: root.controller.openAddMachine()
+      onClicked: root.controller.openAddHost()
     }
   }
 
   // Its name, above it. A popup of the sidebar's window, as the rail's
   // tooltips are (SidebarList.qml), so the windows don't cover it.
   PopupWindow {
-    visible: addMouse.containsMouse && root.canAddMachine && !!root.QsWindow.window
+    visible: addMouse.containsMouse && root.canAddHost && !!root.QsWindow.window
     color: "transparent"
     implicitWidth: Math.ceil(addTip.implicitWidth)
     implicitHeight: Math.ceil(addTip.implicitHeight)
@@ -215,7 +215,7 @@ Item {
         id: addTipLabel
         anchors.centerIn: parent
         textFormat: Text.PlainText
-        text: "Add a machine"
+        text: "Add a host"
         color: Color.tooltip.text
         font.family: root.fontFamily
         font.pixelSize: Style.font.body

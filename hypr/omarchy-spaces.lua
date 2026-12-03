@@ -486,11 +486,11 @@ local M = {
   internal = { sync = sync, show = show_tab },
 }
 
--- The sidebar's "Add a machine" dialog (omarchy/AddMachine.qml) is a window
--- rather than a layer above the windows, so what its ssh asks meanwhile, such
--- as a password manager approving the key, comes up on top of it.
+-- The sidebar's "Add a host" dialog (omarchy/AddHost.qml) is a window rather
+-- than a layer above the windows, so what the provider asks meanwhile, such as
+-- a password manager approving a key, comes up on top of it.
 hl.window_rule({
-  match = { class = "^org\\.quickshell$", title = "^Add a machine$" },
+  match = { class = "^org\\.quickshell$", title = "^Add a host$" },
   float = true,
   center = true,
 })

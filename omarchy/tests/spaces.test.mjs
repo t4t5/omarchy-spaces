@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, machineAdder, parseSshHosts, machineName, addFailure, suggestedCommand } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, hostName, addFailure, suggestedCommand } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -623,7 +623,7 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
       {
         id: "hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"],
         actions: [
-          { label: "Remove machine", icon: "\u{f01b4}", command: ["/bin/space-rex", "remote", "rm", "hal-1"] },
+          { label: "Remove host", icon: "\u{f01b4}", command: ["/bin/space-rex", "host", "rm", "hal-1"] },
           { label: "No command", command: [] },
           { command: ["true"] },
         ],
@@ -640,7 +640,7 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
   // A group's menu: its valid reported items, run by index; none when it
   // reports none, or no provider reports it.
   assert.deepEqual(groupActions(state.groups[0]).map((a) => [a.id, a.label, a.icon, a.command]), [
-    ["group:0", "Remove machine", "\u{f01b4}", ["/bin/space-rex", "remote", "rm", "hal-1"]],
+    ["group:0", "Remove host", "\u{f01b4}", ["/bin/space-rex", "host", "rm", "hal-1"]],
   ])
   assert.deepEqual(groupActions(state.groups[1]), [])
   assert.deepEqual(groupActions(null), [])
@@ -718,36 +718,58 @@ test("sidebar groups follow the spaces' order rather than reordering them", () =
   assert.equal(folded[folded.length - 1].count, 2)
 })
 
-test("adds machines through the provider that offers it", () => {
+test("adds hosts through the providers that offer it", () => {
   const state = parseState(JSON.stringify({ version: 2, space: "0.1.0", monitors: [], spaces: [], providers: [
-    { id: "a", label: "", add_machine: [] },
-    { id: "rex", label: "Rex", add_machine: ["/bin/space-rex", "remote", "add", "--check"] },
-    { add_machine: ["x"] },
+    { id: "a", label: "", hosts: { add: [] } },
+    {
+      id: "rex",
+      label: "Rex",
+      hosts: {
+        add: ["/bin/space-rex", "host", "add", "--check"],
+        discover: ["/bin/space-rex", "host", "discover"],
+        source_label: "From your ssh config",
+        placeholder: "user@host",
+      },
+    },
+    { hosts: { add: ["x"] } },
   ] }))
-  assert.deepEqual(state.providers, [{ id: "rex", label: "Rex", addMachine: ["/bin/space-rex", "remote", "add", "--check"] }])
-  assert.equal(machineAdder(state).id, "rex")
-  assert.equal(machineAdder(EMPTY), null)
+  assert.deepEqual(state.providers, [{
+    id: "rex",
+    label: "Rex",
+    hosts: {
+      add: ["/bin/space-rex", "host", "add", "--check"],
+      discover: ["/bin/space-rex", "host", "discover"],
+      sourceLabel: "From your ssh config",
+      emptyLabel: "",
+      inputLabel: "",
+      placeholder: "user@host",
+      description: "",
+    },
+  }])
+  assert.deepEqual(hostProviders(state).map((p) => p.id), ["rex"])
+  assert.deepEqual(hostProviders(EMPTY), [])
   assert.deepEqual(parseState(JSON.stringify({ version: 2, monitors: [], spaces: [] })).providers, [])
 
-  assert.deepEqual(parseSshHosts(JSON.stringify([
-    { name: "example.com", user: "git", hostname: "example.com", port: 22 },
-    { name: "nas", user: "me", hostname: "nas.local", port: 2222 },
-    { name: "vps" },
-    { user: "nobody" },
-  ]), "me"), [
-    { name: "example.com", detail: "git@example.com" },
+  assert.deepEqual(parseDiscoveredHosts(JSON.stringify([
+    { name: "example.com", target: "example.com", detail: "git@example.com" },
     { name: "nas", detail: "nas.local:2222" },
-    { name: "vps", detail: "vps" },
+    { name: "vps" },
+    { detail: "nobody" },
+  ])), [
+    { name: "example.com", target: "example.com", detail: "git@example.com" },
+    { name: "nas", target: "nas", detail: "nas.local:2222" },
+    { name: "vps", target: "vps", detail: "" },
   ])
-  assert.deepEqual(parseSshHosts("not json", "me"), [])
+  assert.deepEqual(parseDiscoveredHosts("not json"), [])
 
-  assert.equal(machineName("vps"), "vps")
-  assert.equal(machineName(" me@nas.local:2222 "), "nas.local")
-  assert.equal(machineName("ssh://me@vps:22/run/rex.sock"), "vps")
-  assert.equal(machineName("[2001:db8::1]:22"), "2001-db8--1")
-  assert.equal(machineName("me@"), "")
+  assert.equal(hostName("vps"), "vps")
+  assert.equal(hostName(" me@nas.local:2222 "), "nas.local")
+  assert.equal(hostName("ssh://me@vps:22/run/rex.sock"), "vps")
+  assert.equal(hostName("https://box.tailnet.ts.net/api"), "box.tailnet.ts.net")
+  assert.equal(hostName("[2001:db8::1]:22"), "2001-db8--1")
+  assert.equal(hostName("me@"), "")
 
-  const cmd = ["/usr/bin/space-rex", "remote", "add", "--check"]
+  const cmd = ["/usr/bin/space-rex", "host", "add", "--check"]
   assert.equal(addFailure("warning\nspace-rex: Rex isn't running on vps. Run `rex server install` there.\n", cmd),
     "Rex isn't running on vps. Run `rex server install` there.")
   assert.equal(addFailure("", cmd), "Couldn't add it.")

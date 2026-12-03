@@ -46,12 +46,12 @@ In a clone of this repository, `just rex-install` builds `space-rex` with cargo 
 ```sh
 space rex [--server NAME|ENDPOINT] ls [--json]
 space rex [--server NAME|ENDPOINT] attach [block:...|host:block:...|session:...|label]
-space rex [--server NAME|ENDPOINT] new [REMOTE] [--name NAME] [--silent]
+space rex [--server NAME|ENDPOINT] new [HOST] [--name NAME] [--silent]
 space rex [--server NAME|ENDPOINT] shell [-- <cmd...>]
-space rex remote add <NAME> <ENDPOINT> [--label LABEL] [--icon GLYPH] [--no-adopt] [--no-close] [--check]
-space rex remote rm <NAME>
-space rex remote ls [--json]
+space rex host add <NAME> <ENDPOINT> [--label LABEL] [--icon GLYPH] [--no-adopt] [--no-close] [--check]
+space rex host rm <NAME>
+space rex host ls [--json]
 space rex daemon [--close-grace-ms MS] [--adopt-new-spaces] [--no-adopt] [--no-close]
 ```
 
-Remote servers are stored in `~/.config/omarchy-spaces/rex.toml` and hot-reloaded by `space rex daemon`. Each configured remote appears in the Spaces sidebar under its own collapsible group (via `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<name>.json`), and new tabs or splits opened inside a remote space route automatically to that remote's Rex server. While the daemon runs, it also offers adding remotes from the sidebar's **Add a machine** dialog (`providers/rex.json`), which runs `remote add --check`.
+Remote hosts are stored in `~/.config/omarchy-spaces/rex.toml` and hot-reloaded by `space rex daemon`. Each configured host appears in the Spaces sidebar under its own collapsible group (via `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<name>.json`), and new tabs or splits opened inside a remote space route automatically to that host's Rex server. While the daemon runs, it also offers discovering and adding hosts from the sidebar's **Add a host** dialog (`providers/rex.json`), which runs `host discover` and `host add --check`.

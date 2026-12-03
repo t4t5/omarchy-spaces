@@ -163,6 +163,47 @@ impl GroupReport {
     }
 }
 
+/// How a running session provider lets Spaces' "Add a host" dialog discover
+/// and add hosts without teaching Spaces about SSH or any specific transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHosts {
+    /// Command that adds a host, run with `<name>` and `<target>` appended.
+    /// It must not prompt: it exits 0 once the host is added, or prints why
+    /// not on its last line of stderr and exits non-zero.
+    pub add: Vec<String>,
+    /// Optional command that prints discoverable hosts as a JSON array of
+    /// [`DiscoveredHost`] objects (`[{ name, target, detail }]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discover: Option<Vec<String>>,
+    /// Optional heading above discovered hosts (e.g. "From your ssh config").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_label: Option<String>,
+    /// Optional empty-list copy when `discover` returns no hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_label: Option<String>,
+    /// Optional heading above the manual target input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_label: Option<String>,
+    /// Optional placeholder for the manual target input (e.g. "user@host").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Optional intro description shown at the top of the dialog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One candidate host printed as JSON by a provider's `hosts.discover` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    /// Short name used as the sidebar group id and display name.
+    pub name: String,
+    /// Value passed to `hosts.add` as the target argument.
+    pub target: String,
+    /// Optional secondary detail shown beside `name` (such as `user@ip:port`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
 /// Ephemeral report written atomically by a running session provider under
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/providers/<id>.json`, offering what it can
 /// do from Spaces' own surfaces.
@@ -175,12 +216,10 @@ pub struct ProviderReport {
     /// Display name (defaults to `id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Command that adds a machine, run by the sidebar's "Add a machine"
-    /// dialog with the machine's name and its ssh target appended. It must
-    /// not prompt: it exits 0 once the machine is added, or prints why not on
-    /// its last line of stderr and exits non-zero.
+    /// Host discovery and add commands offered in the sidebar's "Add a host"
+    /// dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub add_machine: Option<Vec<String>>,
+    pub hosts: Option<ProviderHosts>,
     /// Owning process PID, so Spaces ignores (and prunes) the report once its
     /// provider exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,7 +235,7 @@ impl ProviderReport {
             version: PROVIDER_REPORT_VERSION,
             id: id.into(),
             label: None,
-            add_machine: None,
+            hosts: None,
             pid: None,
             started: None,
         }

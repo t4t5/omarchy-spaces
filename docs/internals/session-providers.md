@@ -106,7 +106,7 @@ Providers that manage remote machines or separate clusters of spaces can group t
   "status": "connected",
   "new_command": ["/usr/bin/space-rex", "new", "hal-1"],
   "actions": [
-    { "label": "Remove machine", "icon": "󰆴", "command": ["/usr/bin/space-rex", "remote", "rm", "hal-1"] }
+    { "label": "Remove host", "icon": "󰆴", "command": ["/usr/bin/space-rex", "host", "rm", "hal-1"] }
   ],
   "pid": 12345,
   "started": "987654"
@@ -117,26 +117,34 @@ When any group file exists (or any space has `meta.group`), the sidebar groups u
 
 Spaces keeps each group's spaces together in its one order (this computer's, then reported groups by `order`, label and id, then unreported groups by id), so `space next`, `space prev` and `space go --nth` walk the spaces as the sidebar shows them. The sidebar only adds headers where the group changes; it never reorders spaces itself. See [Order](../guide/cli.md#order).
 
-## Adding machines from the sidebar (`providers/<id>.json`)
+## Adding hosts from the sidebar (`providers/<id>.json`)
 
-A provider that can add machines offers it while it runs, so the sidebar can do it without knowing what a machine is to that provider. It atomically writes `$XDG_RUNTIME_DIR/omarchy-spaces/providers/<id>.json` (mode `0600`) with `space_session::write_provider_report`:
+A provider that can discover and add hosts offers it while it runs, so the sidebar can do it without knowing what a host is to that provider or assuming SSH. It atomically writes `$XDG_RUNTIME_DIR/omarchy-spaces/providers/<id>.json` (mode `0600`) with `space_session::write_provider_report`:
 
 ```json
 {
   "version": 1,
   "id": "rex",
   "label": "Rex",
-  "add_machine": ["/usr/bin/space-rex", "remote", "add", "--check"],
+  "hosts": {
+    "add": ["/usr/bin/space-rex", "host", "add", "--check"],
+    "discover": ["/usr/bin/space-rex", "host", "discover"],
+    "source_label": "From your ssh config",
+    "empty_label": "~/.ssh/config names no hosts yet.",
+    "input_label": "Or type how ssh reaches it",
+    "placeholder": "user@host",
+    "description": "A VPS, a Mac mini, a box at home: Rex reaches it over ssh, and what runs there keeps going while your laptop sleeps."
+  },
   "pid": 12345,
   "started": "987654"
 }
 ```
 
-While any running provider offers `add_machine`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a machine** dialog. It lists the hosts your ssh config names (with what `ssh -G` resolves each to) and takes one typed as ssh reaches it (`user@host:2222`). Adding one runs `add_machine` with the machine's name and its ssh target appended, such as `/usr/bin/space-rex remote add --check vps vps`; with more than one provider offering it, the first by id adds them.
+While any running provider offers `hosts.add`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a host** dialog (with a provider selector when more than one provider offers it). If the provider sets `hosts.discover`, the dialog runs it and expects a JSON array of `{ "name", "target", "detail" }` entries (providers that connect over SSH can use `space_session::ssh_hosts::discover_ssh_hosts()`). Adding a discovered or typed host runs `hosts.add` with the host's name and target appended, such as `/usr/bin/space-rex host add --check vps vps`.
 
-The command runs without a terminal, so it must not prompt. It exits `0` once the machine is added, and the dialog shows it as added; it shows as added too whenever a sidebar group with the machine's name exists. Otherwise it prints why on the last line of stderr (an error prefixed `<program>: ` loses the prefix) and exits non-zero, and the dialog shows that line under the machine. Say what to do in a terminal instead, with the command in backticks: the dialog offers a Copy button for the first one, as in ``Couldn't add vps here: ssh needs you to answer something (a password or a new host key). Run `ssh vps` in a terminal, then add it again.``
+The `hosts.add` command runs without a terminal, so it must not prompt. It exits `0` once the host is added, and the dialog shows it as added; it shows as added too whenever a sidebar group with the host's name exists. Otherwise it prints why on the last line of stderr (an error prefixed `<program>: ` loses the prefix) and exits non-zero, and the dialog shows that line under the host. Say what to do in a terminal instead, with the command in backticks: the dialog offers a Copy button for the first one, as in ``Couldn't add vps here: ssh needs you to answer something (a password or a new host key). Run `ssh vps` in a terminal, then add it again.``
 
-The dialog is a floating window rather than a layer over the windows, so whatever the command's ssh brings up meanwhile, such as a password manager asking to approve the key, opens on top of it. With `pid` and `started` set, `space watch` stops offering what a provider offered once it exits, and prunes its file.
+The dialog is a floating window rather than a layer over the windows, so whatever the provider brings up meanwhile, such as a password manager asking to approve a key, opens on top of it. With `pid` and `started` set, `space watch` stops offering what a provider offered once it exits, and prunes its file.
 
 ## Rust helper crate (`sessions/sdk`)
 

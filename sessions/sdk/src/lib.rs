@@ -6,11 +6,13 @@ pub use osc7577;
 pub mod protocol;
 pub mod runtime;
 pub mod spaces;
+pub mod ssh_hosts;
 pub mod tty;
 
 pub use protocol::{
-    GROUP_REPORT_VERSION, GroupAction, GroupReport, Handle, PROVIDER_REPORT_VERSION,
-    ProviderReport, Restore, WINDOW_REPORT_VERSION, WindowReport, deserialize_restore,
+    DiscoveredHost, GROUP_REPORT_VERSION, GroupAction, GroupReport, Handle,
+    PROVIDER_REPORT_VERSION, ProviderHosts, ProviderReport, Restore, WINDOW_REPORT_VERSION,
+    WindowReport, deserialize_restore,
 };
 pub use runtime::{
     ReportGuard, build_interactive_argv, build_resume_interactive_argv, groups_dir, hyprland_alive,

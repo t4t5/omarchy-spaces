@@ -812,7 +812,7 @@ Item {
                     entry: modelData
                     space: entryItem.space
                     maxWidth: details.width
-                    quiet: entryItem.index !== 0
+                    quiet: !entryItem.isSpace || !entryItem.row || entryItem.row.id !== (root.sidebar.shownRows.length > 0 ? root.sidebar.shownRows[0].id : "")
                     x: {
                       var at = 0
                       for (var i = 0; i < index; i++) {

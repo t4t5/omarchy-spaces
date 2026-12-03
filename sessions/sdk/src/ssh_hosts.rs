@@ -1,22 +1,27 @@
-//! The hosts named in your ssh config, for the sidebar's "Add a machine"
-//! dialog (`space ssh-hosts`). Only `Host` lines name them: Spaces reads those
-//! (following `Include`) and asks `ssh -G` what each resolves to, so the rest
-//! of the config means what ssh says it does.
+//! The hosts named in `~/.ssh/config`, for session providers that connect over
+//! SSH (such as `space-rex host discover`). Only `Host` lines name them: this
+//! reads those (following `Include`) and asks `ssh -G` what each resolves to,
+//! so the rest of the config means what ssh says it does.
 
+use std::env;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::Result;
 use serde::Serialize;
 
-use crate::paths;
+use crate::protocol::DiscoveredHost;
 
 /// How deep `Include`s may nest, as ssh allows.
 const MAX_DEPTH: usize = 16;
 
-#[derive(Debug, PartialEq, Serialize)]
+/// Upper bound on concurrent `ssh -G` probes so large SSH configs don't spawn
+/// hundreds of processes at once.
+const MAX_CONCURRENCY: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SshHost {
     /// What the config calls it, and what to give `ssh`.
     pub name: String,
@@ -27,13 +32,43 @@ pub struct SshHost {
     pub port: u16,
 }
 
-/// Prints the hosts in `~/.ssh/config` as a JSON array, in the order the
-/// config names them.
-pub fn print() -> Result<()> {
-    let config = paths::home().join(".ssh/config");
-    let hosts = resolve(names(&config));
-    println!("{}", serde_json::to_string(&hosts)?);
-    Ok(())
+impl SshHost {
+    /// Converts this resolved SSH host into a neutral [`DiscoveredHost`] for
+    /// Spaces' "Add a host" dialog, leaving out `user@` when it matches
+    /// `local_user` and `:port` when it is 22.
+    pub fn to_discovered(&self, local_user: &str) -> DiscoveredHost {
+        let who = if !self.user.is_empty() && self.user != local_user {
+            format!("{}@", self.user)
+        } else {
+            String::new()
+        };
+        let host = if self.hostname.is_empty() {
+            self.name.as_str()
+        } else {
+            self.hostname.as_str()
+        };
+        let port = if self.port != 22 {
+            format!(":{}", self.port)
+        } else {
+            String::new()
+        };
+        DiscoveredHost {
+            name: self.name.clone(),
+            target: self.name.clone(),
+            detail: format!("{who}{host}{port}"),
+        }
+    }
+}
+
+/// Discovers the hosts in `~/.ssh/config` as neutral [`DiscoveredHost`] entries
+/// ready to print as JSON for a provider's `hosts.discover` command.
+pub fn discover_ssh_hosts() -> Vec<DiscoveredHost> {
+    let local_user = env::var("USER").unwrap_or_default();
+    let config = home().join(".ssh/config");
+    resolve(names(&config))
+        .into_iter()
+        .map(|h| h.to_discovered(&local_user))
+        .collect()
 }
 
 /// The concrete names on `Host` lines in `config` and the files it includes,
@@ -42,6 +77,12 @@ pub fn names(config: &Path) -> Vec<String> {
     let mut out = Vec::new();
     read(config, 0, &mut out);
     out
+}
+
+fn home() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 fn read(file: &Path, depth: usize, out: &mut Vec<String>) {
@@ -80,11 +121,11 @@ fn read(file: &Path, depth: usize, out: &mut Vec<String>) {
 /// Where an `Include` points: `~` is home, and a relative path is in `~/.ssh`.
 fn include_path(arg: &str) -> PathBuf {
     if let Some(rest) = arg.strip_prefix("~/") {
-        paths::home().join(rest)
+        home().join(rest)
     } else if Path::new(arg).is_absolute() {
         PathBuf::from(arg)
     } else {
-        paths::home().join(".ssh").join(arg)
+        home().join(".ssh").join(arg)
     }
 }
 
@@ -112,13 +153,52 @@ fn glob(pattern: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// What each name resolves to, asking `ssh -G` about them all at once.
-fn resolve(names: Vec<String>) -> Vec<SshHost> {
-    let asks: Vec<_> = names
-        .into_iter()
-        .map(|name| std::thread::spawn(move || resolve_one(name)))
-        .collect();
-    asks.into_iter().filter_map(|ask| ask.join().ok()).collect()
+/// What each name resolves to, asking `ssh -G` with bounded concurrency and
+/// preserving the original order.
+pub fn resolve(names: Vec<String>) -> Vec<SshHost> {
+    resolve_with(names, MAX_CONCURRENCY, resolve_one)
+}
+
+fn resolve_with<F>(names: Vec<String>, max_workers: usize, resolver: F) -> Vec<SshHost>
+where
+    F: Fn(String) -> SshHost + Sync,
+{
+    let count = names.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let workers = max_workers.max(1).min(count);
+    let next = AtomicUsize::new(0);
+    let mut slots: Vec<Option<SshHost>> = vec![None; count];
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let names = &names;
+            let next = &next;
+            let resolver = &resolver;
+            handles.push(scope.spawn(move || {
+                let mut results = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= names.len() {
+                        break;
+                    }
+                    results.push((idx, resolver(names[idx].clone())));
+                }
+                results
+            }));
+        }
+        for handle in handles {
+            if let Ok(results) = handle.join() {
+                for (idx, host) in results {
+                    slots[idx] = Some(host);
+                }
+            }
+        }
+    });
+
+    slots.into_iter().flatten().collect()
 }
 
 fn resolve_one(name: String) -> SshHost {
@@ -180,15 +260,32 @@ mod tests {
     }
 
     #[test]
-    fn parses_ssh_g_output() {
+    fn parses_ssh_g_output_and_formats_discovered_detail() {
         let text = "host vps\nuser me\nhostname 192.0.2.10\nport 2222\nuserknownhostsfile ~/.ssh/known_hosts\n";
+        let host = parse_resolved("vps".into(), text);
         assert_eq!(
-            parse_resolved("vps".into(), text),
+            host,
             SshHost {
                 name: "vps".into(),
                 user: "me".into(),
                 hostname: "192.0.2.10".into(),
                 port: 2222,
+            }
+        );
+        assert_eq!(
+            host.to_discovered("me"),
+            DiscoveredHost {
+                name: "vps".into(),
+                target: "vps".into(),
+                detail: "192.0.2.10:2222".into(),
+            }
+        );
+        assert_eq!(
+            host.to_discovered("other"),
+            DiscoveredHost {
+                name: "vps".into(),
+                target: "vps".into(),
+                detail: "me@192.0.2.10:2222".into(),
             }
         );
         assert_eq!(
@@ -200,5 +297,18 @@ mod tests {
                 port: 22,
             }
         );
+    }
+
+    #[test]
+    fn bounded_resolve_preserves_order() {
+        let input: Vec<String> = (0..20).map(|i| format!("host-{i}")).collect();
+        let out = resolve_with(input.clone(), 4, |name| SshHost {
+            hostname: format!("{name}.internal"),
+            user: "u".into(),
+            port: 22,
+            name,
+        });
+        let got: Vec<String> = out.into_iter().map(|h| h.name).collect();
+        assert_eq!(got, input);
     }
 }

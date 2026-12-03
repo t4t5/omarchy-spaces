@@ -121,7 +121,7 @@ Item {
     omarchyPath: root.omarchyPath
   }
 
-  AddMachine {
+  AddHost {
     controller: controllerItem
   }
 
