@@ -13,7 +13,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::protocol::{GROUP_REPORT_VERSION, GroupReport, WINDOW_REPORT_VERSION, WindowReport};
+use crate::protocol::{
+    COMPANION_REPORT_VERSION, CompanionReport, GROUP_REPORT_VERSION, GroupReport,
+    WINDOW_REPORT_VERSION, WindowReport,
+};
 
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/windows/`: ephemeral report files written
 /// by live window processes and the `space shell` adapter (`<pid>.json`).
@@ -25,6 +28,12 @@ pub fn windows_dir() -> PathBuf {
 /// written by companions (`<id>.json`).
 pub fn groups_dir() -> PathBuf {
     runtime_dir().join("groups")
+}
+
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/companions/`: ephemeral files in which
+/// running companions offer what they can do (`<id>.json`).
+pub fn companions_dir() -> PathBuf {
+    runtime_dir().join("companions")
 }
 
 fn runtime_dir() -> PathBuf {
@@ -144,15 +153,29 @@ pub fn write_group_report(dir: &Path, report: &GroupReport) -> Result<PathBuf> {
     if !valid_group_id(&report.id) {
         bail!("invalid group id '{}'", report.id);
     }
-    let text = serde_json::to_string(report)? + "\n";
+    write_report_file(dir, &report.id, &serde_json::to_string(report)?)
+}
+
+/// Atomically writes a [`CompanionReport`] JSON file under `dir` with mode
+/// `0600`.
+pub fn write_companion_report(dir: &Path, report: &CompanionReport) -> Result<PathBuf> {
+    if !valid_group_id(&report.id) {
+        bail!("invalid companion id '{}'", report.id);
+    }
+    write_report_file(dir, &report.id, &serde_json::to_string(report)?)
+}
+
+/// Writes `<id>.json` under `dir` through a temporary file, so readers never
+/// see half of it.
+fn write_report_file(dir: &Path, id: &str, json: &str) -> Result<PathBuf> {
     fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let tmp = dir.join(format!(
-        ".group-tmp-{}-{}",
+        ".report-tmp-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let path = dir.join(format!("{}.json", report.id));
+    let path = dir.join(format!("{id}.json"));
     let mut file = File::options()
         .create(true)
         .truncate(true)
@@ -160,7 +183,7 @@ pub fn write_group_report(dir: &Path, report: &GroupReport) -> Result<PathBuf> {
         .mode(0o600)
         .open(&tmp)
         .with_context(|| format!("can't write {}", tmp.display()))?;
-    file.write_all(text.as_bytes())
+    file.write_all(format!("{json}\n").as_bytes())
         .with_context(|| format!("can't write {}", tmp.display()))?;
     fs::rename(&tmp, &path).with_context(|| format!("can't replace {}", path.display()))?;
     Ok(path)
@@ -173,9 +196,54 @@ pub fn remove_group_report(dir: &Path, id: &str) {
     }
 }
 
+/// Removes a [`CompanionReport`] file for `id` from `dir`, ignoring missing
+/// files.
+pub fn remove_companion_report(dir: &Path, id: &str) {
+    remove_group_report(dir, id)
+}
+
 /// Reads live [`GroupReport`]s from `dir`, verifying any owning `pid`/`started`.
 /// When `prune` is `true`, files whose owning process has exited are removed.
 pub fn list_live_groups(dir: &Path, prune: bool) -> Vec<GroupReport> {
+    let mut out = list_live_files(dir, prune, GROUP_REPORT_VERSION, |r: &GroupReport| {
+        (r.id.as_str(), r.pid, r.started.as_deref())
+    });
+    out.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| {
+                a.display_label()
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_label().to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// Reads live [`CompanionReport`]s from `dir` by id, verifying any owning
+/// `pid`/`started`. When `prune` is `true`, files whose owning process has
+/// exited are removed.
+pub fn list_live_companions(dir: &Path, prune: bool) -> Vec<CompanionReport> {
+    let mut out = list_live_files(
+        dir,
+        prune,
+        COMPANION_REPORT_VERSION,
+        |r: &CompanionReport| (r.id.as_str(), r.pid, r.started.as_deref()),
+    );
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// The `<id>.json` reports in `dir` that this version can read, whose `id`
+/// matches their file and whose owning process (`owner` gives its id, pid and
+/// start time) is still running.
+fn list_live_files<T: serde::de::DeserializeOwned>(
+    dir: &Path,
+    prune: bool,
+    max_version: u32,
+    owner: impl Fn(&T) -> (&str, Option<u32>, Option<&str>),
+) -> Vec<T> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -198,18 +266,19 @@ pub fn list_live_groups(dir: &Path, prune: bool) -> Vec<GroupReport> {
             continue;
         };
         if let Some(version) = value.get("version").and_then(serde_json::Value::as_u64)
-            && version > u64::from(GROUP_REPORT_VERSION)
+            && version > u64::from(max_version)
         {
             continue;
         }
-        let Ok(report) = serde_json::from_value::<GroupReport>(value) else {
+        let Ok(report) = serde_json::from_value::<T>(value) else {
             continue;
         };
-        if report.id != stem {
+        let (id, pid, started) = owner(&report);
+        if id != stem {
             continue;
         }
-        if let Some(pid) = report.pid {
-            let alive = match report.started.as_deref() {
+        if let Some(pid) = pid {
+            let alive = match started {
                 Some(started) => process_started(pid).as_deref() == Some(started),
                 None => process_started(pid).is_some(),
             };
@@ -222,16 +291,6 @@ pub fn list_live_groups(dir: &Path, prune: bool) -> Vec<GroupReport> {
         }
         out.push(report);
     }
-    out.sort_by(|a, b| {
-        a.order
-            .cmp(&b.order)
-            .then_with(|| {
-                a.display_label()
-                    .to_ascii_lowercase()
-                    .cmp(&b.display_label().to_ascii_lowercase())
-            })
-            .then_with(|| a.id.cmp(&b.id))
-    });
     out
 }
 
@@ -469,7 +528,11 @@ mod tests {
         let mut live = GroupReport::new("hal-1");
         live.label = Some("HAL-1".into());
         live.online = Some(true);
-        live.new_command = Some(vec!["/usr/bin/space-rex".into(), "new".into(), "hal-1".into()]);
+        live.new_command = Some(vec![
+            "/usr/bin/space-rex".into(),
+            "new".into(),
+            "hal-1".into(),
+        ]);
         live.actions = vec![crate::protocol::GroupAction {
             label: "Remove machine".into(),
             command: vec![
@@ -500,6 +563,38 @@ mod tests {
         assert!(write_group_report(dir.path(), &GroupReport::new("../bad")).is_err());
         remove_group_report(dir.path(), "hal-1");
         assert!(list_live_groups(dir.path(), false).is_empty());
+    }
+
+    #[test]
+    fn writes_lists_and_prunes_companion_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+
+        let mut live = CompanionReport::new("rex");
+        live.label = Some("Rex".into());
+        live.add_machine = Some(vec![
+            "/usr/bin/space-rex".into(),
+            "remote".into(),
+            "add".into(),
+        ]);
+        live.pid = Some(pid);
+        live.started = process_started(pid);
+        write_companion_report(dir.path(), &live).unwrap();
+
+        let mut stale = CompanionReport::new("gone");
+        stale.pid = Some(u32::MAX);
+        let stale_path = write_companion_report(dir.path(), &stale).unwrap();
+        // A newer report this version can't read is skipped, not pruned.
+        let newer = dir.path().join("future.json");
+        fs::write(&newer, r#"{"version": 99, "id": "future"}"#).unwrap();
+
+        assert_eq!(list_live_companions(dir.path(), true), vec![live]);
+        assert!(!stale_path.exists());
+        assert!(newer.exists());
+
+        assert!(write_companion_report(dir.path(), &CompanionReport::new("a/b")).is_err());
+        remove_companion_report(dir.path(), "rex");
+        assert!(list_live_companions(dir.path(), false).is_empty());
     }
 
     #[test]

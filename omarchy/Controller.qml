@@ -260,6 +260,24 @@ Item {
     root.iconPreview = ""
   }
 
+  // Whether the "Add a machine" dialog (AddMachine.qml), from the button at
+  // the sidebar's foot, is open, and the companion it adds machines through,
+  // without which there's no dialog.
+  property bool addMachineOpen: false
+  readonly property var machineAdder: Spaces.machineAdder(root.now)
+
+  function openAddMachine() {
+    root.closeMenu()
+    root.closeIconPicker()
+    root.endNaming(false)
+    if (root.sidebar) root.sidebar.cancelSearch()
+    root.addMachineOpen = true
+  }
+
+  function closeAddMachine() {
+    root.addMachineOpen = false
+  }
+
   // Gives the space the icon picked in the picker.
   function pickIcon(icon) {
     var id = root.iconFor

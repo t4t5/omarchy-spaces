@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
-use space_session::{GroupAction, GroupReport};
+use space_session::{CompanionReport, GroupAction, GroupReport};
 
 use crate::live::{Live, Row, Screen, Snapshot, TerminalRow};
 use crate::name;
@@ -36,6 +36,19 @@ pub(crate) struct State<'a> {
     /// Live sidebar groups reported by companions (`groups/<id>.json`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     groups: Vec<Group<'a>>,
+    /// Running companions that offer something in the sidebar
+    /// (`companions/<id>.json`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    companions: Vec<Companion<'a>>,
+}
+
+/// A running companion, and what it offers.
+#[derive(Debug, Serialize)]
+struct Companion<'a> {
+    id: &'a str,
+    label: &'a str,
+    /// Adds a machine, given its name and ssh target.
+    add_machine: &'a [String],
 }
 
 /// A sidebar group (such as a remote machine) reported by a companion.
@@ -136,6 +149,7 @@ pub(crate) fn state<'a>(
     rows: &'a [Row],
     status_changed_at: &HashMap<String, u64>,
     groups: &'a [GroupReport],
+    companions: &'a [CompanionReport],
 ) -> State<'a> {
     let focused = snapshot.screens.iter().find(|screen| screen.focused);
     State {
@@ -152,6 +166,19 @@ pub(crate) fn state<'a>(
             .map(|row| space(row, status_changed_at))
             .collect(),
         groups: groups.iter().map(group).collect(),
+        companions: companions
+            .iter()
+            .filter_map(|report| {
+                Some(Companion {
+                    id: &report.id,
+                    label: report.display_label(),
+                    add_machine: report
+                        .add_machine
+                        .as_deref()
+                        .filter(|argv| !argv.is_empty())?,
+                })
+            })
+            .collect(),
     }
 }
 
@@ -251,7 +278,7 @@ mod tests {
             shows: name::locate(-5, "chat"),
         });
         let live = Live::default();
-        let state = state(&snapshot, &live, &[], &HashMap::new(), &[]);
+        let state = state(&snapshot, &live, &[], &HashMap::new(), &[], &[]);
         assert_eq!(state.focused, Some("eDP-1"));
         assert_eq!(state.monitors[0].space, HOME);
         assert_eq!(state.monitors[0].tab, None);

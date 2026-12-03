@@ -28,8 +28,9 @@ use rex_client as client;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use space_session::{
-    GroupAction, GroupReport, Handle, WindowReport, groups_dir, hyprland_alive, list_live_reports,
-    process_started, remove_group_report, shutting_down, windows_dir, write_group_report,
+    CompanionReport, GroupAction, GroupReport, Handle, WindowReport, companions_dir, groups_dir,
+    hyprland_alive, list_live_reports, process_started, remove_group_report, shutting_down,
+    windows_dir, write_companion_report, write_group_report,
 };
 
 use crate::attach::{current_exe_string, restore_argv};
@@ -1410,11 +1411,32 @@ fn spawn_rex_watcher(
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
+                thread::sleep(
+                    Duration::from_millis(200)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
             }
             backoff = (backoff * 2).min(RECONNECT_MAX);
         }
     });
+}
+
+/// Offers adding machines from the sidebar while the daemon runs; Spaces
+/// stops offering it once the daemon's process is gone.
+fn publish_companion(pid: u32, started: Option<&str>) {
+    let mut report = CompanionReport::new("rex");
+    report.label = Some("Rex".into());
+    report.add_machine = Some(vec![
+        current_exe_string(),
+        "remote".into(),
+        "add".into(),
+        "--check".into(),
+    ]);
+    report.pid = Some(pid);
+    report.started = started.map(String::from);
+    if let Err(err) = write_companion_report(&companions_dir(), &report) {
+        eprintln!("space-rex: failed to write companion report: {err:#}");
+    }
 }
 
 fn publish_remote_group(
@@ -1495,13 +1517,10 @@ fn sync_remotes(
             None => true,
             Some(existing) => {
                 existing.target.endpoint != endpoint
-                    || existing
-                        .remote_cfg
-                        .as_ref()
-                        .is_none_or(|old| {
-                            old.adopt_new_spaces() != rcfg.adopt_new_spaces()
-                                || old.close_on_missing() != rcfg.close_on_missing()
-                        })
+                    || existing.remote_cfg.as_ref().is_none_or(|old| {
+                        old.adopt_new_spaces() != rcfg.adopt_new_spaces()
+                            || old.close_on_missing() != rcfg.close_on_missing()
+                    })
             }
         };
         if !needs_restart {
@@ -1610,6 +1629,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     let cfg_path = config_path();
     let daemon_pid = std::process::id();
     let daemon_started = process_started(daemon_pid);
+    publish_companion(daemon_pid, daemon_started.as_deref());
 
     let local_target = ServerTarget::local(opts.socket.clone(), opts.explicit_socket.clone());
     let local_stop = Arc::new(AtomicBool::new(false));
@@ -1740,8 +1760,9 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         }
 
         // Reconcile local and each remote worker.
-        let mut all_workers: Vec<&mut ServerWorker> =
-            std::iter::once(&mut local).chain(remotes.values_mut()).collect();
+        let mut all_workers: Vec<&mut ServerWorker> = std::iter::once(&mut local)
+            .chain(remotes.values_mut())
+            .collect();
         let all_live_reports = list_live_reports(&reports_dir);
 
         for worker in &mut all_workers {
@@ -1891,13 +1912,7 @@ fn execute_action(
         Action::AdoptNewTab { space_id, block } => {
             let attach = restore_argv(&block.block_id, target.restore.as_ref());
             let dir = (!is_remote).then_some(block.dir.as_deref()).flatten();
-            match spaces::new_tab(
-                &space_id,
-                dir,
-                block.window_label.as_deref(),
-                true,
-                &attach,
-            ) {
+            match spaces::new_tab(&space_id, dir, block.window_label.as_deref(), true, &attach) {
                 Ok(created) => {
                     reconciler.note_adopted(&block.session_id, &created.space);
                     true
@@ -3532,11 +3547,20 @@ mod tests {
         let after_grace = t0 + REMOTE_NEW_BLOCK_GRACE + Duration::from_millis(50);
         let live = HashSet::new();
 
-        let mut local_space = space_with("s1", "local-app", Some("session:s1"), &[("0x1", "block:b1")]);
+        let mut local_space = space_with(
+            "s1",
+            "local-app",
+            Some("session:s1"),
+            &[("0x1", "block:b1")],
+        );
         local_space.meta.remove(REX_HOST_META_KEY);
 
-        let mut remote_space =
-            space_with("s2", "remote-api", Some("session:s1"), &[("0x2", "hal-1:block:b1")]);
+        let mut remote_space = space_with(
+            "s2",
+            "remote-api",
+            Some("session:s1"),
+            &[("0x2", "hal-1:block:b1")],
+        );
         remote_space
             .meta
             .insert(REX_HOST_META_KEY.into(), json!("hal-1"));
@@ -3564,19 +3588,49 @@ mod tests {
 
         // Both servers happen to have session:s1 / block:b1, plus remote has an
         // unattached session:s2 / block:b2.
-        local.on_rex_event(RexEvent::Up(rex_block("block:b1", "session:s1", Some("w1"), Some("local-app"))), t0);
+        local.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:s1",
+                Some("w1"),
+                Some("local-app"),
+            )),
+            t0,
+        );
         local.on_rex_event(RexEvent::Ready, t0);
 
-        remote.on_rex_event(RexEvent::Up(rex_block("block:b1", "session:s1", Some("w1"), Some("remote-api"))), t0);
-        remote.on_rex_event(RexEvent::Up(rex_block("block:b2", "session:s2", Some("w2"), Some("remote-new"))), t0);
+        remote.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b1",
+                "session:s1",
+                Some("w1"),
+                Some("remote-api"),
+            )),
+            t0,
+        );
+        remote.on_rex_event(
+            RexEvent::Up(rex_block(
+                "block:b2",
+                "session:s2",
+                Some("w2"),
+                Some("remote-new"),
+            )),
+            t0,
+        );
         remote.on_rex_event(RexEvent::Ready, t0);
 
         // Local sees only s1/0x1 attached, doesn't touch s2 or remote blocks.
-        assert_eq!(local.attached.get("block:b1").map(|a| a.space_id.as_str()), Some("s1"));
+        assert_eq!(
+            local.attached.get("block:b1").map(|a| a.space_id.as_str()),
+            Some("s1")
+        );
         assert!(local.plan(after_grace, &live, true).is_empty());
 
         // Remote sees only s2/0x2 attached, and adopts its unattached block:b2 into a new space.
-        assert_eq!(remote.attached.get("block:b1").map(|a| a.space_id.as_str()), Some("s2"));
+        assert_eq!(
+            remote.attached.get("block:b1").map(|a| a.space_id.as_str()),
+            Some("s2")
+        );
         let actions = remote.plan(after_grace, &live, true);
         assert_eq!(actions.len(), 1);
         assert!(matches!(

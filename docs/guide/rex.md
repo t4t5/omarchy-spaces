@@ -80,13 +80,13 @@ systemctl --user daemon-reload
 You can connect to Rex servers running on other computers over SSH (`ssh://`) and have them show up as collapsible machine groups in the Spaces sidebar.
 
 1. Make sure passwordless SSH works to the remote machine (e.g. `ssh hal-1`) and that `rex` is installed and running there (`rex server install`).
-2. Add the remote machine:
+2. Expand the sidebar and click the globe at the right of its search, then **Add** a host from your ssh config or type how ssh reaches it. If ssh needs something from you first, such as a password or accepting a new host key, the dialog says what to run in a terminal. Or add it from the command line:
 
 ```sh
 space rex remote add hal-1 hal-1
 ```
 
-You can also pass a full endpoint such as `user@hal-1:2222`, `ssh://hal-1/run/user/1000/rex/server.sock`, or `tcp://10.0.0.5:7297`, and customize `--label`, `--icon`, `--no-adopt`, or `--no-close`. Remotes are saved in `~/.config/omarchy-spaces/rex.toml` and picked up live by `space-rex.service`.
+You can also pass a full endpoint such as `user@hal-1:2222`, `ssh://hal-1/run/user/1000/rex/server.sock`, or `tcp://10.0.0.5:7297`, and customize `--label`, `--icon`, `--no-adopt`, or `--no-close`. `--check` only adds it once ssh gets in without asking anything and Rex answers there, as the sidebar adds machines. Remotes are saved in `~/.config/omarchy-spaces/rex.toml` and picked up live by `space-rex.service`.
 
 Once connected, existing Rex sessions on `hal-1` appear in the sidebar under a collapsible **hal-1** group with an online indicator and a `+` button to start a new space there (or run `space rex new hal-1`). Opening new tabs or splits inside a remote space (`Super+T`, `Super+Enter`) automatically creates them on that remote machine.
 

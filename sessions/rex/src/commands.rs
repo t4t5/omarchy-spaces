@@ -12,7 +12,8 @@ use std::env;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rex_client::{self as client, ShellBlockOptions};
@@ -430,6 +431,7 @@ fn fetch_listed_sessions(target: &ServerTarget) -> Result<Vec<ListedSession>> {
 pub struct RemoteAddArgs {
     pub name: String,
     pub endpoint: String,
+    pub check: bool,
     pub label: Option<String>,
     pub icon: Option<String>,
     pub no_adopt: bool,
@@ -439,6 +441,9 @@ pub struct RemoteAddArgs {
 pub fn remote_add(args: RemoteAddArgs) -> Result<()> {
     validate_remote_name(&args.name)?;
     let parsed = parse_remote_endpoint(&args.endpoint)?;
+    if args.check {
+        check_remote(&args.name, &parsed)?;
+    }
     let path = config_path();
     let mut cfg = RexConfig::load_from(&path)?;
     cfg.remotes.insert(
@@ -454,6 +459,91 @@ pub fn remote_add(args: RemoteAddArgs) -> Result<()> {
     cfg.save_to(&path)?;
     println!("Added remote '{}' ({})", args.name, parsed.address());
     Ok(())
+}
+
+/// How long `remote add --check` waits for the machine and its Rex server.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Exits 3 on the remote host when Rex isn't installed where the daemon looks
+/// for it (`rex-client`'s dial script).
+const REX_INSTALLED_CHECK: &str =
+    r#"sh -c 'command -v rex >/dev/null 2>&1 || test -x "$HOME/.local/bin/rex" || exit 3'"#;
+
+/// Fails, saying what to do in a terminal, unless the daemon could reach Rex
+/// on `endpoint` as it does, without asking anyone anything: for the sidebar's
+/// "Add a machine" dialog, which can't answer ssh's prompts.
+fn check_remote(name: &str, endpoint: &client::Endpoint) -> Result<()> {
+    if let client::Endpoint::Ssh { target, port, .. } = endpoint {
+        let ssh = env::var("REX_SSH")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ssh".into());
+        let mut cmd = Command::new(&ssh);
+        cmd.args(["-T", "-o", "BatchMode=yes"])
+            .arg("-o")
+            .arg(format!("ConnectTimeout={}", CHECK_TIMEOUT.as_secs()));
+        if let Some(port) = port {
+            cmd.arg("-p").arg(port.to_string());
+        }
+        let output = cmd
+            .arg("--")
+            .arg(target)
+            .arg(REX_INSTALLED_CHECK)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+            .with_context(|| format!("can't run `{ssh}`"))?;
+        let ssh_line = match port {
+            Some(port) => format!("ssh -p {port} {target}"),
+            None => format!("ssh {target}"),
+        };
+        match output.status.code() {
+            Some(0) => {}
+            Some(3) => bail!(
+                "Rex isn't installed on {name}. Install it there and run `rex server install`, then add it again."
+            ),
+            // ssh's own failures are 255; anything else came from the host,
+            // which let ssh in but didn't run the check (a git server, say).
+            Some(code) if code != 255 => {
+                bail!("Couldn't run commands on {name} over ssh, so Rex can't run there.")
+            }
+            _ => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!("{}", ssh_failure(name, &ssh_line, &stderr));
+            }
+        }
+    }
+    match client::RexControl::connect(endpoint, Some(CHECK_TIMEOUT)) {
+        Ok(ctrl) => {
+            ctrl.close();
+            Ok(())
+        }
+        Err(_) if matches!(endpoint, client::Endpoint::Ssh { .. }) => {
+            bail!("Rex isn't running on {name}. Run `rex server install` there, then add it again.")
+        }
+        Err(err) => bail!("Couldn't reach Rex on {name}: {err}"),
+    }
+}
+
+/// Why ssh couldn't get in, from what it printed: a prompt it wasn't allowed
+/// to ask, which `ssh_line` in a terminal answers, or another failure.
+fn ssh_failure(name: &str, ssh_line: &str, stderr: &str) -> String {
+    const PROMPTS: [&str; 5] = [
+        "Permission denied",
+        "Host key verification failed",
+        "REMOTE HOST IDENTIFICATION HAS CHANGED",
+        "host key is known",
+        "passphrase",
+    ];
+    if PROMPTS.iter().any(|p| stderr.contains(p)) {
+        return format!(
+            "Couldn't add {name} here: ssh needs you to answer something (a password or a new host key). Run `{ssh_line}` in a terminal, then add it again."
+        );
+    }
+    match stderr.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        Some(why) => format!("Couldn't reach {name}: {why}"),
+        None => format!("Couldn't reach {name} over ssh."),
+    }
 }
 
 pub fn remote_rm(name: &str) -> Result<()> {
@@ -530,6 +620,36 @@ mod tests {
     use super::*;
     use space_session::{Handle, WindowInfo};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn says_what_to_do_when_ssh_cant_get_in() {
+        let asks = ssh_failure(
+            "nas",
+            "ssh nas",
+            "Warning: something\nHost key verification failed.\n",
+        );
+        assert!(asks.contains("Run `ssh nas` in a terminal"), "{asks}");
+        assert!(
+            ssh_failure(
+                "box",
+                "ssh -p 2222 me@box",
+                "me@box: Permission denied (publickey,password)."
+            )
+            .contains("`ssh -p 2222 me@box`")
+        );
+        assert_eq!(
+            ssh_failure(
+                "box",
+                "ssh box",
+                "ssh: Could not resolve hostname box: Name or service not known\n\n"
+            ),
+            "Couldn't reach box: ssh: Could not resolve hostname box: Name or service not known"
+        );
+        assert_eq!(
+            ssh_failure("box", "ssh box", ""),
+            "Couldn't reach box over ssh."
+        );
+    }
 
     #[test]
     fn finds_sibling_rex_block_on_same_tab_for_splits() {

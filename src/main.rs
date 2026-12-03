@@ -6,7 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use clap::{Parser, Subcommand};
 
-use omarchy_spaces::{commands, events, name, shell, watch};
+use omarchy_spaces::{commands, events, name, shell, ssh_hosts, watch};
 
 /// Spaces for Hyprland: a set of tabs for each thing you work on.
 #[derive(Parser)]
@@ -182,6 +182,10 @@ enum Cmd {
     /// 1, 2, 3, ... again, closing the gap one that ended left.
     #[command(hide = true)]
     Renumber,
+    /// Run by the sidebar's "Add a machine" dialog: print the hosts your ssh
+    /// config names, as JSON, with what `ssh -G` resolves each to.
+    #[command(hide = true)]
+    SshHosts,
     /// Open, go to, name, arrange, close and move tabs. A tab is given by its
     /// id, as `space ls --json` shows it.
     #[command(subcommand)]
@@ -460,6 +464,7 @@ fn main() -> ExitCode {
             | Cmd::Watch { .. }
             | Cmd::Shell { .. }
             | Cmd::Renumber
+            | Cmd::SshHosts
     ) && !std::io::stderr().is_terminal();
 
     let result = match cli.command {
@@ -541,6 +546,7 @@ fn main() -> ExitCode {
             command,
         } => shell::shell(in_shell, resume, command),
         Cmd::Renumber => commands::renumber(),
+        Cmd::SshHosts => ssh_hosts::print(),
         Cmd::Tab(command) => run_tab(command),
         Cmd::Window(WindowCmd::Ls { json }) => commands::list_windows(json),
         Cmd::Window(WindowCmd::Send {

@@ -71,6 +71,12 @@ pub fn groups_dir() -> PathBuf {
     runtime_dir().join("groups")
 }
 
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/companions/`: ephemeral files in which
+/// running companions offer what they can do (`<id>.json`).
+pub fn companions_dir() -> PathBuf {
+    runtime_dir().join("companions")
+}
+
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/restoring`: there while `space restore`
 /// opens a saved session, holding its process id and start time, so
 /// `space events` can say a restore is running.

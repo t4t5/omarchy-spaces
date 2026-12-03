@@ -5,7 +5,7 @@
 const VERSION = 2
 
 // Before there is any.
-export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [] }
+export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], companions: [] }
 const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
 
 // A line of `space watch`, or throws with a readable message:
@@ -70,7 +70,82 @@ export function parseState(text) {
         terminals: parseTerminals(row.terminals),
       })),
     groups: parseGroups(state.groups),
+    companions: parseCompanions(state.companions),
   }
+}
+
+// The running companions that offer something: for now, adding a machine,
+// whose command needs at least a program.
+function parseCompanions(list) {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((c) => c && typeof c.id === "string" && c.id !== "" && Array.isArray(c.add_machine))
+    .map((c) => ({
+      id: c.id,
+      label: typeof c.label === "string" && c.label ? c.label : c.id,
+      addMachine: c.add_machine.map(String).filter(Boolean),
+    }))
+    .filter((c) => c.addMachine.length > 0)
+}
+
+// The companion the sidebar's "Add a machine" dialog adds machines through:
+// the first that offers it, by id. `null` when none does, and the sidebar
+// then has no button for it.
+export function machineAdder(state) {
+  const companions = state && Array.isArray(state.companions) ? state.companions : []
+  return companions.find((c) => Array.isArray(c.addMachine) && c.addMachine.length > 0) || null
+}
+
+// The hosts `space ssh-hosts` printed, each with what to show beside its
+// name: who it logs in as, left out when that's you (`localUser`), where it
+// reaches, and a port other than 22.
+export function parseSshHosts(text, localUser) {
+  let list
+  try {
+    list = JSON.parse(String(text || ""))
+  } catch (e) {
+    return []
+  }
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((h) => h && typeof h.name === "string" && h.name !== "")
+    .map((h) => {
+      const user = typeof h.user === "string" ? h.user : ""
+      const hostname = typeof h.hostname === "string" && h.hostname ? h.hostname : h.name
+      const port = typeof h.port === "number" && h.port !== 22 ? ":" + h.port : ""
+      const who = user && user !== localUser ? user + "@" : ""
+      return { name: h.name, detail: who + hostname + port }
+    })
+}
+
+// The name a machine typed as ssh reaches it (`user@host:2222`,
+// `ssh://user@host:2222/socket`) is added under: its host, as the sidebar
+// shows it. "" when there's none to be had.
+export function machineName(target) {
+  let rest = String(target || "").trim().replace(/^ssh:\/\//, "")
+  rest = rest.split("/")[0]
+  rest = rest.slice(rest.lastIndexOf("@") + 1)
+  // An IPv6 address in brackets keeps its colons.
+  const bracketed = /^\[([^\]]+)\]/.exec(rest)
+  const host = bracketed ? bracketed[1] : rest.split(":")[0]
+  return host.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[.-]+/, "").slice(0, 64)
+}
+
+// What adding a machine failed with, from the add command's stderr: its last
+// line, without the `<program>: ` errors start with.
+export function addFailure(stderr, command) {
+  const lines = String(stderr || "").split("\n").map((l) => l.trim()).filter(Boolean)
+  const last = lines.length > 0 ? lines[lines.length - 1] : ""
+  if (!last) return "Couldn't add it."
+  const program = String((command && command[0]) || "").split("/").pop()
+  return program && last.startsWith(program + ": ") ? last.slice(program.length + 2) : last
+}
+
+// The command a failure says to run (its first `code`), for its Copy button.
+// "" when it says none.
+export function suggestedCommand(message) {
+  const found = /`([^`]+)`/.exec(String(message || ""))
+  return found ? found[1] : ""
 }
 
 function parseGroups(list) {

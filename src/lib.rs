@@ -28,6 +28,7 @@ pub mod session;
 pub mod shell;
 pub mod sound;
 pub mod spaces;
+pub mod ssh_hosts;
 pub mod state;
 pub mod status;
 pub mod tabs;

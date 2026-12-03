@@ -77,6 +77,7 @@ pub fn watch(sounds: bool) -> Result<()> {
     let state_dir = paths::state_dir();
     let status_dir = paths::status_dir();
     let groups_dir = paths::groups_dir();
+    let companions_dir = paths::companions_dir();
 
     // What spaces.json held before the snapshot was taken.
     let mut known = Store::load(&state_dir)?.spaces;
@@ -324,6 +325,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             &rows,
             &status_changed,
             &groups,
+            &space_session::list_live_companions(&companions_dir, true),
         ))?;
         if json != printed {
             // Nobody reading any more: done.

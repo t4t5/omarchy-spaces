@@ -121,6 +121,10 @@ Item {
     omarchyPath: root.omarchyPath
   }
 
+  AddMachine {
+    controller: controllerItem
+  }
+
   // What the sidebar and the bar show, kept current by `space watch`
   // (TabsWidget.qml reaches it through the shell).
   Watch {

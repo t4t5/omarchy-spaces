@@ -237,6 +237,9 @@ Item {
           anchors.fill: parent
           sourceComponent: SidebarSearch {
             sidebar: root.sidebar
+            controller: root.controller
+            screen: root.screen
+            textShown: root.textShown
             settings: blockHost.entrySettings
             foreground: root.foreground
             accent: root.accent

@@ -123,6 +123,11 @@ enum RemoteCmd {
         /// Closing local windows/spaces detaches instead of closing blocks/sessions on this remote.
         #[arg(long)]
         no_close: bool,
+        /// Only add it once ssh reaches it without prompting and Rex answers
+        /// there, saying what to do otherwise (as the sidebar's "Add a
+        /// machine" dialog adds machines).
+        #[arg(long)]
+        check: bool,
     },
     /// Remove a remote Rex server from rex.toml.
     Rm {
@@ -235,9 +240,11 @@ fn main() -> ExitCode {
                 icon,
                 no_adopt,
                 no_close,
+                check,
             } => commands::remote_add(commands::RemoteAddArgs {
                 name,
                 endpoint,
+                check,
                 label,
                 icon,
                 no_adopt,

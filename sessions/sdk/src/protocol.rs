@@ -13,12 +13,19 @@ pub const WINDOW_REPORT_VERSION: u32 = 1;
 /// Version of the ephemeral `groups/<id>.json` sidebar group report file.
 pub const GROUP_REPORT_VERSION: u32 = 1;
 
+/// Version of the ephemeral `companions/<id>.json` companion report file.
+pub const COMPANION_REPORT_VERSION: u32 = 1;
+
 fn default_window_report_version() -> u32 {
     WINDOW_REPORT_VERSION
 }
 
 fn default_group_report_version() -> u32 {
     GROUP_REPORT_VERSION
+}
+
+fn default_companion_report_version() -> u32 {
+    COMPANION_REPORT_VERSION
 }
 
 /// Identifies one live session item inside a companion tool.
@@ -143,6 +150,53 @@ impl GroupReport {
             order: 0,
             new_command: None,
             actions: Vec::new(),
+            pid: None,
+            started: None,
+        }
+    }
+
+    pub fn display_label(&self) -> &str {
+        self.label
+            .as_deref()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or(&self.id)
+    }
+}
+
+/// Ephemeral report written atomically by a running companion under
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/companions/<id>.json`, offering what it can
+/// do from Spaces' own surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionReport {
+    #[serde(default = "default_companion_report_version")]
+    pub version: u32,
+    /// Stable companion identifier, also the file's stem (such as `rex`).
+    pub id: String,
+    /// Display name (defaults to `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Command that adds a machine, run by the sidebar's "Add a machine"
+    /// dialog with the machine's name and its ssh target appended. It must
+    /// not prompt: it exits 0 once the machine is added, or prints why not on
+    /// its last line of stderr and exits non-zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_machine: Option<Vec<String>>,
+    /// Owning process PID, so Spaces ignores (and prunes) the report once its
+    /// companion exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// `/proc/<pid>/stat` start time matching `pid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+}
+
+impl CompanionReport {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            version: COMPANION_REPORT_VERSION,
+            id: id.into(),
+            label: None,
+            add_machine: None,
             pid: None,
             started: None,
         }
