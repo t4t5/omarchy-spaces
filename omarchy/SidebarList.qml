@@ -366,7 +366,7 @@ Item {
       anchors.fill: parent
       model: root.sidebar.shownItems
       clip: true
-      spacing: Style.spacing.xxs
+      spacing: 0
       boundsBehavior: Flickable.StopAtBounds
       interactive: root.dragFrom < 0
 
@@ -886,12 +886,10 @@ Item {
         footer: Item {
           visible: root.showNewSpace
           width: ListView.view ? ListView.view.width : 0
-          height: root.showNewSpace ? root.rowHeight + Style.spacing.xxs : 0
+          height: root.showNewSpace ? root.rowHeight : 0
 
           Item {
-            y: Style.spacing.xxs
-            width: parent.width
-            height: Math.max(0, parent.height - y)
+            anchors.fill: parent
 
             ControlBox {
               lit: plusMouse.containsMouse
