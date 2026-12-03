@@ -463,15 +463,16 @@ Item {
                 font.pixelSize: Math.max(12, Math.round(Style.font.icon * 0.82))
               }
 
-              // Compact online/offline dot on the rail when collapsed.
+              // Compact offline dot on the rail when collapsed (online is the
+              // default, so it stays quiet until the sidebar is expanded).
               Rectangle {
-                visible: groupHeader.onlineKnown && root.expansion < 0.5
+                visible: groupHeader.onlineKnown && !groupHeader.isOnline && root.expansion < 0.5
                 width: 6
                 height: 6
                 radius: 3
                 x: Math.round(root.slot / 2 + 4)
                 y: Math.round(parent.height / 2 + 2)
-                color: groupHeader.isOnline ? root.onlineColor : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
+                color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
                 opacity: 1 - root.expansion * 2
               }
             }
