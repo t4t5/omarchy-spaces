@@ -333,7 +333,8 @@ pub fn ls(
         return ls_single(&local, json_output);
     }
 
-    let mut targets: Vec<ServerTarget> = vec![ServerTarget::local(default_socket.to_path_buf(), None)];
+    let mut targets: Vec<ServerTarget> =
+        vec![ServerTarget::local(default_socket.to_path_buf(), None)];
     for name in config.remotes.keys() {
         if let Ok(Some(target)) = config.remote_target(name) {
             targets.push(target);
@@ -582,7 +583,10 @@ mod tests {
             find_tab_rex_anchor(&space, &split_place, Some("hal-1")),
             Some("block:r1")
         );
-        assert_eq!(find_tab_rex_anchor(&space, &split_place, Some("other")), None);
+        assert_eq!(
+            find_tab_rex_anchor(&space, &split_place, Some("other")),
+            None
+        );
 
         // Fresh tab has no sibling anchor -> opens a new Rex window.
         let new_tab = CurrentPlace {

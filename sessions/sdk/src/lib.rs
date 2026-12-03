@@ -9,8 +9,8 @@ pub mod spaces;
 pub mod tty;
 
 pub use protocol::{
-    GROUP_REPORT_VERSION, GroupReport, Handle, Restore, WINDOW_REPORT_VERSION, WindowReport,
-    deserialize_restore,
+    GROUP_REPORT_VERSION, GroupAction, GroupReport, Handle, Restore, WINDOW_REPORT_VERSION,
+    WindowReport, deserialize_restore,
 };
 pub use runtime::{
     ReportGuard, build_interactive_argv, build_resume_interactive_argv, groups_dir, hyprland_alive,

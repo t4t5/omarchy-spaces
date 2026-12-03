@@ -75,8 +75,8 @@ impl SshStream {
         timeout: Option<Duration>,
     ) -> io::Result<Self> {
         let custom_ssh = std::env::var("REX_SSH").ok().filter(|s| !s.is_empty());
-        let multiplex = custom_ssh.is_none()
-            && std::env::var("REX_SSH_MULTIPLEX").as_deref() != Ok("0");
+        let multiplex =
+            custom_ssh.is_none() && std::env::var("REX_SSH_MULTIPLEX").as_deref() != Ok("0");
         let ssh = custom_ssh.unwrap_or_else(|| "ssh".into());
         let mut cmd = Command::new(&ssh);
         cmd.arg("-T")

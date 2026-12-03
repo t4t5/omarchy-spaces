@@ -90,7 +90,7 @@ You can also pass a full endpoint such as `user@hal-1:2222`, `ssh://hal-1/run/us
 
 Once connected, existing Rex sessions on `hal-1` appear in the sidebar under a collapsible **hal-1** group with an online indicator and a `+` button to start a new space there (or run `space rex new hal-1`). Opening new tabs or splits inside a remote space (`Super+T`, `Super+Enter`) automatically creates them on that remote machine.
 
-To list or remove configured remotes:
+To remove one, right-click its group header and pick **Remove machine**. To list or remove configured remotes from the command line:
 
 ```sh
 space rex remote ls

@@ -303,7 +303,9 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             .filter(|c| !c.is_empty())
             .map(Folder::here);
         let folder_source = match &fake_report {
-            Some(rep) => report_folder_source(reported_folder.as_deref(), checkout.as_ref(), rep.remote),
+            Some(rep) => {
+                report_folder_source(reported_folder.as_deref(), checkout.as_ref(), rep.remote)
+            }
             None => FolderSource::Local,
         };
         let cwd = reported_folder

@@ -167,8 +167,13 @@ fn main() -> ExitCode {
         } => {
             let cfg = RexConfig::load_or_default();
             let server_arg = remote.or(explicit_server);
-            resolve_target(&cfg, server_arg.as_deref(), explicit_socket.as_deref(), socket)
-                .and_then(|server| commands::new_space(server, name.as_deref(), silent))
+            resolve_target(
+                &cfg,
+                server_arg.as_deref(),
+                explicit_socket.as_deref(),
+                socket,
+            )
+            .and_then(|server| commands::new_space(server, name.as_deref(), silent))
         }
         Cmd::Attach {
             target,
@@ -185,17 +190,22 @@ fn main() -> ExitCode {
                 None => (None, None),
             };
             let server_arg = explicit_server.or(inferred_server);
-            resolve_target(&cfg, server_arg.as_deref(), explicit_socket.as_deref(), socket)
-                .and_then(|server| {
-                    attach::run(attach::AttachOptions {
-                        server,
-                        state_dir: windows_dir(),
-                        target: clean_target,
-                        session_hint: None,
-                        close_on_hangup,
-                        reconnect: !no_reconnect,
-                    })
+            resolve_target(
+                &cfg,
+                server_arg.as_deref(),
+                explicit_socket.as_deref(),
+                socket,
+            )
+            .and_then(|server| {
+                attach::run(attach::AttachOptions {
+                    server,
+                    state_dir: windows_dir(),
+                    target: clean_target,
+                    session_hint: None,
+                    close_on_hangup,
+                    reconnect: !no_reconnect,
                 })
+            })
         }
         Cmd::Ls { json } => {
             let cfg = RexConfig::load_or_default();

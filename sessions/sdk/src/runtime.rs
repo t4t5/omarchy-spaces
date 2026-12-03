@@ -470,6 +470,16 @@ mod tests {
         live.label = Some("HAL-1".into());
         live.online = Some(true);
         live.new_command = Some(vec!["/usr/bin/space-rex".into(), "new".into(), "hal-1".into()]);
+        live.actions = vec![crate::protocol::GroupAction {
+            label: "Remove machine".into(),
+            command: vec![
+                "/usr/bin/space-rex".into(),
+                "remote".into(),
+                "rm".into(),
+                "hal-1".into(),
+            ],
+            icon: None,
+        }];
         live.pid = Some(pid);
         live.started = Some(started);
         let live_path = write_group_report(dir.path(), &live).unwrap();

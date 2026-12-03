@@ -434,6 +434,7 @@ Item {
             readonly property bool onlineKnown: entryItem.isGroup && entryItem.modelData.online !== null && entryItem.modelData.online !== undefined
             readonly property bool isOnline: entryItem.isGroup && entryItem.modelData.online === true
             readonly property bool canCreate: entryItem.isGroup && !!entryItem.modelData.newCommand && entryItem.modelData.newCommand.length > 0 && entryItem.modelData.online !== false
+            readonly property bool menuOpen: entryItem.isGroup && !!root.controller && root.controller.menuGroupFor !== "" && root.controller.menuGroupFor === entryItem.modelData.id
             readonly property string tip: {
               if (!entryItem.isGroup) return ""
               var label = String(entryItem.modelData.label || "")
@@ -446,7 +447,7 @@ Item {
               width: Math.min(parent.width, root.highlightWidth)
               height: parent.height
               radius: Style.cornerRadius
-              color: groupMouse.containsMouse && !groupAddMouse.containsMouse ? root.hoverBackground : "transparent"
+              color: groupHeader.menuOpen || (groupMouse.containsMouse && !groupAddMouse.containsMouse) ? root.hoverBackground : "transparent"
             }
 
             // Placed before the `+` button's Row so clicking `+` creates a space
@@ -455,12 +456,25 @@ Item {
               id: groupMouse
               anchors.fill: parent
               hoverEnabled: true
+              acceptedButtons: Qt.LeftButton | Qt.RightButton
               cursorShape: Qt.PointingHandCursor
               onContainsMouseChanged: {
                 if (containsMouse) root.showTip(groupHeader.tip, groupHeader.mapToItem(null, 0, groupHeader.height / 2).y)
                 else root.hideTip(groupHeader.tip)
               }
-              onClicked: if (entryItem.isGroup) root.sidebar.toggleGroup(entryItem.modelData.id)
+              onClicked: function(mouse) {
+                if (!entryItem.isGroup) return
+                if (mouse.button !== Qt.RightButton) {
+                  root.sidebar.toggleGroup(entryItem.modelData.id)
+                  return
+                }
+                // Its companion's menu items, if it reports any (see the
+                // space row's for the coordinates).
+                var group = (root.sidebar.groups || []).find(function(g) { return g.id === entryItem.modelData.id })
+                if (!root.controller || Spaces.groupActions(group).length === 0) return
+                var at = groupMouse.mapToItem(null, mouse.x, mouse.y)
+                root.controller.openGroupMenu(entryItem.modelData.id, at.x, at.y, root.screen)
+              }
             }
 
             // Group icon (monitor for local, server for remote), centred in the rail slot.

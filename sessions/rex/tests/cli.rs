@@ -1237,7 +1237,11 @@ fn remote_cli_and_daemon_publish_group_and_adopt_remote_sessions() {
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()
         .unwrap();
-    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+    assert!(
+        add.status.success(),
+        "{}",
+        String::from_utf8_lossy(&add.stderr)
+    );
 
     let ls = Command::new(space_rex_bin())
         .args(["remote", "ls", "--json"])
@@ -1372,7 +1376,10 @@ esac
         libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM);
     }
     let _ = daemon.wait();
-    assert!(!group_file.exists(), "daemon shutdown should remove group file");
+    assert!(
+        !group_file.exists(),
+        "daemon shutdown should remove group file"
+    );
     server.join().unwrap();
 
     let rm = Command::new(space_rex_bin())

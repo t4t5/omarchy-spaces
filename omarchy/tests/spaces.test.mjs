@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -620,7 +620,14 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
     { id: "s4", label: "orphan", meta: { group: "old-box" } },
   ], {
     groups: [
-      { id: "hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"] },
+      {
+        id: "hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"],
+        actions: [
+          { label: "Remove machine", icon: "\u{f01b4}", command: ["/bin/space-rex", "remote", "rm", "hal-1"] },
+          { label: "No command", command: [] },
+          { command: ["true"] },
+        ],
+      },
       { id: "vps", label: "VPS", online: true, new_command: ["/bin/space-rex", "new", "vps"] },
       { id: "sleepy", label: "Sleepy", online: false, status: "offline", new_command: ["/bin/space-rex", "new", "sleepy"] },
     ],
@@ -629,6 +636,14 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
   assert.equal(hasGroups(state.spaces, state.groups), true)
   assert.equal(hasGroups([{ id: "home", meta: {} }], []), false)
   assert.equal(spaceGroup(state.spaces[2]), "hal-1")
+
+  // A group's menu: its valid reported items, run by index; none when it
+  // reports none, or no companion reports it.
+  assert.deepEqual(groupActions(state.groups[0]).map((a) => [a.id, a.label, a.icon, a.command]), [
+    ["group:0", "Remove machine", "\u{f01b4}", ["/bin/space-rex", "remote", "rm", "hal-1"]],
+  ])
+  assert.deepEqual(groupActions(state.groups[1]), [])
+  assert.deepEqual(groupActions(null), [])
 
   // Ungrouped mode produces plain space items only.
   const flat = sidebarItems([{ id: "home", label: "home", meta: {} }, { id: "s1", label: "app", meta: {} }], [], [], "")

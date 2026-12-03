@@ -105,12 +105,15 @@ Companions that manage remote machines or separate clusters of spaces can group 
   "online": true,
   "status": "connected",
   "new_command": ["/usr/bin/space-rex", "new", "hal-1"],
+  "actions": [
+    { "label": "Remove machine", "icon": "󰆴", "command": ["/usr/bin/space-rex", "remote", "rm", "hal-1"] }
+  ],
   "pid": 12345,
   "started": "987654"
 }
 ```
 
-When any group file exists (or any space has `meta.group`), the sidebar groups ungrouped spaces under **This computer** and each group under a collapsible header with its icon, online/offline indicator, and `+` action (`new_command`). If `pid` and `started` are set, `space watch` automatically prunes the group file if the companion exits.
+When any group file exists (or any space has `meta.group`), the sidebar groups ungrouped spaces under **This computer** and each group under a collapsible header with its icon, online/offline indicator, `+` action (`new_command`), and a right-click menu of the group's `actions` (each a `label`, a `command` Spaces runs when it's picked, and an optional `icon`). If `pid` and `started` are set, `space watch` automatically prunes the group file if the companion exits.
 
 Spaces keeps each group's spaces together in its one order (this computer's, then reported groups by `order`, label and id, then unreported groups by id), so `space next`, `space prev` and `space go --nth` walk the spaces as the sidebar shows them. The sidebar only adds headers where the group changes; it never reorders spaces itself. See [Order](../guide/cli.md#order).
 

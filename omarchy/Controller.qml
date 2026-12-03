@@ -50,8 +50,17 @@ Item {
   readonly property var menuTab: root.menuTabAt ? root.menuTabAt.tab : null
   // Gone to another space, or the tab ended: the menu doesn't come back.
   onMenuTabChanged: if (!root.menuTab && root.menuTabFor) root.closeMenu()
+  // Or, opened on a group's header in the sidebar, its id and the group its
+  // companion reports, whose menu items it gives (Spaces.groupActions).
+  property string menuGroupFor: ""
+  readonly property var menuGroup: root.menuGroupFor
+    ? (root.now.groups || []).find(function(g) { return g.id === root.menuGroupFor }) || null
+    : null
+  // Its companion stopped reporting it: the menu goes.
+  onMenuGroupChanged: if (!root.menuGroup && root.menuGroupFor) root.closeMenu()
   readonly property var menuActions: root.menuTabFor
     ? Spaces.tabActions(root.menuTab, root.menuTabAt ? root.menuTabAt.monitor : root.here, root.moveTargets.length > 0)
+    : root.menuGroupFor ? Spaces.groupActions(root.menuGroup)
     : Spaces.rowActions(root.menuRow)
   // Whether the tab's menu has given way to asking whether to close it, and
   // what it asks.
@@ -120,6 +129,12 @@ Item {
     root.menuTabFor = id
   }
 
+  // Opens a sidebar group's menu, as it does a space's.
+  function openGroupMenu(id, x, y, screen) {
+    root.placeMenu(x, y, screen)
+    root.menuGroupFor = id
+  }
+
   function placeMenu(x, y, screen) {
     root.closeMenu()
     root.endNaming(false)
@@ -133,6 +148,7 @@ Item {
   function closeMenu() {
     root.menuFor = ""
     root.menuTabFor = ""
+    root.menuGroupFor = ""
     root.confirmingClose = false
     root.movingTab = false
     root.movingWindow = false
@@ -146,6 +162,7 @@ Item {
     if (id === "close-tab" && root.closeWarning !== "") root.confirmingClose = true
     else if (id === "close-tab") root.closeTab()
     else if (id === "move-tab") root.movingTab = true
+    else if (root.menuGroupFor) root.runGroupAction(id)
     else root.act(id, root.menuTabFor ? root.menuTab : root.menuRow)
   }
 
@@ -211,6 +228,13 @@ Item {
     var target = root.menuTabFor
     root.closeMenu()
     if (target) root.run(["space", "tab", "close", target])
+  }
+
+  // Runs the command of an item of a group's menu.
+  function runGroupAction(id) {
+    var action = root.menuActions.find(function(a) { return a.id === id })
+    root.closeMenu()
+    if (action && action.command && action.command.length > 0) root.run(action.command)
   }
 
   // An action from a space's menu (Spaces.rowActions), or a tab's

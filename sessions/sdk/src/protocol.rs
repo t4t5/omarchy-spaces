@@ -105,12 +105,26 @@ pub struct GroupReport {
     /// Command run when clicking `+` on the group header (or its empty row).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_command: Option<Vec<String>>,
+    /// Commands offered in the group header's right-click menu.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<GroupAction>,
     /// Owning process PID, so Spaces prunes the group if its companion exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     /// `/proc/<pid>/stat` start time matching `pid`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<String>,
+}
+
+/// One item of a group header's right-click menu: a label, and the command
+/// Spaces runs when it is picked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAction {
+    pub label: String,
+    pub command: Vec<String>,
+    /// Optional Nerd Font glyph shown beside the label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 fn is_zero_i32(value: &i32) -> bool {
@@ -128,6 +142,7 @@ impl GroupReport {
             status: None,
             order: 0,
             new_command: None,
+            actions: Vec::new(),
             pid: None,
             started: None,
         }

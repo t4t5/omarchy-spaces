@@ -180,8 +180,9 @@ impl RexConfig {
 
     pub fn load_from(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text)
-                .with_context(|| format!("can't read {}", path.display())),
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("can't read {}", path.display()))
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(err).with_context(|| format!("can't read {}", path.display())),
         }

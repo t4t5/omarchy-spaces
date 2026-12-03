@@ -85,7 +85,22 @@ function parseGroups(list) {
       status: typeof g.status === "string" ? g.status : "",
       order: number(g.order),
       newCommand: Array.isArray(g.new_command) ? g.new_command.map(String).filter(Boolean) : [],
+      actions: parseGroupActions(g.actions),
     }))
+}
+
+// A group's own menu items: each a label and the command to run, which needs
+// at least a program.
+function parseGroupActions(list) {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((a) => a && typeof a.label === "string" && a.label !== "" && Array.isArray(a.command))
+    .map((a) => ({
+      label: a.label,
+      icon: typeof a.icon === "string" ? a.icon : "",
+      command: a.command.map(String).filter(Boolean),
+    }))
+    .filter((a) => a.command.length > 0)
 }
 
 function plainObject(value) {
@@ -233,6 +248,22 @@ export function rowActions(row) {
     separatorBefore: true,
   })
   return actions
+}
+
+// A group header's right-click menu in the sidebar: the items its companion
+// reports, which run their command. Ids are `group:<index>`, for
+// Controller.pickAction. A group no companion reports has none.
+export function groupActions(group) {
+  if (!group || !Array.isArray(group.actions)) return []
+  return group.actions.map((a, i) => ({
+    id: "group:" + i,
+    icon: a.icon || "",
+    label: a.label,
+    enabled: true,
+    hint: "",
+    separatorBefore: false,
+    command: a.command,
+  }))
 }
 
 // A tab's right-click menu on the bar, of its monitor (`model`): name it, as

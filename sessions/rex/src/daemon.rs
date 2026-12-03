@@ -28,7 +28,7 @@ use rex_client as client;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use space_session::{
-    GroupReport, Handle, WindowReport, groups_dir, hyprland_alive, list_live_reports,
+    GroupAction, GroupReport, Handle, WindowReport, groups_dir, hyprland_alive, list_live_reports,
     process_started, remove_group_report, shutting_down, windows_dir, write_group_report,
 };
 
@@ -1433,6 +1433,17 @@ fn publish_remote_group(
     report.online = Some(worker.online);
     report.status = (!worker.online).then(|| worker.status.to_string());
     report.new_command = Some(vec![current_exe_string(), "new".into(), name.to_string()]);
+    report.actions = vec![GroupAction {
+        label: "Remove machine".into(),
+        command: vec![
+            current_exe_string(),
+            "remote".into(),
+            "rm".into(),
+            name.to_string(),
+        ],
+        // nf-md-delete.
+        icon: Some("\u{f01b4}".into()),
+    }];
     report.pid = Some(pid);
     report.started = started.map(String::from);
     if let Err(err) = write_group_report(dir, &report) {

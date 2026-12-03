@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
-use space_session::GroupReport;
+use space_session::{GroupAction, GroupReport};
 
 use crate::live::{Live, Row, Screen, Snapshot, TerminalRow};
 use crate::name;
@@ -53,6 +53,8 @@ struct Group<'a> {
     order: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     new_command: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    actions: &'a [GroupAction],
 }
 
 fn is_zero_i32(value: &i32) -> bool {
@@ -162,6 +164,7 @@ fn group(report: &GroupReport) -> Group<'_> {
         status: report.status.as_deref(),
         order: report.order,
         new_command: report.new_command.as_deref(),
+        actions: &report.actions,
     }
 }
 
