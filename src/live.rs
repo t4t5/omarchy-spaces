@@ -295,7 +295,7 @@ impl Live {
             .chain(self.space_agents.values_mut())
     }
 
-    /// The companion session a window reports, terminal or not.
+    /// The provider session a window reports, terminal or not.
     pub fn session_of(&self, address: &str) -> Option<&space_session::Handle> {
         for list in self.terminals.values() {
             if let Some(t) = list.iter().find(|t| t.address == address) {
@@ -690,7 +690,7 @@ fn describe(
 }
 
 /// Whether a terminal's folder is a real local directory on this computer
-/// (not a remote path or a fallback launch cwd while a companion starts up).
+/// (not a remote path or a fallback launch cwd while a provider starts up).
 fn is_local(terminal: &Terminal) -> bool {
     terminal.shell.folder_source == terminal::FolderSource::Local
 }
@@ -839,9 +839,9 @@ pub(crate) fn group_of(meta: &BTreeMap<String, serde_json::Value>) -> Option<&st
 
 /// Where a group comes among the spaces, so each group's spaces sit together
 /// and every list of them (the sidebar, `space next`, `space go --nth`)
-/// agrees: this computer's first, then the groups companions report, in
+/// agrees: this computer's first, then the groups providers report, in
 /// their order (`groups`, as `list_live_groups` sorts them), then groups no
-/// companion reports, by id.
+/// provider reports, by id.
 pub(crate) fn group_rank(group: Option<&str>, groups: &[GroupReport]) -> (u8, usize, String) {
     match group {
         None => (0, 0, String::new()),
@@ -1086,7 +1086,7 @@ mod tests {
         // On a brand-new `--exec` space, neither an unattached direct-exec
         // process nor an attached startup state with `folder: None` stamps its
         // local launch cwd onto `entry.folder`, so the remote folder takes over
-        // cleanly as soon as the companion reports it.
+        // cleanly as soon as the provider reports it.
         let mut fresh_remote = spaces::Entry::default();
         let mut pre_attach = terminal("0xp", 1, 31, notes_s);
         pre_attach.shell.folder_source = terminal::FolderSource::Fallback;

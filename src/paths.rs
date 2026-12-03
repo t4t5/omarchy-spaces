@@ -66,15 +66,15 @@ pub fn windows_dir() -> PathBuf {
 }
 
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/groups/`: ephemeral sidebar group files
-/// written by companions (`<id>.json`).
+/// written by session providers (`<id>.json`).
 pub fn groups_dir() -> PathBuf {
     runtime_dir().join("groups")
 }
 
-/// `$XDG_RUNTIME_DIR/omarchy-spaces/companions/`: ephemeral files in which
-/// running companions offer what they can do (`<id>.json`).
-pub fn companions_dir() -> PathBuf {
-    runtime_dir().join("companions")
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/providers/`: ephemeral files in which
+/// running session providers offer what they can do (`<id>.json`).
+pub fn providers_dir() -> PathBuf {
+    runtime_dir().join("providers")
 }
 
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/restoring`: there while `space restore`

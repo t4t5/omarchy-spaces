@@ -1,4 +1,4 @@
-//! `space-rex`: Rex personal server companion for Omarchy Spaces.
+//! `space-rex`: Rex session provider for Omarchy Spaces.
 //!
 //! Composes purely on Spaces' public primitives (`space new/tab/terminal --exec`,
 //! `--beside`, `space meta`, `space events`, OSC 7577, `windows/<pid>.json`,
@@ -25,7 +25,7 @@ use crate::config::{RexConfig, resolve_target, split_block_token};
 #[command(
     name = "space-rex",
     version,
-    about = "Rex personal server companion for Omarchy Spaces"
+    about = "Rex session provider for Omarchy Spaces"
 )]
 struct Cli {
     /// Path to the local Rex server Unix socket (overrides auto-discovery).
@@ -84,7 +84,7 @@ enum Cmd {
         #[command(subcommand)]
         command: RemoteCmd,
     },
-    /// Run the background companion daemon (adopt blocks into linked spaces, sync labels/moves/closes).
+    /// Run the background provider daemon (adopt blocks into linked spaces, sync labels/moves/closes).
     Daemon {
         /// Hold undoable closes eligible for rollback for this many milliseconds on logout or crash.
         #[arg(long, value_name = "MS")]

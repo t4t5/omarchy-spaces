@@ -28,9 +28,9 @@ use rex_client as client;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use space_session::{
-    CompanionReport, GroupAction, GroupReport, Handle, WindowReport, companions_dir, groups_dir,
-    hyprland_alive, list_live_reports, process_started, remove_group_report, shutting_down,
-    windows_dir, write_companion_report, write_group_report,
+    GroupAction, GroupReport, Handle, ProviderReport, WindowReport, groups_dir, hyprland_alive,
+    list_live_reports, process_started, providers_dir, remove_group_report, shutting_down,
+    windows_dir, write_group_report, write_provider_report,
 };
 
 use crate::attach::{current_exe_string, restore_argv};
@@ -1423,8 +1423,8 @@ fn spawn_rex_watcher(
 
 /// Offers adding machines from the sidebar while the daemon runs; Spaces
 /// stops offering it once the daemon's process is gone.
-fn publish_companion(pid: u32, started: Option<&str>) {
-    let mut report = CompanionReport::new("rex");
+fn publish_provider(pid: u32, started: Option<&str>) {
+    let mut report = ProviderReport::new("rex");
     report.label = Some("Rex".into());
     report.add_machine = Some(vec![
         current_exe_string(),
@@ -1434,8 +1434,8 @@ fn publish_companion(pid: u32, started: Option<&str>) {
     ]);
     report.pid = Some(pid);
     report.started = started.map(String::from);
-    if let Err(err) = write_companion_report(&companions_dir(), &report) {
-        eprintln!("space-rex: failed to write companion report: {err:#}");
+    if let Err(err) = write_provider_report(&providers_dir(), &report) {
+        eprintln!("space-rex: failed to write provider report: {err:#}");
     }
 }
 
@@ -1629,7 +1629,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     let cfg_path = config_path();
     let daemon_pid = std::process::id();
     let daemon_started = process_started(daemon_pid);
-    publish_companion(daemon_pid, daemon_started.as_deref());
+    publish_provider(daemon_pid, daemon_started.as_deref());
 
     let local_target = ServerTarget::local(opts.socket.clone(), opts.explicit_socket.clone());
     let local_stop = Arc::new(AtomicBool::new(false));

@@ -16,15 +16,15 @@ use crate::paths;
 
 /// How `Shell.folder` was learned, so `live::describe` knows whether it is a
 /// real local folder, a remote session's folder, or only the process's launch
-/// directory before a companion reports in.
+/// directory before a provider reports in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderSource {
-    /// A local shell, a direct-exec known agent, or an attached companion that
+    /// A local shell, a direct-exec known agent, or an attached provider that
     /// reported an existing local folder (such as a local multiplexer).
     Local,
-    /// An attached companion that reported a non-local `folder` or `checkout`.
+    /// An attached provider that reported a non-local `folder` or `checkout`.
     Remote,
-    /// An attached companion that hasn't reported `folder` or `checkout` yet,
+    /// An attached provider that hasn't reported `folder` or `checkout` yet,
     /// or a direct-exec command (not a shell or known agent) whose launch cwd
     /// may be unrelated to the session it is attaching to.
     Fallback,
@@ -36,7 +36,7 @@ pub enum FolderSource {
 pub struct Shell {
     /// Its process, to tell it from others of the same terminal app's.
     pub pid: u32,
-    /// The actual shell PID inside an attached companion, when different from
+    /// The actual shell PID inside an attached provider, when different from
     /// `pid`. Lets `context::from_ancestors` and PID-targeted status reports
     /// from inside an attached shell match its Hyprland window.
     pub inner_pid: Option<u32>,
@@ -107,7 +107,7 @@ impl Shell {
 
     /// Local directory to inherit when opening another terminal from or beside
     /// this one. Skips remote folders and fallback launch cwds of attached
-    /// companions that haven't reported a folder yet, so the space's own local
+    /// providers that haven't reported a folder yet, so the space's own local
     /// folder wins.
     pub fn launch_folder(&self) -> Option<&Path> {
         if self.folder_source == FolderSource::Remote
@@ -151,7 +151,7 @@ pub fn places(clients: &[hypr::Client]) -> HashMap<String, Place> {
 }
 
 /// The folder a terminal window's shell is in, or `None` when the window isn't
-/// a terminal or is an attached companion without a local folder.
+/// a terminal or is an attached provider without a local folder.
 pub fn shell_folder(place: Place) -> Option<Folder> {
     let shell = shell(place, None)?;
     shell.launch_folder().map(Folder::here)
@@ -203,7 +203,7 @@ struct FakeReport {
 /// Combined fields from a window's reports (`windows/<pid>.json`), ordered
 /// outermost -> innermost:
 /// - `restore` comes from the outermost report that has one (so the adapter's
-///   accepted OSC 7577 record wins over an inner companion's file).
+///   accepted OSC 7577 record wins over an inner provider's file).
 /// - Every other field comes from the innermost report that sets it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CombinedReport {
@@ -698,7 +698,7 @@ fn display_name<'a>(comm: &str, args: impl Iterator<Item = &'a str>) -> Option<S
 
 /// Existing local directory for spawning a desktop terminal window.
 ///
-/// When `attached` is true (e.g. a remote/companion command), a non-local path
+/// When `attached` is true (e.g. a remote/provider command), a non-local path
 /// falls back straight to `$HOME` without altering the space's stored folder.
 /// For local shells, a deleted subfolder walks up to its nearest existing
 /// non-root ancestor, else `$HOME` (preserving `/` when `/` itself was

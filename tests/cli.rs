@@ -5886,7 +5886,7 @@ fn space_shell_exec_proxies_osc_7501_exits_directly_and_signals_restore() {
     fs::write(&waiting_marker, "").unwrap();
     let seen_file = tmp.path().join("seen.json");
 
-    // Companion command run via `--exec`: emits OSC 7501 and exits with code 7.
+    // Provider command run via `--exec`: emits OSC 7501 and exits with code 7.
     let cmd_script = tmp.path().join("fake-attach");
     fs::write(
         &cmd_script,
@@ -6236,7 +6236,7 @@ fn new_exec_without_dir_does_not_stamp_focused_local_folder_onto_remote_space() 
     env.add_terminal("s1:1", &local_app);
     env.set_active("s1:1");
 
-    // A background companion opens a remote space while `s1` (`local-app`) is focused.
+    // A background provider opens a remote space while `s1` (`local-app`) is focused.
     let created: Value = serde_json::from_str(&env.ok(&[
         "new",
         "--silent",
@@ -6661,23 +6661,23 @@ fn shell_runs_configured_wrapper_and_falls_back_when_missing() {
     .unwrap();
     fs::set_permissions(&custom, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let companion_dir = env.home().join("companions");
-    fs::create_dir_all(&companion_dir).unwrap();
-    let companion = companion_dir.join("space-demo");
+    let provider_dir = env.home().join("providers");
+    fs::create_dir_all(&provider_dir).unwrap();
+    let provider = provider_dir.join("space-demo");
     fs::write(
-        &companion,
-        "#!/bin/sh\nprintf 'COMPANION:%s' \"${SPACE_ID:-}\"\nfor a in \"$@\"; do printf '|%s' \"$a\"; done\nprintf '\\n'\n",
+        &provider,
+        "#!/bin/sh\nprintf 'PROVIDER:%s' \"${SPACE_ID:-}\"\nfor a in \"$@\"; do printf '|%s' \"$a\"; done\nprintf '\\n'\n",
     )
     .unwrap();
-    fs::set_permissions(&companion, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o755)).unwrap();
 
     let fallback = env.home().join("fallback-shell");
     fs::write(&fallback, "#!/bin/sh\necho FALLBACK\n").unwrap();
     fs::set_permissions(&fallback, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let path_with_companion = format!(
+    let path_with_provider = format!(
         "{}:{}",
-        companion_dir.display(),
+        provider_dir.display(),
         std::env::var("PATH").unwrap_or_default()
     );
 
@@ -6685,17 +6685,17 @@ fn shell_runs_configured_wrapper_and_falls_back_when_missing() {
     env.write_config("[terminal]\nwrapper = [\"space\", \"demo\", \"shell\"]\n");
     let out = env
         .command(&["shell"])
-        .env("PATH", &path_with_companion)
+        .env("PATH", &path_with_provider)
         .env("SHELL", &fallback)
         .env("SPACE_ID", "s7")
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "COMPANION:s7|shell\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "PROVIDER:s7|shell\n");
 
     let out = env
         .command(&["shell", "--in-shell", "--", "claude", "--model", "opus"])
-        .env("PATH", &path_with_companion)
+        .env("PATH", &path_with_provider)
         .env("SHELL", &fallback)
         .env("SPACE_ID", "s7")
         .output()
@@ -6703,14 +6703,14 @@ fn shell_runs_configured_wrapper_and_falls_back_when_missing() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "COMPANION:s7|shell|--|claude|--model|opus\n"
+        "PROVIDER:s7|shell|--|claude|--model|opus\n"
     );
 
-    // A missing companion in `["space", "<missing>", "shell"]` warns and falls back to `$SHELL`.
+    // A missing provider in `["space", "<missing>", "shell"]` warns and falls back to `$SHELL`.
     env.write_config("[terminal]\nwrapper = [\"space\", \"missing\", \"shell\"]\n");
     let out = env
         .command(&["shell"])
-        .env("PATH", &path_with_companion)
+        .env("PATH", &path_with_provider)
         .env("SHELL", &fallback)
         .output()
         .unwrap();
@@ -6768,7 +6768,7 @@ fn shell_runs_configured_wrapper_and_falls_back_when_missing() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "DIRECT_ENV\n");
 
     // 4. A missing `[terminal] wrapper` warns and falls back to `$SHELL` instead of failing.
-    env.write_config("[terminal]\nwrapper = [\"definitely-missing-companion-binary\"]\n");
+    env.write_config("[terminal]\nwrapper = [\"definitely-missing-provider-binary\"]\n");
     let out = env
         .command(&["shell"])
         .env("SHELL", &fallback)
@@ -6784,7 +6784,7 @@ fn shell_runs_configured_wrapper_and_falls_back_when_missing() {
 }
 
 #[test]
-fn external_subcommand_dispatches_to_companion_binary() {
+fn external_subcommand_dispatches_to_provider_binary() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();

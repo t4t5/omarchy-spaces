@@ -10,8 +10,8 @@ import "Spaces.mjs" as Spaces
 
 // The "Add a machine" dialog, from the button at the sidebar's foot. It lists
 // the hosts your ssh config names (`space ssh-hosts`), or takes one typed as
-// ssh reaches it, and adds each through the companion that offers adding
-// machines (`add_machine` in its `companions/<id>.json`), with its name and
+// ssh reaches it, and adds each through the provider that offers adding
+// machines (`add_machine` in its `providers/<id>.json`), with its name and
 // ssh target appended. Spaces knows nothing of what that does: a host shows
 // as added once the command succeeds, or a sidebar group of its name is
 // there. The command can't prompt, so when it fails, its message says what
@@ -85,7 +85,7 @@ FloatingWindow {
     root.progress = next
   }
 
-  // Adds `name`, reached over ssh as `target`, through the companion.
+  // Adds `name`, reached over ssh as `target`, through the provider.
   function add(name, target) {
     if (!root.adder || !name || !target) return
     var current = root.progress[name]

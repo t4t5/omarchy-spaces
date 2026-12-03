@@ -1,8 +1,8 @@
 # `space-rex`
 
-Rex personal server companion for [Omarchy Spaces](../../README.md).
+Rex session provider for [Omarchy Spaces](../../README.md).
 
-`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `[terminal] wrapper`, `space <name>` external subcommand dispatch, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space current --json`, `space meta`, `space events`, OSC 7577, `windows/<pid>.json`, `groups/<id>.json`, and `companions/<id>.json`). It connects to a local Rex personal server over Unix WebSockets and to remote Rex servers over `ssh://` (or `tcp://`/`http://`) with zero native or async runtime dependencies.
+`space-rex` runs outside core `space` and integrates purely through Spaces' public primitives (`config.toml`'s `[terminal] wrapper`, `space <name>` external subcommand dispatch, `space new`/`space tab new`/`space terminal --exec`, `--beside`, `space current --json`, `space meta`, `space events`, OSC 7577, `windows/<pid>.json`, `groups/<id>.json`, and `providers/<id>.json`). It connects to a local Rex personal server over Unix WebSockets and to remote Rex servers over `ssh://` (or `tcp://`/`http://`) with zero native or async runtime dependencies.
 
 ## Install
 
@@ -54,4 +54,4 @@ space rex remote ls [--json]
 space rex daemon [--close-grace-ms MS] [--adopt-new-spaces] [--no-adopt] [--no-close]
 ```
 
-Remote servers are stored in `~/.config/omarchy-spaces/rex.toml` and hot-reloaded by `space rex daemon`. Each configured remote appears in the Spaces sidebar under its own collapsible group (via `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<name>.json`), and new tabs or splits opened inside a remote space route automatically to that remote's Rex server. While the daemon runs, it also offers adding remotes from the sidebar's **Add a machine** dialog (`companions/rex.json`), which runs `remote add --check`.
+Remote servers are stored in `~/.config/omarchy-spaces/rex.toml` and hot-reloaded by `space rex daemon`. Each configured remote appears in the Spaces sidebar under its own collapsible group (via `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<name>.json`), and new tabs or splits opened inside a remote space route automatically to that remote's Rex server. While the daemon runs, it also offers adding remotes from the sidebar's **Add a machine** dialog (`providers/rex.json`), which runs `remote add --check`.

@@ -457,7 +457,7 @@ Item {
                   root.sidebar.toggleGroup(entryItem.modelData.id)
                   return
                 }
-                // Its companion's menu items, if it reports any (see the
+                // Its provider's menu items, if it reports any (see the
                 // space row's for the coordinates).
                 var group = (root.sidebar.groups || []).find(function(g) { return g.id === entryItem.modelData.id })
                 if (!root.controller || Spaces.groupActions(group).length === 0) return

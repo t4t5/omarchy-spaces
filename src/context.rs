@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(shared.tab_key, Some(2));
         assert_eq!(shared.window.as_deref(), Some("0x4"));
 
-        // Attached companion inner shell PID matches via `inner_pid`.
+        // Attached provider inner shell PID matches via `inner_pid`.
         let attached_child = from_ancestors(&[8888, 7777, 1], &snapshot, Some(&live)).unwrap();
         assert_eq!(attached_child.space, "s4");
         assert_eq!(attached_child.tab_key, Some(2));

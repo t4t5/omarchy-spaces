@@ -109,7 +109,7 @@ pub fn new(opts: NewOptions) -> Result<()> {
 
     // The watcher may have seen the space by now, and made its entry.
     // Don't pre-stamp a guessed local folder onto `--exec` spaces without an
-    // explicit `dir`, so a companion adopting a remote session isn't pinned to
+    // explicit `dir`, so a provider adopting a remote session isn't pinned to
     // whatever unrelated space happened to be focused before its attach client
     // reports in.
     let mut store = Store::lock(&paths::state_dir())?;

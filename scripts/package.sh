@@ -3,8 +3,8 @@
 # Packs a built `space` and `space-rex` into dist/ as install.sh downloads them:
 #   scripts/package.sh target/release/space target/release/space-rex x86_64
 #
-# `space-rex`, the Rex companion, comes with its systemd user unit, which nothing
-# enables: whoever wants it runs `systemctl --user enable --now space-rex`.
+# `space-rex`, the Rex session provider, comes with its systemd user unit, which
+# nothing enables: whoever wants it runs `systemctl --user enable --now space-rex`.
 
 set -euo pipefail
 

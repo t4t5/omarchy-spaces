@@ -9,7 +9,7 @@ import qs.Ui
 // it, or press the key for it, to search the spaces list. Its magnifier alone
 // until you point at it or search; then it is one input stretching to just
 // short of the sidebar's cut, or of the button at its right end: while the
-// sidebar is expanded and a companion offers adding machines, a globe opens
+// sidebar is expanded and a provider offers adding machines, a globe opens
 // the "Add a machine" dialog (AddMachine.qml).
 Item {
   id: root

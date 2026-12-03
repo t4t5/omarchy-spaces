@@ -1,10 +1,10 @@
-# Session companions
+# Session providers
 
-Spaces stays a small compositor-level window grouper rather than embedding session-daemon state machines or RPC protocols. Remote and multiplexed workflows (such as Rex, Herdr, tmux, or SSH) integrate as independent companions built purely on Spaces' public CLI, `space events`, `space meta`, standard terminal protocols (OSC 7501, OSC 7577, OSC 7), and ephemeral per-window report files.
+Spaces stays a small compositor-level window grouper rather than embedding session-daemon state machines or RPC protocols. Remote and multiplexed workflows (such as Rex, Herdr, tmux, or SSH) integrate as independent session providers built purely on Spaces' public CLI, `space events`, `space meta`, standard terminal protocols (OSC 7501, OSC 7577, OSC 7), and ephemeral per-window report files.
 
-A single space can freely mix browsers, local terminals, and one or more remote or multiplexed sessions. Companions are supervised outside Spaces (for example with a `systemd --user` unit tied to `graphical-session.target`).
+A single space can freely mix browsers, local terminals, and one or more remote or multiplexed sessions. Providers are supervised outside Spaces (for example with a `systemd --user` unit tied to `graphical-session.target`).
 
-## Launching companion terminals (`--exec`, `--beside`, and `[terminal] wrapper`)
+## Launching provider terminals (`--exec`, `--beside`, and `[terminal] wrapper`)
 
 `space new`, `space tab new`, and `space terminal` all accept `--exec -- <cmd...>`:
 
@@ -17,9 +17,9 @@ space terminal --beside 0x55a4c1d0 --silent --json --exec -- space-rex attach ha
 Every terminal Spaces opens runs through the hidden `space shell [--in-shell] [-- argv...]` terminal adapter (`src/pty.rs`), which wraps the child in a transparent PTY proxy:
 
 - **Direct commands (`--exec`):** runs `<cmd...>` directly as the terminal's first process and exits when the command finishes so the window closes cleanly instead of dropping into `$SHELL`. Never invokes `[terminal] wrapper`.
-- **`[terminal] wrapper` (`config.toml`):** a command array that the user's shell runs through, found next to `space` or on `PATH`, such as `["space", "rex", "shell"]` or `["ssh", "-t", "hal-1"]`. It follows the convention of `ssh`, `distrobox enter` and similar environment wrappers: with no arguments it starts the user's shell its own way (a Rex block uses the Rex server's default shell), and with `-- <argv...>`, for a command given without `--exec`, it runs that command in that shell, leaving the shell behind. `["space", "<companion>", ...]` resolves `space-<companion>` directly, so a missing companion warns and falls back to `$SHELL`.
-- **External subcommands (`space <name>`):** unknown `space` subcommands dispatch to `space-<name>` next to `space` or on `PATH` (for example `space rex ls` → `space-rex ls`), so companions stay separate binaries without feeling like separate CLIs.
-- **Standard terminal protocols for free:** OSC 7501 (agent status), OSC 7577 (program resume), and local-host OSC 7 (working directory) are handled by the adapter across Foot, Ghostty, Alacritty, Kitty, and SSH. Companions that start nested terminals (such as a Rex block or Herdr pane) should not forward `OSC7577_TOKEN` into those inner terminals; the attach process reports its own resume command to the adapter.
+- **`[terminal] wrapper` (`config.toml`):** a command array that the user's shell runs through, found next to `space` or on `PATH`, such as `["space", "rex", "shell"]` or `["ssh", "-t", "hal-1"]`. It follows the convention of `ssh`, `distrobox enter` and similar environment wrappers: with no arguments it starts the user's shell its own way (a Rex block uses the Rex server's default shell), and with `-- <argv...>`, for a command given without `--exec`, it runs that command in that shell, leaving the shell behind. `["space", "<provider>", ...]` resolves `space-<provider>` directly, so a missing provider warns and falls back to `$SHELL`.
+- **External subcommands (`space <name>`):** unknown `space` subcommands dispatch to `space-<name>` next to `space` or on `PATH` (for example `space rex ls` → `space-rex ls`), so providers stay separate binaries without feeling like separate CLIs.
+- **Standard terminal protocols for free:** OSC 7501 (agent status), OSC 7577 (program resume), and local-host OSC 7 (working directory) are handled by the adapter across Foot, Ghostty, Alacritty, Kitty, and SSH. Providers that start nested terminals (such as a Rex block or Herdr pane) should not forward `OSC7577_TOKEN` into those inner terminals; the attach process reports its own resume command to the adapter.
 - **Targeting splits safely:** `space terminal --beside <window>` opens the terminal on the same tab as a Hyprland window address (`0x...`) rather than a tab id, because tab ids change when `space renumber` runs while window addresses stay stable for the lifetime of the window. Hyprland decides where on the tab it goes: next to that window when its tab is on screen and `--silent` isn't set (Spaces focuses the window first), otherwise next to whichever window was last focused on that tab. Passing `--silent` opens it without stealing focus.
 - **Local launch directory:** launching a desktop terminal emulator always uses an existing local directory (`$HOME` when a space's stored folder is a non-local remote path).
 
@@ -54,7 +54,7 @@ Any live window process—a non-terminal window, the `space shell` adapter, or a
 
 ## Program resume (OSC 7577 and `restore`)
 
-Companions and terminal programs can declare how to resume themselves in either of two ways:
+Providers and terminal programs can declare how to resume themselves in either of two ways:
 
 1. **OSC 7577 (standard Program Resume Protocol):** `space shell` mints a per-terminal cryptographic `OSC7577_TOKEN` (except when running as root), verifies the SHA-256 `mac`, ±60s `time` window, replay monotonicity, same-user PID ancestry, and start time, and writes accepted records into the adapter's `windows/<pid>.json`. Ancestor records beat descendant records, and a record clears 2 seconds after its owner exits unless the terminal itself is ending.
 2. **Report file (`windows/<pid>.json`):** write `restore` directly in the report file with no signing required (also works in terminals that don't run under `space shell`).
@@ -71,27 +71,27 @@ Write the program as an absolute path, such as `std::env::current_exe()` in Rust
 
 ## Closing a session when its window closes
 
-Spaces never closes companion sessions itself: whether closing a window ends its remote pane is the companion's decision. Get it wrong during a logout or a Hyprland restart and a remote agent is killed with nothing to undo it, so prefer this pattern:
+Spaces never closes a provider's sessions itself: whether closing a window ends its remote pane is the provider's decision. Get it wrong during a logout or a Hyprland restart and a remote agent is killed with nothing to undo it, so prefer this pattern:
 
 1. On `SIGHUP` (the window closed), the attach client always detaches without sending OSC 7577 `clear=1`, leaving the remote pane running.
-2. The long-running companion watches `space events` and checks live `windows/*.json` reports (`space_session::list_live_reports()`). A block is still on screen while any live report with a valid PID and start time has it as its `session`—even if the window was moved to a Hyprland special workspace like the scratchpad, which `space events` omits.
-3. After a brief debounce, if Hyprland is still running (`space_session::hyprland_alive()`), the machine isn't shutting down (`space_session::shutting_down()`), and still no live report or window shows the pane, the companion closes it on the server.
+2. The long-running provider watches `space events` and checks live `windows/*.json` reports (`space_session::list_live_reports()`). A block is still on screen while any live report with a valid PID and start time has it as its `session`—even if the window was moved to a Hyprland special workspace like the scratchpad, which `space events` omits.
+3. After a brief debounce, if Hyprland is still running (`space_session::hyprland_alive()`), the machine isn't shutting down (`space_session::shutting_down()`), and still no live report or window shows the pane, the provider closes it on the server.
 
-On a logout or a Hyprland restart, either the companion stops with the graphical session or Hyprland is gone by the time the delay is up, so the panes survive. `space_session::should_close_on_hangup()` is a quicker check an attach client can make by itself (it waits 50 ms, then asks whether Hyprland still answers), but it's a guess made while the session may be ending, so use it only for panes that are cheap to lose.
+On a logout or a Hyprland restart, either the provider stops with the graphical session or Hyprland is gone by the time the delay is up, so the panes survive. `space_session::should_close_on_hangup()` is a quicker check an attach client can make by itself (it waits 50 ms, then asks whether Hyprland still answers), but it's a guess made while the session may be ending, so use it only for panes that are cheap to lose.
 
 ## Watching changes (`space events`)
 
-Companions subscribe to `space events` to observe live state over a single persistent stream:
+Providers subscribe to `space events` to observe live state over a single persistent stream:
 
 - `space.changed` includes `"windows"` whenever any window in a space changes (`address`, `tab`, `class`, `session`, or its `terminal`'s folder, program, or label), even when the number of windows stays the same. Window titles and agent statuses don't emit it: statuses have `status.changed`.
 - Track splits and tabs by membership rather than tab slot number: `space renumber` shifts tab ids (`s1:2` → `s1:1`) whenever an earlier tab closes, so group `space.windows` that share the same `tab` value in a snapshot instead of keying remote tabs by slot.
-- Combined with `space.created`, `space.removed`, `space.changed` (`label`, `meta`), and `tab.changed`, a companion can reconcile remote sessions, mirror renames, or adopt panes created on another device using `space tab new --silent --exec` and `space terminal --beside <addr> --silent --exec`.
-- Wait for a restore before adopting panes. While `space restore` runs, the panes its saved `restore` commands are reattaching aren't on screen yet, so a companion that adopts them then opens each a second time. When the `space events` snapshot says `"restoring": true`, hold off until `restore.finished`. At login, `space watch` also reports `"restoring": true` right from startup whenever a saved session is waiting and `[restore] enabled` is on, so companions that connect before the plugin launches `space restore --auto` wait too (clearing automatically if no restore starts within 30 seconds). Write `windows/<pid>.json` at attach startup before connecting to your server, so `space watch`'s final refresh before `restore.finished` already sees each restored window's `session`.
-- Store companion-specific links (such as `rex.session` or `herdr.space`) on a space with `space meta set <key> <value>`; Spaces persists `meta` across restarts and exposes it in `space ls --json`, `space events`, and sidebar QML widgets.
+- Combined with `space.created`, `space.removed`, `space.changed` (`label`, `meta`), and `tab.changed`, a provider can reconcile remote sessions, mirror renames, or adopt panes created on another device using `space tab new --silent --exec` and `space terminal --beside <addr> --silent --exec`.
+- Wait for a restore before adopting panes. While `space restore` runs, the panes its saved `restore` commands are reattaching aren't on screen yet, so a provider that adopts them then opens each a second time. When the `space events` snapshot says `"restoring": true`, hold off until `restore.finished`. At login, `space watch` also reports `"restoring": true` right from startup whenever a saved session is waiting and `[restore] enabled` is on, so providers that connect before the plugin launches `space restore --auto` wait too (clearing automatically if no restore starts within 30 seconds). Write `windows/<pid>.json` at attach startup before connecting to your server, so `space watch`'s final refresh before `restore.finished` already sees each restored window's `session`.
+- Store provider-specific links (such as `rex.session` or `herdr.space`) on a space with `space meta set <key> <value>`; Spaces persists `meta` across restarts and exposes it in `space ls --json`, `space events`, and sidebar QML widgets.
 
 ## Sidebar groups (`groups/<id>.json` and `meta.group`)
 
-Companions that manage remote machines or separate clusters of spaces can group them in the sidebar without teaching Spaces about any provider:
+Providers that manage remote machines or separate clusters of spaces can group them in the sidebar without teaching Spaces what they are:
 
 1. Tag each space in a group with `space meta set -s <space> group <id>`.
 2. Atomically write an ephemeral group file at `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<id>.json` (mode `0600`) using `space_session::write_group_report`:
@@ -113,13 +113,13 @@ Companions that manage remote machines or separate clusters of spaces can group 
 }
 ```
 
-When any group file exists (or any space has `meta.group`), the sidebar groups ungrouped spaces under **This computer** and each group under a collapsible header with its icon, online/offline indicator, `+` action (`new_command`), and a right-click menu of the group's `actions` (each a `label`, a `command` Spaces runs when it's picked, and an optional `icon`). If `pid` and `started` are set, `space watch` automatically prunes the group file if the companion exits.
+When any group file exists (or any space has `meta.group`), the sidebar groups ungrouped spaces under **This computer** and each group under a collapsible header with its icon, online/offline indicator, `+` action (`new_command`), and a right-click menu of the group's `actions` (each a `label`, a `command` Spaces runs when it's picked, and an optional `icon`). If `pid` and `started` are set, `space watch` automatically prunes the group file if the provider exits.
 
 Spaces keeps each group's spaces together in its one order (this computer's, then reported groups by `order`, label and id, then unreported groups by id), so `space next`, `space prev` and `space go --nth` walk the spaces as the sidebar shows them. The sidebar only adds headers where the group changes; it never reorders spaces itself. See [Order](../guide/cli.md#order).
 
-## Adding machines from the sidebar (`companions/<id>.json`)
+## Adding machines from the sidebar (`providers/<id>.json`)
 
-A companion that can add machines offers it while it runs, so the sidebar can do it without knowing what a machine is to that companion. It atomically writes `$XDG_RUNTIME_DIR/omarchy-spaces/companions/<id>.json` (mode `0600`) with `space_session::write_companion_report`:
+A provider that can add machines offers it while it runs, so the sidebar can do it without knowing what a machine is to that provider. It atomically writes `$XDG_RUNTIME_DIR/omarchy-spaces/providers/<id>.json` (mode `0600`) with `space_session::write_provider_report`:
 
 ```json
 {
@@ -132,12 +132,12 @@ A companion that can add machines offers it while it runs, so the sidebar can do
 }
 ```
 
-While any running companion offers `add_machine`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a machine** dialog. It lists the hosts your ssh config names (with what `ssh -G` resolves each to) and takes one typed as ssh reaches it (`user@host:2222`). Adding one runs `add_machine` with the machine's name and its ssh target appended, such as `/usr/bin/space-rex remote add --check vps vps`; with more than one companion offering it, the first by id adds them.
+While any running provider offers `add_machine`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a machine** dialog. It lists the hosts your ssh config names (with what `ssh -G` resolves each to) and takes one typed as ssh reaches it (`user@host:2222`). Adding one runs `add_machine` with the machine's name and its ssh target appended, such as `/usr/bin/space-rex remote add --check vps vps`; with more than one provider offering it, the first by id adds them.
 
 The command runs without a terminal, so it must not prompt. It exits `0` once the machine is added, and the dialog shows it as added; it shows as added too whenever a sidebar group with the machine's name exists. Otherwise it prints why on the last line of stderr (an error prefixed `<program>: ` loses the prefix) and exits non-zero, and the dialog shows that line under the machine. Say what to do in a terminal instead, with the command in backticks: the dialog offers a Copy button for the first one, as in ``Couldn't add vps here: ssh needs you to answer something (a password or a new host key). Run `ssh vps` in a terminal, then add it again.``
 
-The dialog is a floating window rather than a layer over the windows, so whatever the command's ssh brings up meanwhile, such as a password manager asking to approve the key, opens on top of it. With `pid` and `started` set, `space watch` stops offering what a companion offered once it exits, and prunes its file.
+The dialog is a floating window rather than a layer over the windows, so whatever the command's ssh brings up meanwhile, such as a password manager asking to approve the key, opens on top of it. With `pid` and `started` set, `space watch` stops offering what a provider offered once it exits, and prunes its file.
 
 ## Rust helper crate (`sessions/sdk`)
 
-Rust companions can depend on `space-session` (`sessions/sdk/`) for window reports, OSC 7577, typed `space` JSON and events, and the checks for closing a session when its window closes. It prescribes no daemon protocol.
+Rust providers can depend on `space-session` (`sessions/sdk/`) for window reports, OSC 7577, typed `space` JSON and events, and the checks for closing a session when its window closes. It prescribes no daemon protocol.

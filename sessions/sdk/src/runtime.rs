@@ -1,5 +1,5 @@
 //! Runtime window report files, Hyprland hangup checks, and shell helpers
-//! shared by `space` and companion tools.
+//! shared by `space` and session providers.
 
 use std::env;
 use std::fs::{self, File};
@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::protocol::{
-    COMPANION_REPORT_VERSION, CompanionReport, GROUP_REPORT_VERSION, GroupReport,
+    GROUP_REPORT_VERSION, GroupReport, PROVIDER_REPORT_VERSION, ProviderReport,
     WINDOW_REPORT_VERSION, WindowReport,
 };
 
@@ -25,15 +25,15 @@ pub fn windows_dir() -> PathBuf {
 }
 
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/groups/`: ephemeral sidebar group files
-/// written by companions (`<id>.json`).
+/// written by session providers (`<id>.json`).
 pub fn groups_dir() -> PathBuf {
     runtime_dir().join("groups")
 }
 
-/// `$XDG_RUNTIME_DIR/omarchy-spaces/companions/`: ephemeral files in which
-/// running companions offer what they can do (`<id>.json`).
-pub fn companions_dir() -> PathBuf {
-    runtime_dir().join("companions")
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/providers/`: ephemeral files in which
+/// running session providers offer what they can do (`<id>.json`).
+pub fn providers_dir() -> PathBuf {
+    runtime_dir().join("providers")
 }
 
 fn runtime_dir() -> PathBuf {
@@ -156,11 +156,11 @@ pub fn write_group_report(dir: &Path, report: &GroupReport) -> Result<PathBuf> {
     write_report_file(dir, &report.id, &serde_json::to_string(report)?)
 }
 
-/// Atomically writes a [`CompanionReport`] JSON file under `dir` with mode
+/// Atomically writes a [`ProviderReport`] JSON file under `dir` with mode
 /// `0600`.
-pub fn write_companion_report(dir: &Path, report: &CompanionReport) -> Result<PathBuf> {
+pub fn write_provider_report(dir: &Path, report: &ProviderReport) -> Result<PathBuf> {
     if !valid_group_id(&report.id) {
-        bail!("invalid companion id '{}'", report.id);
+        bail!("invalid provider id '{}'", report.id);
     }
     write_report_file(dir, &report.id, &serde_json::to_string(report)?)
 }
@@ -196,9 +196,9 @@ pub fn remove_group_report(dir: &Path, id: &str) {
     }
 }
 
-/// Removes a [`CompanionReport`] file for `id` from `dir`, ignoring missing
+/// Removes a [`ProviderReport`] file for `id` from `dir`, ignoring missing
 /// files.
-pub fn remove_companion_report(dir: &Path, id: &str) {
+pub fn remove_provider_report(dir: &Path, id: &str) {
     remove_group_report(dir, id)
 }
 
@@ -221,16 +221,13 @@ pub fn list_live_groups(dir: &Path, prune: bool) -> Vec<GroupReport> {
     out
 }
 
-/// Reads live [`CompanionReport`]s from `dir` by id, verifying any owning
+/// Reads live [`ProviderReport`]s from `dir` by id, verifying any owning
 /// `pid`/`started`. When `prune` is `true`, files whose owning process has
 /// exited are removed.
-pub fn list_live_companions(dir: &Path, prune: bool) -> Vec<CompanionReport> {
-    let mut out = list_live_files(
-        dir,
-        prune,
-        COMPANION_REPORT_VERSION,
-        |r: &CompanionReport| (r.id.as_str(), r.pid, r.started.as_deref()),
-    );
+pub fn list_live_providers(dir: &Path, prune: bool) -> Vec<ProviderReport> {
+    let mut out = list_live_files(dir, prune, PROVIDER_REPORT_VERSION, |r: &ProviderReport| {
+        (r.id.as_str(), r.pid, r.started.as_deref())
+    });
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
@@ -366,7 +363,7 @@ pub fn process_started(pid: u32) -> Option<String> {
 }
 
 /// Whether a terminal hangup (`Super+W` / window close) should close the
-/// companion's terminal rather than detaching. Returns `false` if Hyprland has
+/// provider's terminal rather than detaching. Returns `false` if Hyprland has
 /// exited/crashed or the machine is shutting down, so open terminals survive
 /// restarts.
 pub fn should_close_on_hangup() -> bool {
@@ -566,11 +563,11 @@ mod tests {
     }
 
     #[test]
-    fn writes_lists_and_prunes_companion_reports() {
+    fn writes_lists_and_prunes_provider_reports() {
         let dir = tempfile::tempdir().unwrap();
         let pid = std::process::id();
 
-        let mut live = CompanionReport::new("rex");
+        let mut live = ProviderReport::new("rex");
         live.label = Some("Rex".into());
         live.add_machine = Some(vec![
             "/usr/bin/space-rex".into(),
@@ -579,22 +576,22 @@ mod tests {
         ]);
         live.pid = Some(pid);
         live.started = process_started(pid);
-        write_companion_report(dir.path(), &live).unwrap();
+        write_provider_report(dir.path(), &live).unwrap();
 
-        let mut stale = CompanionReport::new("gone");
+        let mut stale = ProviderReport::new("gone");
         stale.pid = Some(u32::MAX);
-        let stale_path = write_companion_report(dir.path(), &stale).unwrap();
+        let stale_path = write_provider_report(dir.path(), &stale).unwrap();
         // A newer report this version can't read is skipped, not pruned.
         let newer = dir.path().join("future.json");
         fs::write(&newer, r#"{"version": 99, "id": "future"}"#).unwrap();
 
-        assert_eq!(list_live_companions(dir.path(), true), vec![live]);
+        assert_eq!(list_live_providers(dir.path(), true), vec![live]);
         assert!(!stale_path.exists());
         assert!(newer.exists());
 
-        assert!(write_companion_report(dir.path(), &CompanionReport::new("a/b")).is_err());
-        remove_companion_report(dir.path(), "rex");
-        assert!(list_live_companions(dir.path(), false).is_empty());
+        assert!(write_provider_report(dir.path(), &ProviderReport::new("a/b")).is_err());
+        remove_provider_report(dir.path(), "rex");
+        assert!(list_live_providers(dir.path(), false).is_empty());
     }
 
     #[test]

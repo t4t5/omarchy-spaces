@@ -1,8 +1,8 @@
 #!/bin/bash
 
 # Installs the `space` command that goes with this checkout of the plugin, from
-# its GitHub release, into ~/.local/bin. `space-rex`, the Rex companion, comes
-# with it, and its systemd user unit, which only you turn on.
+# its GitHub release, into ~/.local/bin. `space-rex`, the Rex session
+# provider, comes with it, and its systemd user unit, which only you turn on.
 #
 #   --update              only if this script installed the current binary and
 #                         its version differs from the plugin's

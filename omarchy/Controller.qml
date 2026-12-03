@@ -51,12 +51,12 @@ Item {
   // Gone to another space, or the tab ended: the menu doesn't come back.
   onMenuTabChanged: if (!root.menuTab && root.menuTabFor) root.closeMenu()
   // Or, opened on a group's header in the sidebar, its id and the group its
-  // companion reports, whose menu items it gives (Spaces.groupActions).
+  // provider reports, whose menu items it gives (Spaces.groupActions).
   property string menuGroupFor: ""
   readonly property var menuGroup: root.menuGroupFor
     ? (root.now.groups || []).find(function(g) { return g.id === root.menuGroupFor }) || null
     : null
-  // Its companion stopped reporting it: the menu goes.
+  // Its provider stopped reporting it: the menu goes.
   onMenuGroupChanged: if (!root.menuGroup && root.menuGroupFor) root.closeMenu()
   readonly property var menuActions: root.menuTabFor
     ? Spaces.tabActions(root.menuTab, root.menuTabAt ? root.menuTabAt.monitor : root.here, root.moveTargets.length > 0)
@@ -261,7 +261,7 @@ Item {
   }
 
   // Whether the "Add a machine" dialog (AddMachine.qml), from the button at
-  // the sidebar's foot, is open, and the companion it adds machines through,
+  // the sidebar's foot, is open, and the provider it adds machines through,
   // without which there's no dialog.
   property bool addMachineOpen: false
   readonly property var machineAdder: Spaces.machineAdder(root.now)

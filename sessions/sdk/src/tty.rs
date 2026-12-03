@@ -1,5 +1,5 @@
 //! TTY, signal self-pipe, and fd I/O helpers shared by `space shell` and
-//! interactive companion attach clients. The helpers come from [`rawtty`].
+//! interactive provider attach clients. The helpers come from [`rawtty`].
 
 pub use rawtty::{HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
 

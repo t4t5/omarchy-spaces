@@ -13,7 +13,7 @@ import "Spaces.mjs" as Spaces
 // right-clicked it on the bar: name it, move it to another space, which
 // MovePicker.qml picks in the menu's place, or close it, which asks first when
 // it has windows (Spaces.tabActions); or a sidebar group's, with the items its
-// companion reports (Spaces.groupActions). The sidebar is
+// provider reports (Spaces.groupActions). The sidebar is
 // drawn under the windows, so the menu gets a surface of its own above them,
 // covering the screen while it is open: a click anywhere outside the card
 // closes it, as does Escape. Up and Down (or j and k) move through it, and

@@ -46,7 +46,7 @@ Add this to `~/.config/omarchy-spaces/config.toml`:
 wrapper = ["space", "rex", "shell"]
 ```
 
-Then start the companion that keeps Spaces and Rex in sync:
+Then start the session provider that keeps Spaces and Rex in sync:
 
 ```sh
 systemctl --user enable --now space-rex

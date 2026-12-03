@@ -1,5 +1,5 @@
 [Unit]
-Description=Omarchy Spaces companion daemon for Rex personal server
+Description=Omarchy Spaces session provider daemon for Rex personal server
 After=graphical-session.target
 PartOf=graphical-session.target
 

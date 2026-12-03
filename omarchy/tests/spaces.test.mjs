@@ -638,7 +638,7 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
   assert.equal(spaceGroup(state.spaces[2]), "hal-1")
 
   // A group's menu: its valid reported items, run by index; none when it
-  // reports none, or no companion reports it.
+  // reports none, or no provider reports it.
   assert.deepEqual(groupActions(state.groups[0]).map((a) => [a.id, a.label, a.icon, a.command]), [
     ["group:0", "Remove machine", "\u{f01b4}", ["/bin/space-rex", "remote", "rm", "hal-1"]],
   ])
@@ -718,16 +718,16 @@ test("sidebar groups follow the spaces' order rather than reordering them", () =
   assert.equal(folded[folded.length - 1].count, 2)
 })
 
-test("adds machines through the companion that offers it", () => {
-  const state = parseState(JSON.stringify({ version: 2, space: "0.1.0", monitors: [], spaces: [], companions: [
+test("adds machines through the provider that offers it", () => {
+  const state = parseState(JSON.stringify({ version: 2, space: "0.1.0", monitors: [], spaces: [], providers: [
     { id: "a", label: "", add_machine: [] },
     { id: "rex", label: "Rex", add_machine: ["/bin/space-rex", "remote", "add", "--check"] },
     { add_machine: ["x"] },
   ] }))
-  assert.deepEqual(state.companions, [{ id: "rex", label: "Rex", addMachine: ["/bin/space-rex", "remote", "add", "--check"] }])
+  assert.deepEqual(state.providers, [{ id: "rex", label: "Rex", addMachine: ["/bin/space-rex", "remote", "add", "--check"] }])
   assert.equal(machineAdder(state).id, "rex")
   assert.equal(machineAdder(EMPTY), null)
-  assert.deepEqual(parseState(JSON.stringify({ version: 2, monitors: [], spaces: [] })).companions, [])
+  assert.deepEqual(parseState(JSON.stringify({ version: 2, monitors: [], spaces: [] })).providers, [])
 
   assert.deepEqual(parseSshHosts(JSON.stringify([
     { name: "example.com", user: "git", hostname: "example.com", port: 22 },

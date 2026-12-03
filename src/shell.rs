@@ -139,9 +139,9 @@ fn build_shell_command(
     command
 }
 
-/// Whether `name` is a valid companion short name (such as `rex` or `herdr`),
+/// Whether `name` is a valid provider short name (such as `rex` or `herdr`),
 /// suitable for resolving `space-<name>`.
-pub fn is_companion_name(name: &str) -> bool {
+pub fn is_provider_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
@@ -149,10 +149,10 @@ pub fn is_companion_name(name: &str) -> bool {
             .all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && (b == b'-' || b == b'_')))
 }
 
-/// Finds a companion binary `space-<name>`, looking next to `space` before
+/// Finds a provider binary `space-<name>`, looking next to `space` before
 /// `PATH`.
-pub fn resolve_companion(name: &str) -> Option<PathBuf> {
-    if !is_companion_name(name) {
+pub fn resolve_provider(name: &str) -> Option<PathBuf> {
+    if !is_provider_name(name) {
         return None;
     }
     resolve_program(&format!("space-{name}"))
@@ -211,13 +211,13 @@ fn build_configured_command(
 /// returns `None` so `space shell` falls back to `$SHELL`.
 fn resolve_wrapper(argv: &[String], run: Option<&[String]>) -> Option<Command> {
     let program = &argv[0];
-    // `["space", "<companion>", ...]` resolves `space-<companion>` here, so a
-    // missing companion warns and falls back to `$SHELL` rather than `space`
+    // `["space", "<provider>", ...]` resolves `space-<provider>` here, so a
+    // missing provider warns and falls back to `$SHELL` rather than `space`
     // failing inside the terminal and closing the window.
     if is_space_program(program)
         && let Some(sub) = argv.get(1)
     {
-        return match resolve_companion(sub) {
+        return match resolve_provider(sub) {
             Some(bin) => Some(build_configured_command(&bin, &argv[2..], run)),
             None => {
                 eprintln!(
@@ -411,16 +411,16 @@ mod tests {
     }
 
     #[test]
-    fn validates_companion_names() {
-        assert!(is_companion_name("rex"));
-        assert!(is_companion_name("herdr"));
-        assert!(is_companion_name("my-tool_2"));
-        assert!(!is_companion_name(""));
-        assert!(!is_companion_name("-flag"));
-        assert!(!is_companion_name("_leading"));
-        assert!(!is_companion_name("../escape"));
-        assert!(!is_companion_name("a/b"));
-        assert!(!is_companion_name("rex shell"));
+    fn validates_provider_names() {
+        assert!(is_provider_name("rex"));
+        assert!(is_provider_name("herdr"));
+        assert!(is_provider_name("my-tool_2"));
+        assert!(!is_provider_name(""));
+        assert!(!is_provider_name("-flag"));
+        assert!(!is_provider_name("_leading"));
+        assert!(!is_provider_name("../escape"));
+        assert!(!is_provider_name("a/b"));
+        assert!(!is_provider_name("rex shell"));
     }
 
     #[test]

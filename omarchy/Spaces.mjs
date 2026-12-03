@@ -5,7 +5,7 @@
 const VERSION = 2
 
 // Before there is any.
-export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], companions: [] }
+export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], providers: [] }
 const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
 
 // A line of `space watch`, or throws with a readable message:
@@ -70,30 +70,30 @@ export function parseState(text) {
         terminals: parseTerminals(row.terminals),
       })),
     groups: parseGroups(state.groups),
-    companions: parseCompanions(state.companions),
+    providers: parseProviders(state.providers),
   }
 }
 
-// The running companions that offer something: for now, adding a machine,
+// The running providers that offer something: for now, adding a machine,
 // whose command needs at least a program.
-function parseCompanions(list) {
+function parseProviders(list) {
   if (!Array.isArray(list)) return []
   return list
-    .filter((c) => c && typeof c.id === "string" && c.id !== "" && Array.isArray(c.add_machine))
-    .map((c) => ({
-      id: c.id,
-      label: typeof c.label === "string" && c.label ? c.label : c.id,
-      addMachine: c.add_machine.map(String).filter(Boolean),
+    .filter((p) => p && typeof p.id === "string" && p.id !== "" && Array.isArray(p.add_machine))
+    .map((p) => ({
+      id: p.id,
+      label: typeof p.label === "string" && p.label ? p.label : p.id,
+      addMachine: p.add_machine.map(String).filter(Boolean),
     }))
-    .filter((c) => c.addMachine.length > 0)
+    .filter((p) => p.addMachine.length > 0)
 }
 
-// The companion the sidebar's "Add a machine" dialog adds machines through:
+// The provider the sidebar's "Add a machine" dialog adds machines through:
 // the first that offers it, by id. `null` when none does, and the sidebar
 // then has no button for it.
 export function machineAdder(state) {
-  const companions = state && Array.isArray(state.companions) ? state.companions : []
-  return companions.find((c) => Array.isArray(c.addMachine) && c.addMachine.length > 0) || null
+  const providers = state && Array.isArray(state.providers) ? state.providers : []
+  return providers.find((p) => Array.isArray(p.addMachine) && p.addMachine.length > 0) || null
 }
 
 // The hosts `space ssh-hosts` printed, each with what to show beside its
@@ -325,9 +325,9 @@ export function rowActions(row) {
   return actions
 }
 
-// A group header's right-click menu in the sidebar: the items its companion
+// A group header's right-click menu in the sidebar: the items its provider
 // reports, which run their command. Ids are `group:<index>`, for
-// Controller.pickAction. A group no companion reports has none.
+// Controller.pickAction. A group no provider reports has none.
 export function groupActions(group) {
   if (!group || !Array.isArray(group.actions)) return []
   return group.actions.map((a, i) => ({
@@ -1198,7 +1198,7 @@ export function moveRow(rows, from, to) {
 
 // ---------------------------------------------------------------- groups
 //
-// When companions report groups (`groups/<id>.json`) or any space has
+// When providers report groups (`groups/<id>.json`) or any space has
 // `meta.group`, the sidebar puts headers over the spaces: `This computer`
 // over ungrouped ones, and each group's over its own. Spaces lists them in
 // that order already, each group's together (`group_rank` in `live.rs`), and
@@ -1222,7 +1222,7 @@ export function hasGroups(rows, groups) {
 }
 
 // The header for group `id`: this computer's, a reported group's, or a
-// plain one for a group no companion reports now (its companion stopped,
+// plain one for a group no provider reports now (its provider stopped,
 // say), so its spaces don't look like this computer's.
 function groupSection(id, reported) {
   if (id === "") {

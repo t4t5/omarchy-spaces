@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
-use space_session::{CompanionReport, GroupAction, GroupReport};
+use space_session::{GroupAction, GroupReport, ProviderReport};
 
 use crate::live::{Live, Row, Screen, Snapshot, TerminalRow};
 use crate::name;
@@ -33,25 +33,25 @@ pub(crate) struct State<'a> {
     monitors: Vec<Monitor<'a>>,
     /// In the sidebar's order.
     spaces: Vec<Space<'a>>,
-    /// Live sidebar groups reported by companions (`groups/<id>.json`).
+    /// Live sidebar groups reported by session providers (`groups/<id>.json`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     groups: Vec<Group<'a>>,
-    /// Running companions that offer something in the sidebar
-    /// (`companions/<id>.json`).
+    /// Running session providers that offer something in the sidebar
+    /// (`providers/<id>.json`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    companions: Vec<Companion<'a>>,
+    providers: Vec<Provider<'a>>,
 }
 
-/// A running companion, and what it offers.
+/// A running session provider, and what it offers.
 #[derive(Debug, Serialize)]
-struct Companion<'a> {
+struct Provider<'a> {
     id: &'a str,
     label: &'a str,
     /// Adds a machine, given its name and ssh target.
     add_machine: &'a [String],
 }
 
-/// A sidebar group (such as a remote machine) reported by a companion.
+/// A sidebar group (such as a remote machine) reported by a session provider.
 #[derive(Debug, Serialize)]
 struct Group<'a> {
     id: &'a str,
@@ -149,7 +149,7 @@ pub(crate) fn state<'a>(
     rows: &'a [Row],
     status_changed_at: &HashMap<String, u64>,
     groups: &'a [GroupReport],
-    companions: &'a [CompanionReport],
+    providers: &'a [ProviderReport],
 ) -> State<'a> {
     let focused = snapshot.screens.iter().find(|screen| screen.focused);
     State {
@@ -166,10 +166,10 @@ pub(crate) fn state<'a>(
             .map(|row| space(row, status_changed_at))
             .collect(),
         groups: groups.iter().map(group).collect(),
-        companions: companions
+        providers: providers
             .iter()
             .filter_map(|report| {
-                Some(Companion {
+                Some(Provider {
                     id: &report.id,
                     label: report.display_label(),
                     add_machine: report
