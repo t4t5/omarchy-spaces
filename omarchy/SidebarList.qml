@@ -251,29 +251,18 @@ Item {
     font.pixelSize: Style.font.icon
   }
 
-  // A control's highlight: a box `controlSize` wide, centred in its cell,
-  // lighter under the pointer (`lit`), steadier while in use (`held`).
-  component ControlBox: Rectangle {
-    property bool lit: false
-    property bool held: false
-    x: (root.slot - width) / 2
-    y: (root.slot - height) / 2
-    width: root.sidebar.controlSize
-    height: root.sidebar.controlSize
-    radius: root.sidebar.badgeRadius
-    color: held ? root.selectedBackground : lit ? root.hoverBackground : "transparent"
-  }
-
   // A row-wide button's box: a control's box around its icon on the rail,
-  // growing to the row's highlight as the sidebar expands, filled only under
-  // the pointer (`lit`).
+  // widening across the row as the sidebar expands, inset as much at its end
+  // as at its start, and as tall throughout. Filled only under the pointer
+  // (`lit`).
   component ButtonBox: Rectangle {
     property bool lit: false
     readonly property real inset: (root.slot - root.sidebar.controlSize) / 2
-    x: Math.round(inset * (1 - root.expansion))
+    readonly property real fullWidth: Math.min(parent.width, root.highlightWidth) - inset * 2
+    x: Math.round(inset)
     y: Math.round((parent.height - height) / 2)
-    width: root.sidebar.controlSize + (Math.min(parent.width, root.highlightWidth) - root.sidebar.controlSize) * root.expansion
-    height: root.sidebar.controlSize + (root.slot - root.sidebar.controlSize) * root.expansion
+    width: root.sidebar.controlSize + Math.max(0, fullWidth - root.sidebar.controlSize) * root.expansion
+    height: root.sidebar.controlSize
     radius: root.sidebar.badgeRadius
     color: lit ? root.hoverBackground : "transparent"
   }
@@ -919,7 +908,7 @@ Item {
           Item {
             anchors.fill: parent
 
-            ControlBox {
+            ButtonBox {
               lit: plusMouse.containsMouse
             }
 
