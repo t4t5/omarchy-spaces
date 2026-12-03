@@ -1,37 +1,51 @@
-//! User-facing `space-rex` commands: `shell` and `ls`.
+//! User-facing `space-rex` commands: `shell`, `new`, `ls`, and `remote`.
 //!
 //! `shell` runs in place of `$SHELL` inside a terminal Spaces opened (via
 //! `config.toml`'s `[terminal] wrapper = ["space", "rex", "shell"]`), so every
 //! way of opening a terminal in Spaces opens a Rex block without `space-rex`
-//! duplicating `space new`, `space tab new` or `space terminal`.
+//! duplicating `space new`, `space tab new` or `space terminal`. Inside a
+//! remote space (`meta["rex.host"]`), `shell` routes new tabs and splits to
+//! that remote Rex server automatically.
 
+use std::collections::HashMap;
 use std::env;
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result};
-use rex_client::{self as client, Endpoint, ShellBlockOptions};
+use anyhow::{Context, Result, bail};
+use rex_client::{self as client, ShellBlockOptions};
 use serde::Serialize;
-use space_session::{build_interactive_argv, user_shell, windows_dir};
+use space_session::{
+    build_interactive_argv, groups_dir, list_live_groups, remove_group_report, user_shell,
+    windows_dir,
+};
 
-use crate::attach::{self, AttachOptions};
+use crate::attach::{self, AttachOptions, restore_argv};
+use crate::config::{
+    RemoteConfig, RexConfig, ServerTarget, config_path, parse_remote_endpoint, resolve_target,
+    split_block_token, validate_remote_name,
+};
 use crate::rex::chosen_window_label;
-use crate::spaces::{self, CurrentPlace, REX_SESSION_META_KEY, SpaceInfo};
+use crate::spaces::{
+    self, CurrentPlace, GROUP_META_KEY, REX_HOST_META_KEY, REX_SESSION_META_KEY, SpaceInfo,
+};
 
 const SPACE_ID_ENV: &str = "SPACE_ID";
 
 pub struct ShellArgs {
-    pub socket: PathBuf,
+    pub default_socket: PathBuf,
     pub explicit_socket: Option<PathBuf>,
+    pub explicit_server: Option<String>,
     pub command: Vec<String>,
 }
 
-/// Creates or joins the current space's Rex session, tags `rex.session` in
-/// `space meta` and attaches in place. Falls back to `exec $SHELL` if Rex
-/// isn't reachable.
+/// Creates or joins the current space's Rex session, tags `rex.session` (and
+/// `rex.host` / `group` when remote) in `space meta`, and attaches in place.
+/// Falls back to `exec $SHELL` if the local Rex server isn't reachable.
 pub fn shell(args: ShellArgs) -> Result<()> {
+    let config = RexConfig::load_or_default();
     let current_place = spaces::current().ok();
     let space_id = env::var(SPACE_ID_ENV)
         .ok()
@@ -51,45 +65,83 @@ pub fn shell(args: ShellArgs) -> Result<()> {
             .ok()
             .and_then(|list| list.spaces.into_iter().find(|s| s.id == id))
     });
+
+    // Determine target server: explicit `--server`/`--socket` wins, else if
+    // the current space belongs to a remote host, route new tabs/splits there.
+    let space_host = space_info.as_ref().and_then(spaces::rex_host);
+    let server = if args.explicit_server.is_some() || args.explicit_socket.is_some() {
+        resolve_target(
+            &config,
+            args.explicit_server.as_deref(),
+            args.explicit_socket.as_deref(),
+            args.default_socket,
+        )?
+    } else if let Some(host) = space_host {
+        match config.remote_target(host)? {
+            Some(target) => target,
+            None => bail!("space belongs to remote '{host}', which is not configured in rex.toml"),
+        }
+    } else {
+        ServerTarget::local(args.default_socket, None)
+    };
+
     let split_anchor = space_info
         .as_ref()
         .zip(current_place.as_ref())
-        .and_then(|(space, place)| find_tab_rex_anchor(space, place));
+        .and_then(|(space, place)| find_tab_rex_anchor(space, place, server.host.as_deref()));
 
     let mut rex_env: Vec<(&str, &str)> = Vec::new();
-    if let Some(ref sid) = space_id {
+    if !server.is_remote()
+        && let Some(ref sid) = space_id
+    {
         rex_env.push((SPACE_ID_ENV, sid.as_str()));
     }
 
+    let remote_dir = if server.is_remote() {
+        space_info
+            .as_ref()
+            .and_then(|s| remote_space_folder(s, server.host.as_deref()))
+    } else {
+        None
+    };
+
     let opened = open_block_for_shell(
-        &args.socket,
+        &server,
         space_info.as_ref(),
         split_anchor,
-        &dir,
+        if server.is_remote() {
+            remote_dir.as_deref()
+        } else {
+            Some(dir.as_path())
+        },
         &run,
         &rex_env,
     );
     let (session_id, block_id, created_session) = match opened {
         Ok(ids) => ids,
-        Err(err) => {
+        Err(err) if !server.is_remote() => {
             eprintln!("space-rex: warning: {err:#}; starting local shell instead");
             return exec_local_shell(&run);
         }
+        Err(err) => return Err(err),
     };
 
     // Claim the block first, before anything slower (`space meta set` runs a
     // process): `space-rex daemon` adopts new blocks nobody has claimed after
     // a short grace, and would open this one a second window.
     let state_dir = windows_dir();
-    attach::claim_block(&state_dir, &block_id, args.explicit_socket.as_deref());
+    attach::claim_block(&state_dir, &block_id, &server);
 
     if created_session && let Some(ref sid) = space_id {
         let _ = spaces::set_meta(sid, REX_SESSION_META_KEY, &session_id);
+        if let Some(ref host) = server.host {
+            let _ = spaces::set_meta(sid, REX_HOST_META_KEY, host);
+            let _ = spaces::set_meta(sid, GROUP_META_KEY, host);
+        }
     }
 
     attach::run(AttachOptions {
-        socket: args.socket,
-        explicit_socket: args.explicit_socket,
+        server,
         state_dir,
         target: Some(block_id),
         session_hint: Some(session_id),
@@ -98,9 +150,53 @@ pub fn shell(args: ShellArgs) -> Result<()> {
     })
 }
 
-/// Finds a sibling Rex block already open on the same Spaces tab as `place`,
-/// so a split in Spaces maps to `session.new_split` in the same Rex window.
-fn find_tab_rex_anchor<'a>(space: &'a SpaceInfo, place: &CurrentPlace) -> Option<&'a str> {
+/// Opens a new Space backed by a new Rex session on `server` (local or remote).
+pub fn new_space(server: ServerTarget, name: Option<&str>, silent: bool) -> Result<()> {
+    let local_dir = if server.is_remote() {
+        None
+    } else {
+        env::current_dir().ok()
+    };
+    let shell_opts = ShellBlockOptions {
+        cwd: local_dir.as_deref(),
+        command: &[],
+        interactive: false,
+        env: &[],
+    };
+    let label = name.filter(|n| !n.trim().is_empty()).or_else(|| {
+        local_dir
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+    });
+    let (session_id, block_id) = client::create_session(&server.endpoint, label, &shell_opts)
+        .with_context(|| {
+            if let Some(ref host) = server.host {
+                format!("creating Rex session on '{host}'")
+            } else {
+                "creating Rex session".into()
+            }
+        })?;
+
+    let attach_argv = restore_argv(&block_id, server.restore.as_ref());
+    let created = spaces::new_space(local_dir.as_deref(), name, silent, &attach_argv)?;
+    let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &session_id);
+    if let Some(ref host) = server.host {
+        let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
+        let _ = spaces::set_meta(&created.id, GROUP_META_KEY, host);
+    }
+    Ok(())
+}
+
+/// Finds a sibling Rex block already open on the same Spaces tab as `place`
+/// for `expected_host`, so a split in Spaces maps to `session.new_split` in
+/// the same Rex window.
+fn find_tab_rex_anchor<'a>(
+    space: &'a SpaceInfo,
+    place: &CurrentPlace,
+    expected_host: Option<&str>,
+) -> Option<&'a str> {
     if place.space != space.id {
         return None;
     }
@@ -111,41 +207,62 @@ fn find_tab_rex_anchor<'a>(space: &'a SpaceInfo, place: &CurrentPlace) -> Option
             && Some(win.address.as_str()) != my_window
             && let Some(sess) = &win.session
             && sess.provider == "rex"
-            && sess.token.starts_with("block:")
         {
-            return Some(sess.token.as_str());
+            let (host, block_id) = split_block_token(&sess.token);
+            if host == expected_host && block_id.starts_with("block:") {
+                return Some(block_id);
+            }
+        }
+    }
+    None
+}
+
+/// Picks the remote working directory from an existing terminal in the same
+/// space on `expected_host`, so a new tab or split opens in the same remote folder.
+fn remote_space_folder(space: &SpaceInfo, expected_host: Option<&str>) -> Option<PathBuf> {
+    for win in &space.windows {
+        if let Some(sess) = &win.session
+            && sess.provider == "rex"
+            && split_block_token(&sess.token).0 == expected_host
+            && let Some(term) = &win.terminal
+            && !term.folder.is_empty()
+        {
+            return Some(PathBuf::from(&term.folder));
         }
     }
     None
 }
 
 fn open_block_for_shell(
-    socket: &Path,
+    server: &ServerTarget,
     space: Option<&SpaceInfo>,
     split_anchor: Option<&str>,
-    dir: &Path,
+    dir: Option<&Path>,
     command: &[String],
     env_pairs: &[(&str, &str)],
 ) -> Result<(String, String, bool)> {
     let shell_cmd = if command.is_empty() {
         Vec::new()
+    } else if server.is_remote() {
+        build_remote_interactive_argv(command)
     } else {
         build_interactive_argv(&user_shell(), command)
     };
     let shell_opts = ShellBlockOptions {
-        cwd: Some(dir),
+        cwd: dir,
         command: &shell_cmd,
         interactive: !command.is_empty(),
         env: env_pairs,
     };
-    let endpoint = Endpoint::Unix(socket.to_path_buf());
-    if let Some(session_id) = space.and_then(spaces::rex_session) {
+    let same_host = space.is_some_and(|s| spaces::rex_host(s) == server.host.as_deref());
+    if same_host && let Some(session_id) = space.and_then(spaces::rex_session) {
         if let Some(anchor) = split_anchor
-            && let Ok(block_id) = client::new_split(&endpoint, session_id, anchor, &shell_opts)
+            && let Ok(block_id) =
+                client::new_split(&server.endpoint, session_id, anchor, &shell_opts)
         {
             return Ok((session_id.to_string(), block_id, false));
         }
-        if let Ok(block_id) = client::new_window(&endpoint, session_id, None, &shell_opts) {
+        if let Ok(block_id) = client::new_window(&server.endpoint, session_id, None, &shell_opts) {
             return Ok((session_id.to_string(), block_id, false));
         }
     }
@@ -153,12 +270,27 @@ fn open_block_for_shell(
         .filter(|s| s.named && !s.label.is_empty())
         .map(|s| s.label.as_str())
         .or_else(|| {
-            dir.file_name()
+            dir.and_then(Path::file_name)
                 .and_then(|n| n.to_str())
                 .filter(|n| !n.is_empty())
         });
-    let (session_id, block_id) = client::create_session(&endpoint, label, &shell_opts)?;
+    let (session_id, block_id) = client::create_session(&server.endpoint, label, &shell_opts)?;
     Ok((session_id, block_id, true))
+}
+
+/// Runs `command` on a remote host using that host's `$SHELL`, then leaves an
+/// interactive shell behind (avoids assuming the local `$SHELL` path exists
+/// on the remote computer).
+fn build_remote_interactive_argv(command: &[String]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(command.len() + 4);
+    argv.extend([
+        "sh".into(),
+        "-c".into(),
+        "\"$@\"; exec \"${SHELL:-/bin/sh}\" -i".into(),
+        "sh".into(),
+    ]);
+    argv.extend(command.iter().cloned());
+    argv
 }
 
 fn exec_local_shell(run: &[String]) -> Result<()> {
@@ -179,46 +311,215 @@ fn exec_local_shell(run: &[String]) -> Result<()> {
 
 #[derive(Debug, Serialize)]
 struct ListedSession {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<String>,
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     blocks: Vec<client::ViewBlock>,
 }
 
-pub fn ls(socket: &Path, json_output: bool) -> Result<()> {
-    let mut sessions = client::list_sessions_with_blocks(&Endpoint::Unix(socket.to_path_buf()))?;
-    for (_, blocks) in &mut sessions {
-        for block in blocks {
-            block.window_label = chosen_window_label(block.window_label.as_deref());
+pub fn ls(
+    explicit_target: Option<ServerTarget>,
+    default_socket: &Path,
+    config: &RexConfig,
+    json_output: bool,
+) -> Result<()> {
+    if let Some(target) = explicit_target {
+        return ls_single(&target, json_output);
+    }
+    if config.remotes.is_empty() {
+        let local = ServerTarget::local(default_socket.to_path_buf(), None);
+        return ls_single(&local, json_output);
+    }
+
+    let mut targets: Vec<ServerTarget> = vec![ServerTarget::local(default_socket.to_path_buf(), None)];
+    for name in config.remotes.keys() {
+        if let Ok(Some(target)) = config.remote_target(name) {
+            targets.push(target);
         }
     }
+
     let mut out = std::io::stdout().lock();
     if json_output {
-        let items: Vec<ListedSession> = sessions
-            .into_iter()
-            .map(|(s, blocks)| ListedSession {
-                id: s.id,
-                label: s.label,
-                blocks,
-            })
-            .collect();
+        let mut all_items: Vec<ListedSession> = Vec::new();
+        for target in &targets {
+            match fetch_listed_sessions(target) {
+                Ok(items) => all_items.extend(items),
+                Err(err) => {
+                    let who = target.host.as_deref().unwrap_or("local");
+                    eprintln!("space-rex: warning: {who}: {err:#}");
+                }
+            }
+        }
+        serde_json::to_writer_pretty(&mut out, &all_items)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+
+    for (idx, target) in targets.iter().enumerate() {
+        if idx > 0 {
+            writeln!(out)?;
+        }
+        let header = target.host.as_deref().unwrap_or("local");
+        writeln!(out, "[{header}]")?;
+        match fetch_listed_sessions(target) {
+            Ok(items) if items.is_empty() => writeln!(out, "  No Rex sessions running")?,
+            Ok(items) => {
+                for s in items {
+                    let label = s.label.as_deref().unwrap_or("-");
+                    writeln!(out, "  {}  {}  ({} blocks)", s.id, label, s.blocks.len())?;
+                    for b in s.blocks {
+                        match b.window_label.as_deref() {
+                            Some(w) => writeln!(out, "    {}  [{w}]", b.block_id)?,
+                            None => writeln!(out, "    {}", b.block_id)?,
+                        }
+                    }
+                }
+            }
+            Err(err) => writeln!(out, "  offline ({err})")?,
+        }
+    }
+    Ok(())
+}
+
+fn ls_single(target: &ServerTarget, json_output: bool) -> Result<()> {
+    let items = fetch_listed_sessions(target)?;
+    let mut out = std::io::stdout().lock();
+    if json_output {
         serde_json::to_writer_pretty(&mut out, &items)?;
         writeln!(out)?;
         return Ok(());
     }
-    if sessions.is_empty() {
+    if items.is_empty() {
         writeln!(out, "No Rex sessions running")?;
         return Ok(());
     }
-    for (session, blocks) in sessions {
-        let label = session.label.as_deref().unwrap_or("-");
-        writeln!(out, "{}  {}  ({} blocks)", session.id, label, blocks.len())?;
-        for b in blocks {
+    for s in items {
+        let label = s.label.as_deref().unwrap_or("-");
+        writeln!(out, "{}  {}  ({} blocks)", s.id, label, s.blocks.len())?;
+        for b in s.blocks {
             match b.window_label.as_deref() {
                 Some(w) => writeln!(out, "  {}  [{w}]", b.block_id)?,
                 None => writeln!(out, "  {}", b.block_id)?,
             }
         }
+    }
+    Ok(())
+}
+
+fn fetch_listed_sessions(target: &ServerTarget) -> Result<Vec<ListedSession>> {
+    let mut sessions = client::list_sessions_with_blocks(&target.endpoint)?;
+    for (_, blocks) in &mut sessions {
+        for block in blocks {
+            block.window_label = chosen_window_label(block.window_label.as_deref());
+        }
+    }
+    Ok(sessions
+        .into_iter()
+        .map(|(s, blocks)| ListedSession {
+            host: target.host.clone(),
+            id: s.id,
+            label: s.label,
+            blocks,
+        })
+        .collect())
+}
+
+pub struct RemoteAddArgs {
+    pub name: String,
+    pub endpoint: String,
+    pub label: Option<String>,
+    pub icon: Option<String>,
+    pub no_adopt: bool,
+    pub no_close: bool,
+}
+
+pub fn remote_add(args: RemoteAddArgs) -> Result<()> {
+    validate_remote_name(&args.name)?;
+    let parsed = parse_remote_endpoint(&args.endpoint)?;
+    let path = config_path();
+    let mut cfg = RexConfig::load_from(&path)?;
+    cfg.remotes.insert(
+        args.name.clone(),
+        RemoteConfig {
+            endpoint: parsed.address(),
+            label: args.label,
+            icon: args.icon,
+            adopt_new_spaces: args.no_adopt.then_some(false),
+            close_on_missing: args.no_close.then_some(false),
+        },
+    );
+    cfg.save_to(&path)?;
+    println!("Added remote '{}' ({})", args.name, parsed.address());
+    Ok(())
+}
+
+pub fn remote_rm(name: &str) -> Result<()> {
+    let path = config_path();
+    let mut cfg = RexConfig::load_from(&path)?;
+    if cfg.remotes.remove(name).is_none() {
+        bail!("no remote named '{name}' in {}", path.display());
+    }
+    cfg.save_to(&path)?;
+    remove_group_report(&groups_dir(), name);
+    println!("Removed remote '{name}'");
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct ListedRemote {
+    name: String,
+    label: String,
+    endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    online: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    adopt_new_spaces: bool,
+    close_on_missing: bool,
+}
+
+pub fn remote_ls(json_output: bool) -> Result<()> {
+    let cfg = RexConfig::load()?;
+    let live: HashMap<String, _> = list_live_groups(&groups_dir(), false)
+        .into_iter()
+        .map(|g| (g.id.clone(), g))
+        .collect();
+    let items: Vec<ListedRemote> = cfg
+        .remotes
+        .iter()
+        .map(|(name, rc)| {
+            let group = live.get(name);
+            ListedRemote {
+                name: name.clone(),
+                label: rc.display_label(name).to_string(),
+                endpoint: rc.endpoint.clone(),
+                online: group.and_then(|g| g.online),
+                status: group.and_then(|g| g.status.clone()),
+                adopt_new_spaces: rc.adopt_new_spaces(),
+                close_on_missing: rc.close_on_missing(),
+            }
+        })
+        .collect();
+    let mut out = std::io::stdout().lock();
+    if json_output {
+        serde_json::to_writer_pretty(&mut out, &items)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    if items.is_empty() {
+        writeln!(out, "No remote Rex servers configured")?;
+        return Ok(());
+    }
+    for item in items {
+        let state = match (item.online, item.status.as_deref()) {
+            (Some(true), _) => "connected",
+            (Some(false), Some(s)) => s,
+            (Some(false), None) => "offline",
+            (None, _) => "daemon not running",
+        };
+        writeln!(out, "{}  {}  [{}]", item.name, item.endpoint, state)?;
     }
     Ok(())
 }
@@ -254,6 +555,16 @@ mod tests {
                     session: None,
                     terminal: None,
                 },
+                WindowInfo {
+                    address: "0x3".into(),
+                    tab: Some("s1:1".into()),
+                    class: "foot".into(),
+                    session: Some(Handle {
+                        provider: "rex".into(),
+                        token: "hal-1:block:r1".into(),
+                    }),
+                    terminal: None,
+                },
             ],
             tabs: vec![],
         };
@@ -263,16 +574,24 @@ mod tests {
             window: Some("0x2".into()),
             source: "window".into(),
         };
-        assert_eq!(find_tab_rex_anchor(&space, &split_place), Some("block:b1"));
+        assert_eq!(
+            find_tab_rex_anchor(&space, &split_place, None),
+            Some("block:b1")
+        );
+        assert_eq!(
+            find_tab_rex_anchor(&space, &split_place, Some("hal-1")),
+            Some("block:r1")
+        );
+        assert_eq!(find_tab_rex_anchor(&space, &split_place, Some("other")), None);
 
         // Fresh tab has no sibling anchor -> opens a new Rex window.
         let new_tab = CurrentPlace {
             space: "s1".into(),
             tab: Some("s1:2".into()),
-            window: Some("0x3".into()),
+            window: Some("0x4".into()),
             source: "window".into(),
         };
-        assert_eq!(find_tab_rex_anchor(&space, &new_tab), None);
+        assert_eq!(find_tab_rex_anchor(&space, &new_tab, None), None);
 
         // Doesn't anchor to itself.
         let self_place = CurrentPlace {
@@ -281,6 +600,6 @@ mod tests {
             window: Some("0x1".into()),
             source: "window".into(),
         };
-        assert_eq!(find_tab_rex_anchor(&space, &self_place), None);
+        assert_eq!(find_tab_rex_anchor(&space, &self_place, None), None);
     }
 }

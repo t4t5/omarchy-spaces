@@ -1217,3 +1217,169 @@ esac
     let _ = child.wait();
     server.join().unwrap();
 }
+
+#[test]
+fn remote_cli_and_daemon_publish_group_and_adopt_remote_sessions() {
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("rex.toml");
+    let local_sock = dir.path().join("local.sock");
+    let remote_sock = dir.path().join("remote.sock");
+    let remote_listener = UnixListener::bind(&remote_sock).unwrap();
+
+    // 1. `space-rex remote add / ls / rm` round-trips cleanly.
+    let add = Command::new(space_rex_bin())
+        .args(["remote", "add", "hal-1"])
+        .arg(&remote_sock)
+        .args(["--label", "HAL-1"])
+        .env("SPACE_REX_CONFIG", &cfg_path)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+
+    let ls = Command::new(space_rex_bin())
+        .args(["remote", "ls", "--json"])
+        .env("SPACE_REX_CONFIG", &cfg_path)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(ls.status.success());
+    let listed: Value = serde_json::from_slice(&ls.stdout).unwrap();
+    assert_eq!(listed[0]["name"], "hal-1");
+    assert_eq!(listed[0]["label"], "HAL-1");
+
+    // 2. Fake `space` recording `new` and `meta set` calls.
+    let log_file = dir.path().join("space.log");
+    let fake_space = dir.path().join("space");
+    fs::write(
+        &fake_space,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {log}
+case "$1" in
+  events)
+    printf '{{"version":2,"seq":1,"type":"snapshot","restoring":false,"spaces":[{{"id":"home","label":"home","named":false,"active":true,"windows":[],"tabs":[]}}]}}\n'
+    while sleep 1; do :; done
+    ;;
+  new)
+    printf '{{"version":1,"id":"s1","tab":"s1:1","dir":"/tmp","window":"0x99"}}\n'
+    ;;
+  meta)
+    exit 0
+    ;;
+esac
+"#,
+            log = log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. Mock remote Rex server announcing one session/block.
+    let server = thread::spawn(move || {
+        let (stream, _) = remote_listener.accept().unwrap();
+        let (mut ws, _) = ws_handshake(stream);
+        let _ = ws_recv(&mut ws);
+        ws_send(
+            &mut ws,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1","api_revision":23}"#,
+        );
+        while let Some((_, raw)) = ws_try_recv(&mut ws) {
+            let req: Value = serde_json::from_slice(&raw).unwrap();
+            let id = req["id"].as_str().unwrap();
+            let payload = match req["method"].as_str().unwrap() {
+                "session.attach_all" => json!({
+                    "sessions": [{"session_id": "session:r1", "label": "remote-api"}]
+                }),
+                "session.view" | "session.attach" => json!({
+                    "revision": 1,
+                    "session_id": "session:r1",
+                    "windows": [{
+                        "window_id": "win:1",
+                        "label": null,
+                        "focused_block_id": "block:rb1",
+                        "layers": [{
+                            "layer_id": "layer:1",
+                            "kind": "tiled",
+                            "bounds": [0, 0, 1, 1],
+                            "layout": null,
+                            "blocks": [{"block_id": "block:rb1", "flavor": "com.superlogical.terminal.shell"}]
+                        }]
+                    }]
+                }),
+                "block.method" => json!({}),
+                _ => json!({}),
+            };
+            ws_send(
+                &mut ws,
+                0x1,
+                json!({"type": "response", "id": id, "payload": payload})
+                    .to_string()
+                    .as_bytes(),
+            );
+        }
+    });
+
+    let mut daemon = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&local_sock)
+        .args(["daemon", "--no-close"])
+        .env("SPACE_REX_CONFIG", &cfg_path)
+        .env("SPACES_BIN", &fake_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait for the group file to report `online: true` and adoption to run.
+    let group_file = dir.path().join("omarchy-spaces/groups/hal-1.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_online = false;
+    let mut saw_adopted = false;
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&group_file)
+            && let Ok(val) = serde_json::from_str::<Value>(&text)
+            && val["online"] == true
+            && val["label"] == "HAL-1"
+        {
+            saw_online = true;
+        }
+        if let Ok(log) = fs::read_to_string(&log_file)
+            && log.contains("--server hal-1 attach block:rb1")
+            && log.contains("meta set -s s1 rex.host hal-1")
+            && log.contains("meta set -s s1 group hal-1")
+        {
+            saw_adopted = true;
+        }
+        if saw_online && saw_adopted {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_online, "expected groups/hal-1.json with online: true");
+    assert!(
+        saw_adopted,
+        "expected remote block adopted with --server hal-1 and rex.host/group meta, log: {:?}",
+        fs::read_to_string(&log_file)
+    );
+
+    unsafe {
+        libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = daemon.wait();
+    assert!(!group_file.exists(), "daemon shutdown should remove group file");
+    server.join().unwrap();
+
+    let rm = Command::new(space_rex_bin())
+        .args(["remote", "rm", "hal-1"])
+        .env("SPACE_REX_CONFIG", &cfg_path)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(rm.status.success());
+}

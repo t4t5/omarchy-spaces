@@ -8,11 +8,15 @@ pub mod runtime;
 pub mod spaces;
 pub mod tty;
 
-pub use protocol::{Handle, Restore, WINDOW_REPORT_VERSION, WindowReport, deserialize_restore};
+pub use protocol::{
+    GROUP_REPORT_VERSION, GroupReport, Handle, Restore, WINDOW_REPORT_VERSION, WindowReport,
+    deserialize_restore,
+};
 pub use runtime::{
-    ReportGuard, build_interactive_argv, build_resume_interactive_argv, hyprland_alive,
-    is_known_shell_path, list_live_reports, parse_etc_shells, process_started, read_window_report,
-    should_close_on_hangup, shutting_down, user_shell, windows_dir, write_window_report,
+    ReportGuard, build_interactive_argv, build_resume_interactive_argv, groups_dir, hyprland_alive,
+    is_known_shell_path, list_live_groups, list_live_reports, parse_etc_shells, process_started,
+    read_window_report, remove_group_report, should_close_on_hangup, shutting_down, user_shell,
+    valid_group_id, windows_dir, write_group_report, write_window_report,
 };
 pub use spaces::{
     CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, SpaceEvent, SpaceInfo, SpaceList,

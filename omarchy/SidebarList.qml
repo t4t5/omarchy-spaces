@@ -44,7 +44,8 @@ Item {
   property real shownWidth: width
   // The screen it is drawn on.
   property var screen: null
-  readonly property bool showNewSpace: !(root.settings && root.settings.newSpace === false)
+  readonly property bool grouped: !!root.sidebar && root.sidebar.grouped && root.sidebar.filterText === ""
+  readonly property bool showNewSpace: !(root.settings && root.settings.newSpace === false) && !root.grouped
 
   // The collapsed rail shows only badges, so the space under the pointer is
   // named in a tooltip beside it. Off with `sidebar.tooltips: false`.
@@ -172,23 +173,31 @@ Item {
   // Where a row's text starts, past its icon.
   readonly property int textX: root.slot + root.sidebar.textGap
 
-  // The row being dragged, where it would drop, and how far it has moved.
+  // The row being dragged, where it would drop, its group bounds, and how far it has moved.
   property int dragFrom: -1
   property int dragTo: -1
+  property int dragMin: 1
+  property int dragMax: 0
   property real dragDy: 0
   // From one row to the next.
   readonly property real pitch: root.rowHeight + list.spacing
   // How far a press has to move up or down to become a drag.
   readonly property real dragThreshold: Math.round(root.rowHeight * 0.4)
+  // Compact height of a group header row.
+  readonly property int groupHeaderHeight: Math.max(24, Math.round(root.slot * 0.8))
+  // Green online dot colour, matching the theme's `done` colour.
+  readonly property color onlineColor: (root.statusColors && root.statusColors.done) ? root.statusColors.done : "#4ade80"
 
   function endDrag() {
     root.dragFrom = -1
     root.dragTo = -1
+    root.dragMin = 1
+    root.dragMax = 0
     root.dragDy = 0
   }
 
   function reveal() {
-    if (root.sidebar.shownRows.length > 0) list.positionViewAtIndex(root.sidebar.selectedIndex, ListView.Contain)
+    if (root.sidebar.selectedItemIndex >= 0) list.positionViewAtIndex(root.sidebar.selectedItemIndex, ListView.Contain)
   }
 
   FontMetrics {
@@ -205,8 +214,8 @@ Item {
 
   Connections {
     target: root.sidebar
-    function onSelectedIndexChanged() { root.reveal() }
-    function onShownRowsChanged() { Qt.callLater(root.reveal) }
+    function onSelectedItemIndexChanged() { root.reveal() }
+    function onShownItemsChanged() { Qt.callLater(root.reveal) }
   }
 
   // A glyph centred in its box by the ink it draws, not by the cell it takes:
@@ -355,282 +364,518 @@ Item {
     ListView {
       id: list
       anchors.fill: parent
-      model: root.sidebar.shownRows
+      model: root.sidebar.shownItems
       clip: true
       spacing: Style.spacing.xxs
       boundsBehavior: Flickable.StopAtBounds
       interactive: root.dragFrom < 0
 
         delegate: Item {
-          id: rowItem
+          id: entryItem
           required property var modelData
           required property int index
-          readonly property bool selected: index === root.sidebar.selectedIndex
+
+          readonly property string kind: modelData.kind || "space"
+          readonly property bool isGroup: kind === "group"
+          readonly property bool isEmpty: kind === "empty"
+          readonly property bool isSpace: kind === "space"
+          readonly property var row: isSpace ? modelData.row : null
+          readonly property int groupTopGap: isGroup && !modelData.first ? Style.spacing.xs : 0
+
+          readonly property bool selected: isSpace && !!row && row.id === root.sidebar.selectedSpaceId
           // Its name is being typed.
-          readonly property bool renaming: !!root.controller && root.controller.renaming !== "" && root.controller.renaming === modelData.id
-          readonly property bool menuOpen: !!root.controller && root.controller.menuFor !== "" && root.controller.menuFor === modelData.id
+          readonly property bool renaming: isSpace && !!row && !!root.controller && root.controller.renaming !== "" && root.controller.renaming === row.id
+          readonly property bool menuOpen: isSpace && !!row && !!root.controller && root.controller.menuFor !== "" && root.controller.menuFor === row.id
           // Its icon is being picked: the badge shows the one under the
           // picker's cursor.
-          readonly property bool picking: !!root.controller && root.controller.iconFor !== "" && root.controller.iconFor === modelData.id
-          readonly property string icon: picking && root.controller.iconPreview ? root.controller.iconPreview : modelData.icon
-          readonly property bool imageIcon: !home && Spaces.isImageIcon(icon)
-          readonly property bool home: modelData.id === "home"
-          readonly property color hue: rowItem.home ? root.foreground
-            : (Spaces.badgeColor(rowItem.modelData.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
-          readonly property bool dragged: root.dragFrom === index
+          readonly property bool picking: isSpace && !!row && !!root.controller && root.controller.iconFor !== "" && root.controller.iconFor === row.id
+          readonly property string icon: isSpace && !!row ? (picking && root.controller.iconPreview ? root.controller.iconPreview : row.icon) : ""
+          readonly property bool imageIcon: isSpace && !home && Spaces.isImageIcon(icon)
+          readonly property bool home: isSpace && !!row && row.id === "home"
+          readonly property color hue: !isSpace || home ? root.foreground
+            : (Spaces.badgeColor(row.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
+          readonly property bool dragged: isSpace && root.dragFrom === index
           // The space as its widgets see it.
-          readonly property var space: root.hasWidgets ? Spaces.publicSpaceRow(rowItem.modelData) : null
+          readonly property var space: isSpace && root.hasWidgets ? Spaces.publicSpaceRow(row) : null
           // Aside, to open the gap a dragged row would drop into.
-          property real shift: Spaces.dragShift(index, root.dragFrom, root.dragTo, root.pitch)
+          property real shift: isSpace ? Spaces.dragShift(index, root.dragFrom, root.dragTo, root.pitch) : 0
           Behavior on shift { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
 
           width: ListView.view.width
-          height: root.rowHeight
+          height: isGroup ? root.groupHeaderHeight + groupTopGap
+            : isEmpty ? root.slot
+            : root.rowHeight
           z: dragged ? 1 : 0
-          transform: Translate { y: rowItem.dragged ? root.dragDy : rowItem.shift }
+          transform: Translate { y: entryItem.dragged ? root.dragDy : entryItem.shift }
 
-          // The cursor shows while searching; otherwise only under the
-          // pointer, or while the row is being renamed or has its menu open.
-          Highlight {
-            held: rowItem.modelData.active
-            lit: rowItem.renaming || rowItem.menuOpen || rowItem.picking || rowItem.dragged
-              || (!(root.controller && root.controller.menuRow) && !(root.controller && root.controller.iconRow) && rowItem.selected && (root.sidebar.searching || rowMouse.containsMouse))
-            border.width: rowItem.renaming ? 1 : 0
-            border.color: root.accent
-          }
-
-          // Its badge: two letters on a tint of its colour, or the icon you
-          // picked for it, a glyph in its colour or an emoji; a house for
-          // home, which is no folder's.
-          Rectangle {
-            id: badge
-            x: (root.slot - width) / 2
-            anchors.verticalCenter: parent.verticalCenter
-            width: root.badgeSize
-            height: root.badgeSize
-            radius: root.sidebar.badgeRadius
-            color: Qt.rgba(rowItem.hue.r, rowItem.hue.g, rowItem.hue.b, rowItem.home || rowItem.imageIcon ? 0.1 : 0.16)
-            opacity: rowItem.modelData.active ? 1 : 1 - 0.45 * (1 - root.expansion)
-
-            // The space you're in, on the rail: bordered in the theme's
-            // foreground, fading as the sidebar expands. Drawn over the badge
-            // rather than as its border, which would leave the badge's tint
-            // a ring short as it faded.
-            Rectangle {
-              anchors.fill: parent
-              visible: rowItem.modelData.active && root.expansion < 1
-              radius: parent.radius
-              color: "transparent"
-              border.width: 1
-              border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.6 * (1 - root.expansion))
-            }
-
-            Image {
-              id: badgeImage
-              visible: rowItem.imageIcon && status === Image.Ready
-              anchors.fill: parent
-              anchors.margins: Math.max(2, Math.round(root.badgeSize * 0.1))
-              source: rowItem.imageIcon ? Spaces.fileUrl(rowItem.icon) : ""
-              fillMode: Image.PreserveAspectFit
-              smooth: true
-              mipmap: true
-              asynchronous: true
-              cache: true
-              sourceSize.width: root.badgeSize * 2
-              sourceSize.height: root.badgeSize * 2
-            }
-
-            Glyph {
-              readonly property bool letters: !rowItem.home && (!rowItem.icon || rowItem.imageIcon)
-              visible: !rowItem.imageIcon || badgeImage.status !== Image.Ready
-              anchors.fill: parent
-              // A house (nf-md-home_outline).
-              text: rowItem.home ? "\u{f06a1}" : (!rowItem.imageIcon && rowItem.icon) || Spaces.monogram(rowItem.modelData.label)
-              color: rowItem.hue
-              opacity: rowItem.home ? 0.8 : 1
-              font.family: root.fontFamily
-              font.pixelSize: rowItem.home ? Style.font.icon
-                : letters ? Math.round(root.badgeSize * 0.42)
-                : Math.round(root.badgeSize * (Spaces.isGlyph(rowItem.icon) ? 0.55 : 0.6))
-              font.bold: letters
-            }
-          }
-
-          // What most needs you among its agents, on the badge's corner, at
-          // full strength however dimmed the badge is.
-          StatusDot {
-            status: rowItem.modelData.status
-            colors: root.controller ? root.controller.statusColors : null
-            workingColor: root.foreground
-            size: Math.max(6, Math.round(root.badgeSize * 0.28))
-            x: badge.x + badge.width - width * 0.7
-            y: badge.y - height * 0.3
-          }
-
-          // Its name, centred, or above its widgets when any of them shows.
+          // ------------------------------------------------ group header
           Item {
+            id: groupHeader
+            visible: entryItem.isGroup
+            x: 0
+            y: entryItem.groupTopGap
+            width: parent.width
+            height: root.groupHeaderHeight
+
+            readonly property bool onlineKnown: entryItem.isGroup && entryItem.modelData.online !== null && entryItem.modelData.online !== undefined
+            readonly property bool isOnline: entryItem.isGroup && entryItem.modelData.online === true
+            readonly property bool canCreate: entryItem.isGroup && !!entryItem.modelData.newCommand && entryItem.modelData.newCommand.length > 0 && entryItem.modelData.online !== false
+            readonly property string tip: {
+              if (!entryItem.isGroup) return ""
+              var label = String(entryItem.modelData.label || "")
+              if (!groupHeader.onlineKnown) return label
+              return label + " · " + (groupHeader.isOnline ? "connected" : (entryItem.modelData.status || "offline"))
+            }
+
+            // Subtle hover highlight (compact box on rail, full width when expanded).
+            Rectangle {
+              width: Math.min(parent.width, root.highlightWidth)
+              height: parent.height
+              radius: Style.cornerRadius
+              color: groupMouse.containsMouse && !groupAddMouse.containsMouse ? root.hoverBackground : "transparent"
+            }
+
+            // Placed before the `+` button's Row so clicking `+` creates a space
+            // without toggling collapse.
+            MouseArea {
+              id: groupMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onContainsMouseChanged: {
+                if (containsMouse) root.showTip(groupHeader.tip, groupHeader.mapToItem(null, 0, groupHeader.height / 2).y)
+                else root.hideTip(groupHeader.tip)
+              }
+              onClicked: if (entryItem.isGroup) root.sidebar.toggleGroup(entryItem.modelData.id)
+            }
+
+            // Group icon (monitor for local, server for remote), centred in the rail slot.
+            Item {
+              width: root.slot
+              height: parent.height
+
+              Glyph {
+                anchors.fill: parent
+                text: entryItem.isGroup ? (entryItem.modelData.icon || "\u{f048b}") : ""
+                color: root.foreground
+                opacity: groupMouse.containsMouse ? 0.9 : 0.55
+                font.family: root.fontFamily
+                font.pixelSize: Math.max(12, Math.round(Style.font.icon * 0.82))
+              }
+
+              // Compact online/offline dot on the rail when collapsed.
+              Rectangle {
+                visible: groupHeader.onlineKnown && root.expansion < 0.5
+                width: 6
+                height: 6
+                radius: 3
+                x: Math.round(root.slot / 2 + 4)
+                y: Math.round(parent.height / 2 + 2)
+                color: groupHeader.isOnline ? root.onlineColor : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
+                opacity: 1 - root.expansion * 2
+              }
+            }
+
+            // Expanded header contents: label, optional offline status, `+`, dot, chevron.
+            Row {
+              anchors.left: parent.left
+              anchors.leftMargin: root.textX
+              anchors.right: parent.right
+              anchors.rightMargin: Style.spacing.xs
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.spacing.xs
+              opacity: root.textShown
+
+              Text {
+                id: groupLabel
+                width: Math.max(20, parent.width
+                  - (groupStatusText.visible ? groupStatusText.implicitWidth + parent.spacing : 0)
+                  - (groupAddBtn.visible ? groupAddBtn.width + parent.spacing : 0)
+                  - (groupOnlineDot.visible ? groupOnlineDot.width + parent.spacing : 0)
+                  - groupChevron.width - parent.spacing)
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: entryItem.isGroup ? String(entryItem.modelData.label || "") : ""
+                color: root.foreground
+                opacity: groupMouse.containsMouse ? 0.9 : 0.6
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                font.weight: Font.Medium
+                elide: Text.ElideRight
+              }
+
+              Text {
+                id: groupStatusText
+                visible: groupHeader.onlineKnown && !groupHeader.isOnline && String(entryItem.modelData.status || "") !== ""
+                anchors.verticalCenter: parent.verticalCenter
+                textFormat: Text.PlainText
+                text: entryItem.isGroup ? String(entryItem.modelData.status || "") : ""
+                color: root.foreground
+                opacity: 0.45
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              Item {
+                id: groupAddBtn
+                visible: groupHeader.canCreate
+                width: 20
+                height: 20
+                anchors.verticalCenter: parent.verticalCenter
+
+                Rectangle {
+                  anchors.fill: parent
+                  radius: Style.cornerRadius / 2
+                  color: groupAddMouse.containsMouse ? root.selectedBackground : "transparent"
+                }
+
+                Glyph {
+                  anchors.fill: parent
+                  // Plus (nf-md-plus).
+                  text: "\u{f0415}"
+                  color: groupAddMouse.containsMouse ? root.accent : root.foreground
+                  opacity: groupAddMouse.containsMouse ? 1 : 0.6
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+
+                MouseArea {
+                  id: groupAddMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: function(mouse) {
+                    mouse.accepted = true
+                    if (entryItem.isGroup) root.sidebar.newSpaceWith(entryItem.modelData.newCommand)
+                  }
+                }
+              }
+
+              Rectangle {
+                id: groupOnlineDot
+                visible: groupHeader.onlineKnown
+                width: 6
+                height: 6
+                radius: 3
+                anchors.verticalCenter: parent.verticalCenter
+                color: groupHeader.isOnline ? root.onlineColor : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.35)
+              }
+
+              Glyph {
+                id: groupChevron
+                width: 14
+                height: 14
+                anchors.verticalCenter: parent.verticalCenter
+                // nf-md-chevron_right when collapsed, nf-md-chevron_down when open.
+                text: entryItem.isGroup && entryItem.modelData.collapsed ? "\u{f0142}" : "\u{f0140}"
+                color: root.foreground
+                opacity: 0.5
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+              }
+            }
+          }
+
+          // ------------------------------------------------ empty group "+ New space"
+          Item {
+            id: emptyGroupRow
+            visible: entryItem.isEmpty
             anchors.fill: parent
-            anchors.leftMargin: root.textX
-            anchors.rightMargin: Style.spacing.rowPaddingX
-            opacity: root.textShown
+
+            ControlBox {
+              lit: emptyMouse.containsMouse
+            }
+
+            SlotIcon {
+              text: "\u{f0415}"
+              lit: emptyMouse.containsMouse
+            }
 
             Text {
-              id: nameText
-              width: parent.width
-              anchors.verticalCenter: parent.verticalCenter
-              anchors.verticalCenterOffset: details.shown ? -(root.detailHeight + Style.spacing.xxs) / 2 : 0
+              x: root.textX
+              width: parent.width - x - Style.spacing.xs
+              height: parent.height
+              verticalAlignment: Text.AlignVCenter
               textFormat: Text.PlainText
-              text: rowItem.renaming ? root.controller.nameText : rowItem.modelData.label
-              // The search's cursor; otherwise the highlight says which space you're in.
-              color: rowItem.selected && root.sidebar.searching ? root.accent : root.foreground
+              text: entryItem.isEmpty ? String(entryItem.modelData.label || "New space") : ""
+              color: emptyMouse.containsMouse ? root.accent : root.foreground
+              opacity: (emptyMouse.containsMouse ? 1 : 0.55) * root.textShown
               font.family: root.fontFamily
-              font.pixelSize: Style.font.body
-              font.bold: rowItem.modelData.active
-              elide: rowItem.renaming ? Text.ElideLeft : Text.ElideRight
-
-              // The keyboard reaches the rename through the controller's
-              // panel, so the name draws its own selection, under the text,
-              // and its own caret, which a selection hides.
-              Rectangle {
-                visible: rowItem.renaming && root.controller.nameSelected
-                z: -1
-                width: Math.min(nameText.contentWidth, nameText.width)
-                height: Style.font.subtitle + Style.spacing.xxs
-                anchors.verticalCenter: parent.verticalCenter
-                radius: Math.max(1, Style.space(2))
-                color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.3)
-              }
-
-              Rectangle {
-                visible: rowItem.renaming && !root.controller.nameSelected
-                x: Math.min(nameText.contentWidth, nameText.width) + 1
-                width: Math.max(1, Style.space(2))
-                height: Style.font.subtitle + Style.spacing.xxs
-                anchors.verticalCenter: parent.verticalCenter
-                color: root.accent
-
-                SequentialAnimation on opacity {
-                  running: rowItem.renaming
-                  loops: Animation.Infinite
-                  alwaysRunToEnd: false
-                  NumberAnimation { to: 1; duration: 0 }
-                  PauseAnimation { duration: 530 }
-                  NumberAnimation { to: 0; duration: 0 }
-                  PauseAnimation { duration: 530 }
-                }
-              }
+              font.pixelSize: Style.font.bodySmall
+              elide: Text.ElideRight
             }
 
-            // Its widgets, side by side, each as wide as it gets
-            // (Spaces.widgetWidths); one that takes none takes no gap either.
-            Item {
-              id: details
-              visible: root.hasWidgets
-              anchors.top: nameText.bottom
-              anchors.topMargin: Style.spacing.xxs
-              width: parent.width
-              height: root.detailHeight
-              clip: true
-              readonly property bool shown: details.widths.some(function(w) { return w > 0 })
-              // Counts the widgets coming and going, as `count` can change
-              // before `itemAt` has the new one.
-              property int revision: 0
-              readonly property var naturals: {
-                var revision = details.revision
-                var out = []
-                for (var i = 0; i < hosts.count; i++) {
-                  var host = hosts.itemAt(i)
-                  out.push(host ? host.natural : 0)
-                }
-                return out
+            MouseArea {
+              id: emptyMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onContainsMouseChanged: {
+                var tip = entryItem.isEmpty ? String(entryItem.modelData.label || "New space") : ""
+                if (containsMouse && tip) root.showTip(tip, emptyGroupRow.mapToItem(null, 0, emptyGroupRow.height / 2).y)
+                else root.hideTip(tip)
               }
-              readonly property var widths: Spaces.widgetWidths(details.naturals, details.width, root.widgetGap)
-
-              Repeater {
-                id: hosts
-                model: root.widgets
-                onItemAdded: details.revision++
-                onItemRemoved: details.revision++
-
-                SpaceWidget {
-                  required property var modelData
-                  required property int index
-                  entry: modelData
-                  space: rowItem.space
-                  maxWidth: details.width
-                  quiet: rowItem.index !== 0
-                  x: {
-                    var at = 0
-                    for (var i = 0; i < index; i++) {
-                      var w = details.widths[i] || 0
-                      if (w > 0) at += w + root.widgetGap
-                    }
-                    return at
-                  }
-                  width: details.widths[index] || 0
-                  height: details.height
-                }
-              }
+              onClicked: if (entryItem.isEmpty) root.sidebar.newSpaceWith(entryItem.modelData.newCommand)
             }
           }
 
-          // Click to go there, right-click for the space's menu, drag to
-          // move it.
-          MouseArea {
-            id: rowMouse
-            // Where the press was, in the list, which doesn't move with the
-            // row; and whether it became a drag, which isn't a click.
-            property real pressY: 0
-            property bool wasDrag: false
+          // ------------------------------------------------ space row
+          Item {
+            id: rowItem
+            visible: entryItem.isSpace
             anchors.fill: parent
-            hoverEnabled: true
-            preventStealing: true
-            acceptedButtons: Qt.LeftButton | Qt.RightButton
-            cursorShape: rowItem.renaming ? Qt.IBeamCursor
-              : rowItem.dragged ? Qt.ClosedHandCursor : Qt.PointingHandCursor
-            onContainsMouseChanged: {
-              if (containsMouse && root.dragFrom < 0) root.sidebar.select(rowItem.index)
-              // The rail's tooltip (see tipText).
-              var name = rowItem.home ? "home" : String(rowItem.modelData.label || "")
-              if (containsMouse) root.showTip(name, rowItem.mapToItem(null, 0, rowItem.height / 2).y)
-              else root.hideTip(name)
+
+            // The cursor shows while searching; otherwise only under the
+            // pointer, or while the row is being renamed or has its menu open.
+            Highlight {
+              held: !!entryItem.row && entryItem.row.active
+              lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged
+                || (!(root.controller && root.controller.menuRow) && !(root.controller && root.controller.iconRow) && entryItem.selected && (root.sidebar.searching || rowMouse.containsMouse))
+              border.width: entryItem.renaming ? 1 : 0
+              border.color: root.accent
             }
-            onPressed: function(mouse) {
-              rowMouse.wasDrag = false
-              rowMouse.pressY = rowMouse.mapToItem(list, mouse.x, mouse.y).y
-            }
-            onPositionChanged: function(mouse) {
-              if (!(rowMouse.pressedButtons & Qt.LeftButton)) return
-              var dy = rowMouse.mapToItem(list, mouse.x, mouse.y).y - rowMouse.pressY
-              if (root.dragFrom < 0) {
-                if (rowItem.renaming || root.sidebar.filterText !== ""
-                    || !Spaces.startsDrag(rowItem.modelData, dy, root.dragThreshold)) return
-                if (root.controller) root.controller.closeMenu()
-                root.dragFrom = rowItem.index
-                rowMouse.wasDrag = true
+
+            // Its badge: two letters on a tint of its colour, or the icon you
+            // picked for it, a glyph in its colour or an emoji; a house for
+            // home, which is no folder's.
+            Rectangle {
+              id: badge
+              x: (root.slot - width) / 2
+              anchors.verticalCenter: parent.verticalCenter
+              width: root.badgeSize
+              height: root.badgeSize
+              radius: root.sidebar.badgeRadius
+              color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b, entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
+              opacity: !!entryItem.row && entryItem.row.active ? 1 : 1 - 0.45 * (1 - root.expansion)
+
+              // The space you're in, on the rail: bordered in the theme's
+              // foreground, fading as the sidebar expands. Drawn over the badge
+              // rather than as its border, which would leave the badge's tint
+              // a ring short as it faded.
+              Rectangle {
+                anchors.fill: parent
+                visible: !!entryItem.row && entryItem.row.active && root.expansion < 1
+                radius: parent.radius
+                color: "transparent"
+                border.width: 1
+                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.6 * (1 - root.expansion))
               }
-              if (!rowItem.dragged) return
-              root.dragDy = dy
-              root.dragTo = Spaces.dropIndex(rowItem.index, dy, root.pitch, list.count)
+
+              Image {
+                id: badgeImage
+                visible: entryItem.imageIcon && status === Image.Ready
+                anchors.fill: parent
+                anchors.margins: Math.max(2, Math.round(root.badgeSize * 0.1))
+                source: entryItem.imageIcon ? Spaces.fileUrl(entryItem.icon) : ""
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+                mipmap: true
+                asynchronous: true
+                cache: true
+                sourceSize.width: root.badgeSize * 2
+                sourceSize.height: root.badgeSize * 2
+              }
+
+              Glyph {
+                readonly property bool letters: !entryItem.home && (!entryItem.icon || entryItem.imageIcon)
+                visible: !entryItem.imageIcon || badgeImage.status !== Image.Ready
+                anchors.fill: parent
+                // A house (nf-md-home_outline).
+                text: entryItem.home ? "\u{f06a1}" : (!entryItem.imageIcon && entryItem.icon) || Spaces.monogram(entryItem.row ? entryItem.row.label : "")
+                color: entryItem.hue
+                opacity: entryItem.home ? 0.8 : 1
+                font.family: root.fontFamily
+                font.pixelSize: entryItem.home ? Style.font.icon
+                  : letters ? Math.round(root.badgeSize * 0.42)
+                  : Math.round(root.badgeSize * (Spaces.isGlyph(entryItem.icon) ? 0.55 : 0.6))
+                font.bold: letters
+              }
             }
-            onReleased: {
-              if (!rowItem.dragged) return
-              var from = root.dragFrom
-              var to = root.dragTo
-              root.endDrag()
-              // Later: the new order makes new rows, this one among them.
-              Qt.callLater(root.sidebar.reorder, from, to)
+
+            // What most needs you among its agents, on the badge's corner, at
+            // full strength however dimmed the badge is.
+            StatusDot {
+              status: entryItem.row ? entryItem.row.status : ""
+              colors: root.controller ? root.controller.statusColors : null
+              workingColor: root.foreground
+              size: Math.max(6, Math.round(root.badgeSize * 0.28))
+              x: badge.x + badge.width - width * 0.7
+              y: badge.y - height * 0.3
             }
-            onCanceled: if (rowItem.dragged) root.endDrag()
-            onClicked: function(mouse) {
-              if (rowItem.renaming || rowMouse.wasDrag) return
-              if (mouse.button !== Qt.RightButton) {
-                root.sidebar.click(rowItem.index)
-              } else if (root.controller && Spaces.rowActions(rowItem.modelData).length > 0) {
-                // The base covers the screen, so its coordinates are the
-                // screen's, which the menu's surface shares.
-                var at = rowMouse.mapToItem(null, mouse.x, mouse.y)
-                root.controller.openMenu(rowItem.modelData.id, at.x, at.y, root.screen)
+
+            // Its name, centred, or above its widgets when any of them shows.
+            Item {
+              anchors.fill: parent
+              anchors.leftMargin: root.textX
+              anchors.rightMargin: Style.spacing.rowPaddingX
+              opacity: root.textShown
+
+              Text {
+                id: nameText
+                width: parent.width
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.verticalCenterOffset: details.shown ? -(root.detailHeight + Style.spacing.xxs) / 2 : 0
+                textFormat: Text.PlainText
+                text: entryItem.renaming ? root.controller.nameText : (entryItem.row ? entryItem.row.label : "")
+                // The search's cursor; otherwise the highlight says which space you're in.
+                color: entryItem.selected && root.sidebar.searching ? root.accent : root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+                font.bold: !!entryItem.row && entryItem.row.active
+                elide: entryItem.renaming ? Text.ElideLeft : Text.ElideRight
+
+                // The keyboard reaches the rename through the controller's
+                // panel, so the name draws its own selection, under the text,
+                // and its own caret, which a selection hides.
+                Rectangle {
+                  visible: entryItem.renaming && root.controller.nameSelected
+                  z: -1
+                  width: Math.min(nameText.contentWidth, nameText.width)
+                  height: Style.font.subtitle + Style.spacing.xxs
+                  anchors.verticalCenter: parent.verticalCenter
+                  radius: Math.max(1, Style.space(2))
+                  color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.3)
+                }
+
+                Rectangle {
+                  visible: entryItem.renaming && !root.controller.nameSelected
+                  x: Math.min(nameText.contentWidth, nameText.width) + 1
+                  width: Math.max(1, Style.space(2))
+                  height: Style.font.subtitle + Style.spacing.xxs
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: root.accent
+
+                  SequentialAnimation on opacity {
+                    running: entryItem.renaming
+                    loops: Animation.Infinite
+                    alwaysRunToEnd: false
+                    NumberAnimation { to: 1; duration: 0 }
+                    PauseAnimation { duration: 530 }
+                    NumberAnimation { to: 0; duration: 0 }
+                    PauseAnimation { duration: 530 }
+                  }
+                }
+              }
+
+              // Its widgets, side by side, each as wide as it gets
+              // (Spaces.widgetWidths); one that takes none takes no gap either.
+              Item {
+                id: details
+                visible: root.hasWidgets
+                anchors.top: nameText.bottom
+                anchors.topMargin: Style.spacing.xxs
+                width: parent.width
+                height: root.detailHeight
+                clip: true
+                readonly property bool shown: details.widths.some(function(w) { return w > 0 })
+                // Counts the widgets coming and going, as `count` can change
+                // before `itemAt` has the new one.
+                property int revision: 0
+                readonly property var naturals: {
+                  var revision = details.revision
+                  var out = []
+                  for (var i = 0; i < hosts.count; i++) {
+                    var host = hosts.itemAt(i)
+                    out.push(host ? host.natural : 0)
+                  }
+                  return out
+                }
+                readonly property var widths: Spaces.widgetWidths(details.naturals, details.width, root.widgetGap)
+
+                Repeater {
+                  id: hosts
+                  model: root.widgets
+                  onItemAdded: details.revision++
+                  onItemRemoved: details.revision++
+
+                  SpaceWidget {
+                    required property var modelData
+                    required property int index
+                    entry: modelData
+                    space: entryItem.space
+                    maxWidth: details.width
+                    quiet: entryItem.index !== 0
+                    x: {
+                      var at = 0
+                      for (var i = 0; i < index; i++) {
+                        var w = details.widths[i] || 0
+                        if (w > 0) at += w + root.widgetGap
+                      }
+                      return at
+                    }
+                    width: details.widths[index] || 0
+                    height: details.height
+                  }
+                }
+              }
+            }
+
+            // Click to go there, right-click for the space's menu, drag to
+            // move it within its group.
+            MouseArea {
+              id: rowMouse
+              // Where the press was, in the list, which doesn't move with the
+              // row; and whether it became a drag, which isn't a click.
+              property real pressY: 0
+              property bool wasDrag: false
+              anchors.fill: parent
+              hoverEnabled: true
+              preventStealing: true
+              acceptedButtons: Qt.LeftButton | Qt.RightButton
+              cursorShape: entryItem.renaming ? Qt.IBeamCursor
+                : entryItem.dragged ? Qt.ClosedHandCursor : Qt.PointingHandCursor
+              onContainsMouseChanged: {
+                if (!entryItem.row) return
+                if (containsMouse && root.dragFrom < 0) root.sidebar.selectById(entryItem.row.id)
+                // The rail's tooltip (see tipText).
+                var name = entryItem.home ? "home" : String(entryItem.row.label || "")
+                if (containsMouse) root.showTip(name, rowItem.mapToItem(null, 0, rowItem.height / 2).y)
+                else root.hideTip(name)
+              }
+              onPressed: function(mouse) {
+                rowMouse.wasDrag = false
+                rowMouse.pressY = rowMouse.mapToItem(list, mouse.x, mouse.y).y
+              }
+              onPositionChanged: function(mouse) {
+                if (!(rowMouse.pressedButtons & Qt.LeftButton) || !entryItem.row) return
+                var dy = rowMouse.mapToItem(list, mouse.x, mouse.y).y - rowMouse.pressY
+                if (root.dragFrom < 0) {
+                  if (entryItem.renaming || root.sidebar.filterText !== ""
+                      || !Spaces.startsDrag(entryItem.row, dy, root.dragThreshold)) return
+                  var bounds = Spaces.groupDragBounds(root.sidebar.shownItems, entryItem.index)
+                  if (!bounds || bounds.min === bounds.max) return
+                  if (root.controller) root.controller.closeMenu()
+                  root.dragFrom = entryItem.index
+                  root.dragMin = bounds.min
+                  root.dragMax = bounds.max
+                  rowMouse.wasDrag = true
+                }
+                if (!entryItem.dragged) return
+                root.dragDy = dy
+                root.dragTo = Spaces.dropIndexInBounds(entryItem.index, dy, root.pitch, root.dragMin, root.dragMax)
+              }
+              onReleased: {
+                if (!entryItem.dragged) return
+                var from = root.dragFrom
+                var to = root.dragTo
+                var items = root.sidebar.shownItems
+                var fromId = items[from] && items[from].row ? items[from].row.id : ""
+                var toId = items[to] && items[to].row ? items[to].row.id : ""
+                root.endDrag()
+                // Later: the new order makes new rows, this one among them.
+                if (fromId && toId && fromId !== toId) Qt.callLater(root.sidebar.reorderById, fromId, toId)
+              }
+              onCanceled: if (entryItem.dragged) root.endDrag()
+              onClicked: function(mouse) {
+                if (!entryItem.row || entryItem.renaming || rowMouse.wasDrag) return
+                if (mouse.button !== Qt.RightButton) {
+                  root.sidebar.clickById(entryItem.row.id)
+                } else if (root.controller && Spaces.rowActions(entryItem.row).length > 0) {
+                  // The base covers the screen, so its coordinates are the
+                  // screen's, which the menu's surface shares.
+                  var at = rowMouse.mapToItem(null, mouse.x, mouse.y)
+                  root.controller.openMenu(entryItem.row.id, at.x, at.y, root.screen)
+                }
               }
             }
           }

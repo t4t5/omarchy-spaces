@@ -11,18 +11,28 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
-use crate::protocol::{WINDOW_REPORT_VERSION, WindowReport};
+use crate::protocol::{GROUP_REPORT_VERSION, GroupReport, WINDOW_REPORT_VERSION, WindowReport};
 
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/windows/`: ephemeral report files written
 /// by live window processes and the `space shell` adapter (`<pid>.json`).
 pub fn windows_dir() -> PathBuf {
+    runtime_dir().join("windows")
+}
+
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/groups/`: ephemeral sidebar group files
+/// written by companions (`<id>.json`).
+pub fn groups_dir() -> PathBuf {
+    runtime_dir().join("groups")
+}
+
+fn runtime_dir() -> PathBuf {
     env::var_os("XDG_RUNTIME_DIR")
         .filter(|d| !d.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir)
-        .join("omarchy-spaces/windows")
+        .join("omarchy-spaces")
 }
 
 /// Reads a [`WindowReport`] file for `pid` if it exists and matches `started`.
@@ -117,6 +127,112 @@ impl Drop for ReportGuard {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
+}
+
+/// Validates a group id for use as a file stem under `groups/`.
+pub fn valid_group_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Atomically writes a [`GroupReport`] JSON file under `dir` with mode `0600`.
+pub fn write_group_report(dir: &Path, report: &GroupReport) -> Result<PathBuf> {
+    if !valid_group_id(&report.id) {
+        bail!("invalid group id '{}'", report.id);
+    }
+    let text = serde_json::to_string(report)? + "\n";
+    fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".group-tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let path = dir.join(format!("{}.json", report.id));
+    let mut file = File::options()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("can't write {}", tmp.display()))?;
+    file.write_all(text.as_bytes())
+        .with_context(|| format!("can't write {}", tmp.display()))?;
+    fs::rename(&tmp, &path).with_context(|| format!("can't replace {}", path.display()))?;
+    Ok(path)
+}
+
+/// Removes a [`GroupReport`] file for `id` from `dir`, ignoring missing files.
+pub fn remove_group_report(dir: &Path, id: &str) {
+    if valid_group_id(id) {
+        let _ = fs::remove_file(dir.join(format!("{id}.json")));
+    }
+}
+
+/// Reads live [`GroupReport`]s from `dir`, verifying any owning `pid`/`started`.
+/// When `prune` is `true`, files whose owning process has exited are removed.
+pub fn list_live_groups(dir: &Path, prune: bool) -> Vec<GroupReport> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !valid_group_id(stem) {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if let Some(version) = value.get("version").and_then(serde_json::Value::as_u64)
+            && version > u64::from(GROUP_REPORT_VERSION)
+        {
+            continue;
+        }
+        let Ok(report) = serde_json::from_value::<GroupReport>(value) else {
+            continue;
+        };
+        if report.id != stem {
+            continue;
+        }
+        if let Some(pid) = report.pid {
+            let alive = match report.started.as_deref() {
+                Some(started) => process_started(pid).as_deref() == Some(started),
+                None => process_started(pid).is_some(),
+            };
+            if !alive {
+                if prune {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+        }
+        out.push(report);
+    }
+    out.sort_by(|a, b| {
+        a.order
+            .cmp(&b.order)
+            .then_with(|| {
+                a.display_label()
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_label().to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
 }
 
 /// Returns the user's preferred shell (`$SHELL`, falling back to `/bin/sh`).
@@ -300,6 +416,7 @@ mod tests {
             folder: Some("/srv/app".into()),
             checkout: None,
             program: Some("claude".into()),
+            remote: true,
             restore: Some(Restore::new(vec![
                 "space-rex".into(),
                 "attach".into(),
@@ -341,6 +458,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_window_report(dir.path(), 42, "123"), None);
+    }
+
+    #[test]
+    fn writes_lists_and_prunes_group_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let started = process_started(pid).unwrap();
+
+        let mut live = GroupReport::new("hal-1");
+        live.label = Some("HAL-1".into());
+        live.online = Some(true);
+        live.new_command = Some(vec!["/usr/bin/space-rex".into(), "new".into(), "hal-1".into()]);
+        live.pid = Some(pid);
+        live.started = Some(started);
+        let live_path = write_group_report(dir.path(), &live).unwrap();
+        assert_eq!(
+            fs::metadata(&live_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let mut stale = GroupReport::new("dead-box");
+        stale.pid = Some(u32::MAX);
+        stale.started = Some("999".into());
+        let stale_path = write_group_report(dir.path(), &stale).unwrap();
+
+        let groups = list_live_groups(dir.path(), true);
+        assert_eq!(groups, vec![live]);
+        assert!(!stale_path.exists());
+
+        assert!(write_group_report(dir.path(), &GroupReport::new("../bad")).is_err());
+        remove_group_report(dir.path(), "hal-1");
+        assert!(list_live_groups(dir.path(), false).is_empty());
     }
 
     #[test]

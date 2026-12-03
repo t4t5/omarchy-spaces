@@ -10,8 +10,15 @@ use serde::{Deserialize, Deserializer, Serialize};
 /// Version of the ephemeral `windows/<pid>.json` runtime report file.
 pub const WINDOW_REPORT_VERSION: u32 = 1;
 
+/// Version of the ephemeral `groups/<id>.json` sidebar group report file.
+pub const GROUP_REPORT_VERSION: u32 = 1;
+
 fn default_window_report_version() -> u32 {
     WINDOW_REPORT_VERSION
+}
+
+fn default_group_report_version() -> u32 {
+    GROUP_REPORT_VERSION
 }
 
 /// Identifies one live session item inside a companion tool.
@@ -57,6 +64,11 @@ pub struct WindowReport {
     /// Foreground command name (`claude`, `nvim`), or `None` at the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
+    /// Whether `folder`/`checkout` live on another computer (prevents Spaces
+    /// from treating a remote path like `/home/user` as local when the same
+    /// path also exists here, and ignores PID fields for local `/proc` probes).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
     /// How `space restore` brings this window back.
     #[serde(
         default,
@@ -64,6 +76,69 @@ pub struct WindowReport {
         skip_serializing_if = "Option::is_none"
     )]
     pub restore: Option<Restore>,
+}
+
+/// Ephemeral sidebar group definition written atomically by a companion under
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<id>.json`. Spaces whose `meta.group`
+/// matches `id` are grouped under it in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupReport {
+    #[serde(default = "default_group_report_version")]
+    pub version: u32,
+    /// Stable group identifier (matched against `space.meta["group"]`).
+    pub id: String,
+    /// Display name shown in the group header (defaults to `id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional Nerd Font glyph or icon for the group header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional reachability state (`true` = online dot, `false` = offline dot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<bool>,
+    /// Optional short status text shown when offline or connecting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Sort order among groups (lower first, then label, then id).
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub order: i32,
+    /// Command run when clicking `+` on the group header (or its empty row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_command: Option<Vec<String>>,
+    /// Owning process PID, so Spaces prunes the group if its companion exits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// `/proc/<pid>/stat` start time matching `pid`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<String>,
+}
+
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+impl GroupReport {
+    pub fn new(id: impl Into<String>) -> Self {
+        Self {
+            version: GROUP_REPORT_VERSION,
+            id: id.into(),
+            label: None,
+            icon: None,
+            online: None,
+            status: None,
+            order: 0,
+            new_command: None,
+            pid: None,
+            started: None,
+        }
+    }
+
+    pub fn display_label(&self) -> &str {
+        self.label
+            .as_deref()
+            .filter(|l| !l.trim().is_empty())
+            .unwrap_or(&self.id)
+    }
 }
 
 /// How `space restore` brings a window back: the `restore` of a window report,
@@ -145,6 +220,7 @@ impl WindowReport {
             folder: None,
             checkout: None,
             program: None,
+            remote: false,
             restore: None,
         }
     }
@@ -169,6 +245,7 @@ mod tests {
             folder: Some("/srv/app/src".into()),
             checkout: Some("/srv/app".into()),
             program: Some("claude".into()),
+            remote: true,
             restore: Some(Restore::new(vec![
                 "space-rex".into(),
                 "attach".into(),

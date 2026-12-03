@@ -38,12 +38,14 @@ Any live window process—a non-terminal window, the `space shell` adapter, or a
   "folder": "/srv/remote-api/src",
   "checkout": "/srv/remote-api",
   "program": "claude",
-  "restore": { "argv": ["/usr/bin/space-rex", "attach", "hal-1:pane-1"] }
+  "remote": true,
+  "restore": { "argv": ["/usr/bin/space-rex", "--server", "hal-1", "attach", "block:b1"] }
 }
 ```
 
 - `started` is field 22 (process start time in clock ticks) of `/proc/<pid>/stat`. Spaces verifies `pid` and `started` before trusting the file, preventing recycled PIDs from reading stale reports.
 - **How reports combine:** a window's reports are collected along its process tree from outermost to innermost (the window's own process when single-window, the `space shell` adapter, and processes inside the adapter). `restore` comes from the outermost report that sets one (so the adapter's accepted OSC 7577 record wins over an inner file, and an inner `restore` still counts when the adapter has none). Every other field comes from the innermost report that sets it, falling back to `/proc`.
+- `remote` (`true` when the process runs on another computer) tells Spaces that `folder` and `checkout` are remote paths even if the same path happens to exist locally (such as `/home/user`), and prevents local `/proc` probing on `child_pid` or `foreground_pid`.
 - `session` (`{ provider, token }`) is optional and opaque to Spaces. When present, Spaces exposes it as `session` on the window in `space ls --json` (`space.windows`), `space window ls --json`, and `space events`.
 - `folder`, `checkout`, and `program` override `/proc` probing for tab labels and space names. When `checkout` is set, Spaces names the space after `checkout` directly without probing `.git` locally.
 - A space's own folder is where its new local terminals open, so a remote `folder` (including remote-host OSC 7) never replaces a local one. Spaces takes the space's folder from the terminal the space follows when that terminal's folder is on this computer, else from its first local terminal. A remote session's `checkout` (or `folder`) fills in only while the space has no local folder, so a remote-only space keeps its name.
@@ -86,6 +88,29 @@ Companions subscribe to `space events` to observe live state over a single persi
 - Combined with `space.created`, `space.removed`, `space.changed` (`label`, `meta`), and `tab.changed`, a companion can reconcile remote sessions, mirror renames, or adopt panes created on another device using `space tab new --silent --exec` and `space terminal --beside <addr> --silent --exec`.
 - Wait for a restore before adopting panes. While `space restore` runs, the panes its saved `restore` commands are reattaching aren't on screen yet, so a companion that adopts them then opens each a second time. When the `space events` snapshot says `"restoring": true`, hold off until `restore.finished`. At login, `space watch` also reports `"restoring": true` right from startup whenever a saved session is waiting and `[restore] enabled` is on, so companions that connect before the plugin launches `space restore --auto` wait too (clearing automatically if no restore starts within 30 seconds). Write `windows/<pid>.json` at attach startup before connecting to your server, so `space watch`'s final refresh before `restore.finished` already sees each restored window's `session`.
 - Store companion-specific links (such as `rex.session` or `herdr.space`) on a space with `space meta set <key> <value>`; Spaces persists `meta` across restarts and exposes it in `space ls --json`, `space events`, and sidebar QML widgets.
+
+## Sidebar groups (`groups/<id>.json` and `meta.group`)
+
+Companions that manage remote machines or separate clusters of spaces can group them in the sidebar without teaching Spaces about any provider:
+
+1. Tag each space in a group with `space meta set -s <space> group <id>`.
+2. Atomically write an ephemeral group file at `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<id>.json` (mode `0600`) using `space_session::write_group_report`:
+
+```json
+{
+  "version": 1,
+  "id": "hal-1",
+  "label": "HAL-1",
+  "icon": "󰒋",
+  "online": true,
+  "status": "connected",
+  "new_command": ["/usr/bin/space-rex", "new", "hal-1"],
+  "pid": 12345,
+  "started": "987654"
+}
+```
+
+When any group file exists (or any space has `meta.group`), the sidebar groups ungrouped spaces under **This computer** and each group under a collapsible header with its icon, online/offline indicator, and `+` action (`new_command`). If `pid` and `started` are set, `space watch` automatically prunes the group file if the companion exits.
 
 ## Rust helper crate (`sessions/sdk`)
 

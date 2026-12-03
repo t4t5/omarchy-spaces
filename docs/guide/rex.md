@@ -74,3 +74,25 @@ mkdir -p ~/.config/systemd/user/rex.service.d
 printf '[Service]\nExecStart=\nExecStart=%s server run --log-format text --tailscale\n' "$(command -v rex)" > ~/.config/systemd/user/rex.service.d/tailscale.conf
 systemctl --user daemon-reload
 ```
+
+## Remote machines
+
+You can connect to Rex servers running on other computers over SSH (`ssh://`) and have them show up as collapsible machine groups in the Spaces sidebar.
+
+1. Make sure passwordless SSH works to the remote machine (e.g. `ssh hal-1`) and that `rex` is installed and running there (`rex server install`).
+2. Add the remote machine:
+
+```sh
+space rex remote add hal-1 hal-1
+```
+
+You can also pass a full endpoint such as `user@hal-1:2222`, `ssh://hal-1/run/user/1000/rex/server.sock`, or `tcp://10.0.0.5:7297`, and customize `--label`, `--icon`, `--no-adopt`, or `--no-close`. Remotes are saved in `~/.config/omarchy-spaces/rex.toml` and picked up live by `space-rex.service`.
+
+Once connected, existing Rex sessions on `hal-1` appear in the sidebar under a collapsible **hal-1** group with an online indicator and a `+` button to start a new space there (or run `space rex new hal-1`). Opening new tabs or splits inside a remote space (`Super+T`, `Super+Enter`) automatically creates them on that remote machine.
+
+To list or remove configured remotes:
+
+```sh
+space rex remote ls
+space rex remote rm hal-1
+```

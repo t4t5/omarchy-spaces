@@ -4,11 +4,13 @@
 //! the transports (including `ssh <target> rex __internal dial-stdio`) and a
 //! small blocking/non-blocking API that fits a `poll()` loop.
 
+use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
@@ -72,11 +74,23 @@ impl SshStream {
         socket: Option<&str>,
         timeout: Option<Duration>,
     ) -> io::Result<Self> {
-        let ssh = std::env::var("REX_SSH").unwrap_or_else(|_| "ssh".into());
+        let custom_ssh = std::env::var("REX_SSH").ok().filter(|s| !s.is_empty());
+        let multiplex = custom_ssh.is_none()
+            && std::env::var("REX_SSH_MULTIPLEX").as_deref() != Ok("0");
+        let ssh = custom_ssh.unwrap_or_else(|| "ssh".into());
         let mut cmd = Command::new(&ssh);
         cmd.arg("-T")
             .args(["-o", "BatchMode=yes"])
-            .args(["-o", "ServerAliveInterval=15"]);
+            .args(["-o", "ServerAliveInterval=15"])
+            .args(["-o", "ServerAliveCountMax=2"]);
+        if let Some(secs) = timeout.map(|d| d.as_secs().max(1)) {
+            cmd.args(["-o", &format!("ConnectTimeout={secs}")]);
+        }
+        if multiplex && let Some(control_path) = ssh_control_path() {
+            cmd.args(["-o", "ControlMaster=auto"])
+                .args(["-o", "ControlPersist=60"])
+                .args(["-o", &format!("ControlPath={control_path}")]);
+        }
         if let Some(p) = port {
             cmd.args(["-p", &p.to_string()]);
         }
@@ -142,6 +156,22 @@ fn remote_dial_command(socket: Option<&str>) -> io::Result<String> {
         .into_iter()
         .chain(socket);
     shlex::try_join(words).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+/// Directory for OpenSSH `ControlMaster` sockets, short enough that
+/// `<dir>/ssh-%C` stays safely under the ~104-byte Unix `sun_path` limit.
+fn ssh_control_path() -> Option<String> {
+    let uid = rustix::process::geteuid().as_raw();
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|d| !d.is_empty())
+        .map(|d| PathBuf::from(d).join("rex"))
+        .filter(|p| p.as_os_str().len() <= 50)
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/rex-ssh-{uid}")));
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    builder.create(&dir).ok()?;
+    let path = dir.join("ssh-%C");
+    path.to_str().map(String::from)
 }
 
 enum Stream {

@@ -5,7 +5,7 @@
 const VERSION = 2
 
 // Before there is any.
-export const EMPTY = { space: "", focused: "", monitors: [], spaces: [] }
+export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [] }
 const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
 
 // A line of `space watch`, or throws with a readable message:
@@ -69,7 +69,23 @@ export function parseState(text) {
         status: status(row.status),
         terminals: parseTerminals(row.terminals),
       })),
+    groups: parseGroups(state.groups),
   }
+}
+
+function parseGroups(list) {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter((g) => g && typeof g.id === "string" && g.id !== "")
+    .map((g) => ({
+      id: g.id,
+      label: typeof g.label === "string" && g.label ? g.label : g.id,
+      icon: typeof g.icon === "string" ? g.icon : "",
+      online: typeof g.online === "boolean" ? g.online : null,
+      status: typeof g.status === "string" ? g.status : "",
+      order: number(g.order),
+      newCommand: Array.isArray(g.new_command) ? g.new_command.map(String).filter(Boolean) : [],
+    }))
 }
 
 function plainObject(value) {
@@ -1072,4 +1088,196 @@ export function moveRow(rows, from, to) {
   const [row] = out.splice(from, 1)
   out.splice(to, 0, row)
   return out
+}
+
+// ---------------------------------------------------------------- groups
+//
+// When companions report groups (`groups/<id>.json`) or any space has
+// `meta.group`, the sidebar groups spaces under collapsible headers:
+// `This computer` for ungrouped spaces, followed by each group.
+
+const LOCAL_GROUP_ICON = "\u{f0379}" // nf-md-monitor
+const REMOTE_GROUP_ICON = "\u{f048b}" // nf-md-server_outline
+
+// The group id a space belongs to (`meta.group`), or "" for local spaces.
+export function spaceGroup(row) {
+  const value = row && row.meta && typeof row.meta.group === "string" ? row.meta.group.trim() : ""
+  return value
+}
+
+// Whether the sidebar should show group headers.
+export function hasGroups(rows, groups) {
+  if (Array.isArray(groups) && groups.length > 0) return true
+  return Array.isArray(rows) && rows.some((row) => spaceGroup(row) !== "")
+}
+
+// Builds the flat display list for the sidebar:
+// - When searching: matching space items flat (across all groups, even folded).
+// - When ungrouped: plain space items in their order (identical to before).
+// - When grouped: `{ kind: "group" }` headers, `{ kind: "space" }` rows, and
+//   `{ kind: "empty" }` rows for open empty groups that have a `newCommand`.
+export function sidebarItems(rows, groups, collapsedIds, filterText) {
+  const list = Array.isArray(rows) ? rows : []
+  const query = String(filterText || "").trim()
+  if (query) {
+    return filterRows(list, query).map((row) => ({
+      kind: "space",
+      key: "space:" + row.id,
+      group: spaceGroup(row),
+      row,
+    }))
+  }
+  const reported = Array.isArray(groups) ? groups : []
+  if (!hasGroups(list, reported)) {
+    return list.map((row) => ({
+      kind: "space",
+      key: "space:" + row.id,
+      group: "",
+      row,
+    }))
+  }
+  const collapsed = new Set(Array.isArray(collapsedIds) ? collapsedIds.map(String) : [])
+  const sections = [{
+    id: "",
+    label: "This computer",
+    icon: LOCAL_GROUP_ICON,
+    online: null,
+    status: "",
+    newCommand: ["space", "new"],
+    local: true,
+  }]
+  const seen = new Set([""])
+  for (const g of reported) {
+    if (seen.has(g.id)) continue
+    seen.add(g.id)
+    sections.push({
+      id: g.id,
+      label: g.label || g.id,
+      icon: g.icon || REMOTE_GROUP_ICON,
+      online: g.online,
+      status: g.status || "",
+      newCommand: Array.isArray(g.newCommand) ? g.newCommand : [],
+      local: false,
+    })
+  }
+  // Keep spaces whose group isn't currently reported (e.g. companion stopped)
+  // under a fallback header so they don't mix into `This computer`.
+  const orphans = []
+  for (const row of list) {
+    const gid = spaceGroup(row)
+    if (gid && !seen.has(gid)) {
+      seen.add(gid)
+      orphans.push(gid)
+    }
+  }
+  orphans.sort()
+  for (const gid of orphans) {
+    sections.push({
+      id: gid,
+      label: gid,
+      icon: REMOTE_GROUP_ICON,
+      online: null,
+      status: "",
+      newCommand: [],
+      local: false,
+    })
+  }
+
+  const out = []
+  sections.forEach((sec, secIdx) => {
+    const mine = list.filter((row) => spaceGroup(row) === sec.id)
+    const isCollapsed = collapsed.has(sec.id)
+    out.push({
+      kind: "group",
+      key: "group:" + (sec.id || "local"),
+      id: sec.id,
+      label: sec.label,
+      icon: sec.icon,
+      online: sec.online,
+      status: sec.status,
+      newCommand: sec.newCommand,
+      local: sec.local,
+      first: secIdx === 0,
+      collapsed: isCollapsed,
+      count: mine.length,
+    })
+    if (isCollapsed) return
+    if (mine.length > 0) {
+      for (const row of mine) {
+        out.push({
+          kind: "space",
+          key: "space:" + row.id,
+          group: sec.id,
+          row,
+        })
+      }
+    } else if (sec.newCommand.length > 0 && sec.online !== false) {
+      out.push({
+        kind: "empty",
+        key: "empty:" + (sec.id || "local"),
+        group: sec.id,
+        label: sec.local ? "New space" : "New space there",
+        newCommand: sec.newCommand,
+      })
+    }
+  })
+  return out
+}
+
+// The space rows currently shown in `items`, in display order.
+export function sidebarSpaces(items) {
+  return (Array.isArray(items) ? items : [])
+    .filter((item) => item && item.kind === "space")
+    .map((item) => item.row)
+}
+
+// The index in `items` of space `spaceId`, or -1 when hidden/absent.
+export function itemIndexOfSpace(items, spaceId) {
+  if (!spaceId || !Array.isArray(items)) return -1
+  return items.findIndex((item) => item && item.kind === "space" && item.row && item.row.id === spaceId)
+}
+
+// The `[min, max]` contiguous range of draggable space items in the same group
+// as `items[from]`. `home` stays pinned and cannot be dragged or passed over.
+export function groupDragBounds(items, from) {
+  if (!Array.isArray(items) || from < 0 || from >= items.length) return null
+  const item = items[from]
+  if (!item || item.kind !== "space" || !item.row || item.row.id === "home") return null
+  const group = item.group
+  let min = from
+  while (min > 0) {
+    const prev = items[min - 1]
+    if (!prev || prev.kind !== "space" || prev.group !== group || prev.row.id === "home") break
+    min--
+  }
+  let max = from
+  while (max + 1 < items.length) {
+    const next = items[max + 1]
+    if (!next || next.kind !== "space" || next.group !== group) break
+    max++
+  }
+  return { min, max }
+}
+
+// Clamps a dragged item's target index within `[min, max]`.
+export function dropIndexInBounds(from, dy, pitch, min, max) {
+  const to = from + Math.round(dy / Math.max(1, pitch))
+  return Math.max(min, Math.min(max, to))
+}
+
+// Parses a newline-separated collapsed-groups state file.
+export function parseCollapsedGroups(text) {
+  return String(text || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => (line === "__local__" ? "" : line))
+}
+
+// Formats collapsed group ids for the state file (empty string for local is
+// stored as `__local__`).
+export function formatCollapsedGroups(ids) {
+  return (Array.isArray(ids) ? ids : [])
+    .map((id) => (id === "" ? "__local__" : String(id)))
+    .join("\n")
 }

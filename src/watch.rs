@@ -76,6 +76,7 @@ pub fn watch(sounds: bool) -> Result<()> {
     });
     let state_dir = paths::state_dir();
     let status_dir = paths::status_dir();
+    let groups_dir = paths::groups_dir();
 
     // What spaces.json held before the snapshot was taken.
     let mut known = Store::load(&state_dir)?.spaces;
@@ -316,7 +317,14 @@ pub fn watch(sounds: bool) -> Result<()> {
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows, restoring));
         }
-        let json = serde_json::to_string(&view::state(&snapshot, &live, &rows, &status_changed))?;
+        let groups = space_session::list_live_groups(&groups_dir, true);
+        let json = serde_json::to_string(&view::state(
+            &snapshot,
+            &live,
+            &rows,
+            &status_changed,
+            &groups,
+        ))?;
         if json != printed {
             // Nobody reading any more: done.
             if writeln!(out, "{json}").and_then(|()| out.flush()).is_err() {

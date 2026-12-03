@@ -13,10 +13,10 @@ use space_session::{
     should_close_on_hangup, write_window_report,
 };
 
+use crate::config::{RestoreTarget, ServerTarget, qualify_block_token};
+
 pub struct AttachOptions {
-    pub socket: PathBuf,
-    /// Explicit `--socket` passed by the user (preserved in `restore` argv).
-    pub explicit_socket: Option<PathBuf>,
+    pub server: ServerTarget,
     pub state_dir: PathBuf,
     pub target: Option<String>,
     /// Known Rex session ID (from `space-rex shell`) to skip scanning sessions.
@@ -25,18 +25,29 @@ pub struct AttachOptions {
     pub reconnect: bool,
 }
 
-/// Builds the absolute `restore` argv Spaces should run under
-/// `space shell` on `space restore`.
-pub fn restore_argv(block_id: &str, explicit_socket: Option<&Path>) -> Vec<String> {
-    let exe = env::current_exe()
+/// Returns the absolute path to the current `space-rex` executable.
+pub fn current_exe_string() -> String {
+    env::current_exe()
         .ok()
         .and_then(|p| p.into_os_string().into_string().ok())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "space-rex".into());
-    let mut argv = vec![exe];
-    if let Some(sock) = explicit_socket {
-        argv.push("--socket".into());
-        argv.push(sock.to_string_lossy().into_owned());
+        .unwrap_or_else(|| "space-rex".into())
+}
+
+/// Builds the absolute `restore` argv Spaces should run under
+/// `space shell` on `space restore`.
+pub fn restore_argv(block_id: &str, restore: Option<&RestoreTarget>) -> Vec<String> {
+    let mut argv = vec![current_exe_string()];
+    match restore {
+        Some(RestoreTarget::Socket(sock)) => {
+            argv.push("--socket".into());
+            argv.push(sock.to_string_lossy().into_owned());
+        }
+        Some(RestoreTarget::Server(server)) => {
+            argv.push("--server".into());
+            argv.push(server.clone());
+        }
+        None => {}
     }
     argv.push("attach".into());
     argv.push(block_id.to_string());
@@ -45,18 +56,17 @@ pub fn restore_argv(block_id: &str, explicit_socket: Option<&Path>) -> Vec<Strin
 
 /// The first report a process attaching `block_id` writes: which block its
 /// window shows, and how to bring it back.
-fn claim_report(
-    pid: u32,
-    started: &str,
-    block_id: &str,
-    explicit_socket: Option<&Path>,
-) -> WindowReport {
+fn claim_report(pid: u32, started: &str, block_id: &str, server: &ServerTarget) -> WindowReport {
     let mut report = WindowReport::new(pid, started.to_string());
     report.session = Some(Handle {
         provider: "rex".into(),
-        token: block_id.to_string(),
+        token: qualify_block_token(server.host.as_deref(), block_id),
     });
-    report.restore = Some(Restore::new(restore_argv(block_id, explicit_socket)));
+    report.remote = server.is_remote();
+    report.restore = Some(Restore::new(restore_argv(
+        block_id,
+        server.restore.as_ref(),
+    )));
     report
 }
 
@@ -65,12 +75,12 @@ fn claim_report(
 /// block, so the daemon sees the block already has a window and doesn't
 /// adopt it into a second one. `run` takes the file over (same pid) and
 /// removes it when it ends.
-pub fn claim_block(state_dir: &Path, block_id: &str, explicit_socket: Option<&Path>) {
+pub fn claim_block(state_dir: &Path, block_id: &str, server: &ServerTarget) {
     let pid = std::process::id();
     let started = process_started(pid).unwrap_or_default();
     let _ = write_window_report(
         &state_dir.join(format!("{pid}.json")),
-        &claim_report(pid, &started, block_id, explicit_socket),
+        &claim_report(pid, &started, block_id, server),
     );
 }
 
@@ -78,12 +88,12 @@ struct SpacesAttachHooks {
     pid: u32,
     started: String,
     state_path: PathBuf,
-    explicit_socket: Option<PathBuf>,
+    server: ServerTarget,
     _state_guard: ReportGuard,
 }
 
 impl SpacesAttachHooks {
-    fn new(state_dir: &Path, explicit_socket: Option<PathBuf>) -> Self {
+    fn new(state_dir: &Path, server: ServerTarget) -> Self {
         let pid = std::process::id();
         let started = process_started(pid).unwrap_or_default();
         let state_path = state_dir.join(format!("{pid}.json"));
@@ -91,28 +101,31 @@ impl SpacesAttachHooks {
             pid,
             started,
             state_path: state_path.clone(),
-            explicit_socket,
+            server,
             _state_guard: ReportGuard { path: state_path },
         }
     }
 
     fn report_from_state(&self, state: &BlockState) -> WindowReport {
+        let remote = self.server.is_remote();
         WindowReport {
             version: WINDOW_REPORT_VERSION,
             pid: self.pid,
             started: self.started.clone(),
             session: Some(Handle {
                 provider: "rex".into(),
-                token: state.block_id.clone(),
+                token: qualify_block_token(self.server.host.as_deref(), &state.block_id),
             }),
-            child_pid: state.child_pid,
-            foreground_pid: state.foreground_pid,
+            // Remote PIDs don't belong to local `/proc` and must not be probed locally.
+            child_pid: (!remote).then_some(state.child_pid).flatten(),
+            foreground_pid: (!remote).then_some(state.foreground_pid).flatten(),
             folder: state.folder.clone(),
             checkout: None,
             program: state.program.clone(),
+            remote,
             restore: Some(Restore::new(restore_argv(
                 &state.block_id,
-                self.explicit_socket.as_deref(),
+                self.server.restore.as_ref(),
             ))),
         }
     }
@@ -124,18 +137,13 @@ impl AttachHooks for SpacesAttachHooks {
     }
 
     fn restore_argv(&self, block_id: &str) -> Option<Vec<String>> {
-        Some(restore_argv(block_id, self.explicit_socket.as_deref()))
+        Some(restore_argv(block_id, self.server.restore.as_ref()))
     }
 
     fn on_starting(&mut self, block_id: &str) {
         let _ = write_window_report(
             &self.state_path,
-            &claim_report(
-                self.pid,
-                &self.started,
-                block_id,
-                self.explicit_socket.as_deref(),
-            ),
+            &claim_report(self.pid, &self.started, block_id, &self.server),
         );
     }
 
@@ -149,10 +157,11 @@ impl AttachHooks for SpacesAttachHooks {
 }
 
 pub fn run(opts: AttachOptions) -> Result<()> {
-    let mut hooks = SpacesAttachHooks::new(&opts.state_dir, opts.explicit_socket);
+    let endpoint = opts.server.endpoint.clone();
+    let mut hooks = SpacesAttachHooks::new(&opts.state_dir, opts.server);
     rex_attach::run_with_hooks(
         rex_attach::AttachOptions {
-            endpoint: rex_client::Endpoint::Unix(opts.socket),
+            endpoint,
             target: opts.target,
             session_hint: opts.session_hint,
             close_on_hangup: opts.close_on_hangup,
@@ -169,16 +178,26 @@ pub fn run(opts: AttachOptions) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rex_client::Endpoint;
 
     #[test]
-    fn builds_restore_argv_with_optional_socket() {
+    fn builds_restore_argv_with_optional_socket_or_server() {
         let argv = restore_argv("block:b1", None);
         assert_eq!(&argv[argv.len() - 2..], ["attach", "block:b1"]);
 
-        let argv = restore_argv("block:b1", Some(Path::new("/tmp/rex.sock")));
+        let argv = restore_argv(
+            "block:b1",
+            Some(&RestoreTarget::Socket(PathBuf::from("/tmp/rex.sock"))),
+        );
         assert_eq!(
             &argv[argv.len() - 4..],
             ["--socket", "/tmp/rex.sock", "attach", "block:b1"]
+        );
+
+        let argv = restore_argv("block:b1", Some(&RestoreTarget::Server("hal-1".into())));
+        assert_eq!(
+            &argv[argv.len() - 4..],
+            ["--server", "hal-1", "attach", "block:b1"]
         );
     }
 
@@ -188,7 +207,8 @@ mod tests {
         let pid = std::process::id();
         let path = dir.path().join(format!("{pid}.json"));
         {
-            let mut hooks = SpacesAttachHooks::new(dir.path(), None);
+            let server = ServerTarget::local(PathBuf::from("/tmp/rex.sock"), None);
+            let mut hooks = SpacesAttachHooks::new(dir.path(), server);
             hooks.on_starting("block:b1");
             assert!(path.exists());
             hooks.on_block_state(&BlockState {
@@ -203,6 +223,7 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             assert_eq!(report.child_pid, Some(100));
             assert_eq!(report.foreground_pid, Some(200));
+            assert!(!report.remote);
             assert_eq!(report.folder.as_deref(), Some("/p/app"));
             assert_eq!(report.program.as_deref(), Some("claude"));
             assert_eq!(
@@ -214,5 +235,47 @@ mod tests {
             );
         }
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn remote_hooks_qualify_token_and_omit_remote_pids() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let path = dir.path().join(format!("{pid}.json"));
+        let server = ServerTarget {
+            host: Some("hal-1".into()),
+            endpoint: Endpoint::Ssh {
+                target: "hal-1".into(),
+                port: None,
+                socket: None,
+            },
+            restore: Some(RestoreTarget::Server("hal-1".into())),
+        };
+        let mut hooks = SpacesAttachHooks::new(dir.path(), server);
+        hooks.on_block_state(&BlockState {
+            session_id: "session:s1".into(),
+            block_id: "block:b1".into(),
+            child_pid: Some(100),
+            foreground_pid: Some(200),
+            folder: Some("/home/t4t5".into()),
+            program: Some("nvim".into()),
+        });
+        let report: WindowReport =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(report.remote);
+        assert_eq!(report.child_pid, None);
+        assert_eq!(report.foreground_pid, None);
+        assert_eq!(
+            report.session,
+            Some(Handle {
+                provider: "rex".into(),
+                token: "hal-1:block:b1".into(),
+            })
+        );
+        let argv = &report.restore.unwrap().argv;
+        assert_eq!(
+            &argv[argv.len() - 4..],
+            ["--server", "hal-1", "attach", "block:b1"]
+        );
     }
 }

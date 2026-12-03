@@ -106,10 +106,13 @@ impl Shell {
     }
 
     /// Local directory to inherit when opening another terminal from or beside
-    /// this one. Skips fallback launch cwds of attached companions that haven't
-    /// reported a folder yet, so the space's own local folder wins.
+    /// this one. Skips remote folders and fallback launch cwds of attached
+    /// companions that haven't reported a folder yet, so the space's own local
+    /// folder wins.
     pub fn launch_folder(&self) -> Option<&Path> {
-        if self.session.is_some() && self.folder_source == FolderSource::Fallback {
+        if self.folder_source == FolderSource::Remote
+            || (self.session.is_some() && self.folder_source == FolderSource::Fallback)
+        {
             return None;
         }
         let path = self.folder.path();
@@ -191,6 +194,8 @@ struct FakeReport {
     checkout: Option<String>,
     #[serde(default)]
     program: Option<String>,
+    #[serde(default)]
+    remote: bool,
     #[serde(default, deserialize_with = "space_session::deserialize_restore")]
     restore: Option<Restore>,
 }
@@ -208,6 +213,7 @@ pub struct CombinedReport {
     pub folder: Option<String>,
     pub checkout: Option<String>,
     pub program: Option<String>,
+    pub remote: bool,
     pub restore: Option<Restore>,
 }
 
@@ -235,6 +241,9 @@ pub fn combine_reports(reports: &[WindowReport]) -> CombinedReport {
         if let Some(program) = report.program.as_deref().filter(|p| !p.is_empty()) {
             combined.program = Some(program.to_string());
         }
+        if report.remote {
+            combined.remote = true;
+        }
     }
     combined
 }
@@ -251,6 +260,7 @@ pub fn window_report(place: Place) -> Option<WindowReport> {
         report.folder = parsed.folder;
         report.checkout = parsed.checkout;
         report.program = parsed.program;
+        report.remote = parsed.remote;
         report.restore = parsed.restore;
         return Some(report);
     }
@@ -293,7 +303,7 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             .filter(|c| !c.is_empty())
             .map(Folder::here);
         let folder_source = match &fake_report {
-            Some(_) => report_folder_source(reported_folder.as_deref(), checkout.as_ref()),
+            Some(rep) => report_folder_source(reported_folder.as_deref(), checkout.as_ref(), rep.remote),
             None => FolderSource::Local,
         };
         let cwd = reported_folder
@@ -410,7 +420,17 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
     })
 }
 
-fn report_folder_source(folder: Option<&Path>, checkout: Option<&Folder>) -> FolderSource {
+fn report_folder_source(
+    folder: Option<&Path>,
+    checkout: Option<&Folder>,
+    remote: bool,
+) -> FolderSource {
+    if remote {
+        return match (folder, checkout) {
+            (Some(_), _) | (None, Some(_)) => FolderSource::Remote,
+            (None, None) => FolderSource::Fallback,
+        };
+    }
     match (folder, checkout) {
         (Some(dir), _) if dir.is_dir() => FolderSource::Local,
         (None, Some(c)) if c.path().is_dir() => FolderSource::Local,
@@ -428,17 +448,26 @@ fn reported_shell(shell_pid: u32, inner_pid: u32, reports: &[WindowReport]) -> S
     let folder_source = report_folder_source(
         reported_folder.as_ref().map(Folder::path),
         checkout.as_ref(),
+        combined.remote,
     );
     let folder = reported_folder
         .or_else(|| checkout.clone())
         .unwrap_or_else(|| proc_cwd_or_home(inner_pid));
-    let noted = combined.foreground_pid.and_then(agent::noted);
+    let noted = if combined.remote {
+        None
+    } else {
+        combined.foreground_pid.and_then(agent::noted)
+    };
     let agent = noted
         .as_ref()
         .map(|(process, noted)| Agent::new(&process.key(), noted.word));
     Shell {
         pid: shell_pid,
-        inner_pid: combined.child_pid,
+        inner_pid: if combined.remote {
+            None
+        } else {
+            combined.child_pid
+        },
         session: combined.session,
         folder,
         folder_source,
@@ -949,9 +978,18 @@ mod tests {
         let mut local_state = inner.clone();
         local_state.folder = Some(local_dir.to_string_lossy().into_owned());
         local_state.checkout = None;
-        let shell = reported_shell(10, 42, &[local_state]);
+        let shell = reported_shell(10, 42, &[local_state.clone()]);
         assert_eq!(shell.folder_source, FolderSource::Local);
         assert_eq!(shell.launch_folder(), Some(local_dir.as_path()));
+
+        // A remote report keeps `FolderSource::Remote` even when the same path
+        // also exists locally, and ignores remote PIDs for local `/proc`.
+        let mut remote_same_path = local_state;
+        remote_same_path.remote = true;
+        let shell = reported_shell(10, 42, &[remote_same_path]);
+        assert_eq!(shell.folder_source, FolderSource::Remote);
+        assert_eq!(shell.launch_folder(), None);
+        assert_eq!(shell.inner_pid, None);
     }
 
     #[test]

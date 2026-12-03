@@ -14,9 +14,17 @@ pub use space_session::{
 
 /// Space metadata key linking a Spaces space to its Rex session ID.
 pub const REX_SESSION_META_KEY: &str = "rex.session";
+/// Space metadata key naming the remote Rex host a space belongs to (absent for local).
+pub const REX_HOST_META_KEY: &str = "rex.host";
+/// General Spaces sidebar group metadata key.
+pub const GROUP_META_KEY: &str = "group";
 
 pub fn rex_session(space: &SpaceInfo) -> Option<&str> {
     space.meta_str(REX_SESSION_META_KEY)
+}
+
+pub fn rex_host(space: &SpaceInfo) -> Option<&str> {
+    space.meta_str(REX_HOST_META_KEY)
 }
 
 /// Prefers a `space` next to this binary over `PATH`, since `systemd --user`

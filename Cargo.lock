@@ -567,6 +567,7 @@ dependencies = [
  "signal-hook",
  "space-session",
  "tempfile",
+ "toml",
  "tungstenite",
 ]
 

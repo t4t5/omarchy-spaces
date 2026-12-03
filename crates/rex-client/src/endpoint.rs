@@ -111,6 +111,11 @@ impl Endpoint {
         Ok(Self::Unix(discover_socket(None)))
     }
 
+    /// Whether this endpoint points to a remote server rather than a local Unix socket.
+    pub fn is_remote(&self) -> bool {
+        !matches!(self, Self::Unix(_))
+    }
+
     /// Canonical address string that [`Endpoint::parse`] accepts back.
     pub fn address(&self) -> String {
         match self {

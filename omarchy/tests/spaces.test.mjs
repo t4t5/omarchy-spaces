@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -609,4 +609,64 @@ test("drags spaces, never home, only past the threshold", () => {
   assert.deepEqual([0, 1, 2].map((i) => dragShift(i, -1, 1, 30)), [0, 0, 0], "no drag")
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 1, 3), ["h", "b", "c", "a"])
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 3, 1), ["h", "c", "a", "b"])
+})
+
+test("parses sidebar groups, collapses sections, flattens search, and bounds drag within a group", () => {
+  const state = parseState(line([
+    { id: "home", label: "home" },
+    { id: "s1", label: "app" },
+    { id: "s2", label: "api", meta: { group: "hal-1" } },
+    { id: "s3", label: "worker", meta: { group: "hal-1" } },
+    { id: "s4", label: "orphan", meta: { group: "old-box" } },
+  ], {
+    groups: [
+      { id: "hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"] },
+      { id: "vps", label: "VPS", online: true, new_command: ["/bin/space-rex", "new", "vps"] },
+      { id: "sleepy", label: "Sleepy", online: false, status: "offline", new_command: ["/bin/space-rex", "new", "sleepy"] },
+    ],
+  }))
+  assert.equal(state.groups.length, 3)
+  assert.equal(hasGroups(state.spaces, state.groups), true)
+  assert.equal(hasGroups([{ id: "home", meta: {} }], []), false)
+  assert.equal(spaceGroup(state.spaces[2]), "hal-1")
+
+  // Ungrouped mode produces plain space items only.
+  const flat = sidebarItems([{ id: "home", label: "home", meta: {} }, { id: "s1", label: "app", meta: {} }], [], [], "")
+  assert.deepEqual(flat.map((x) => [x.kind, x.row.id]), [["space", "home"], ["space", "s1"]])
+
+  // Grouped mode adds headers, empty "+ New space there" for online empty groups, and fallback header for orphan group.
+  const items = sidebarItems(state.spaces, state.groups, [], "")
+  assert.deepEqual(items.map((x) => x.key), [
+    "group:local",
+    "space:home",
+    "space:s1",
+    "group:hal-1",
+    "space:s2",
+    "space:s3",
+    "group:vps",
+    "empty:vps",
+    "group:sleepy",
+    "group:old-box",
+    "space:s4",
+  ])
+  assert.deepEqual(sidebarSpaces(items).map((r) => r.id), ["home", "s1", "s2", "s3", "s4"])
+  assert.equal(itemIndexOfSpace(items, "s2"), 4)
+
+  // Drag bounds stay within each group and never include `home`.
+  assert.equal(groupDragBounds(items, 0), null, "header not draggable")
+  assert.equal(groupDragBounds(items, 1), null, "home not draggable")
+  assert.deepEqual(groupDragBounds(items, 2), { min: 2, max: 2 }, "only one non-home local space")
+  assert.deepEqual(groupDragBounds(items, 4), { min: 4, max: 5 }, "hal-1 spaces stay in hal-1")
+  assert.equal(dropIndexInBounds(4, -500, 30, 4, 5), 4)
+  assert.equal(dropIndexInBounds(4, 500, 30, 4, 5), 5)
+
+  // Collapsing a group hides its spaces; searching finds them anyway.
+  const folded = sidebarItems(state.spaces, state.groups, ["hal-1"], "")
+  assert.deepEqual(sidebarSpaces(folded).map((r) => r.id), ["home", "s1", "s4"])
+  const searched = sidebarItems(state.spaces, state.groups, ["hal-1"], "api")
+  assert.deepEqual(searched.map((x) => [x.kind, x.row.id]), [["space", "s2"]])
+
+  // Collapsed groups file round-trip handles local ("") via __local__.
+  const encoded = formatCollapsedGroups(["", "hal-1"])
+  assert.deepEqual(parseCollapsedGroups(encoded), ["", "hal-1"])
 })

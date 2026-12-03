@@ -15,20 +15,31 @@
 //!   sessions survive logouts and compositor restarts.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
-use rex_client::{self as client, Endpoint};
+use rex_client as client;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use space_session::{hyprland_alive, list_live_reports, shutting_down, windows_dir};
+use space_session::{
+    GroupReport, Handle, WindowReport, groups_dir, hyprland_alive, list_live_reports,
+    process_started, remove_group_report, shutting_down, windows_dir, write_group_report,
+};
 
-use crate::attach::restore_argv;
+use crate::attach::{current_exe_string, restore_argv};
+use crate::config::{
+    RemoteConfig, RestoreTarget, RexConfig, ServerTarget, config_path, split_block_token,
+};
 use crate::rex::{self, LiveBlock, RexEvent, UndoCloser};
-use crate::spaces::{self, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo};
+use crate::spaces::{
+    self, GROUP_META_KEY, REX_HOST_META_KEY, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo,
+};
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
 const CLOSE_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -40,6 +51,9 @@ const ENDED_SETTLE: Duration = Duration::from_secs(3);
 /// it, so this only has to cover Rex announcing the block to the daemon
 /// slightly before the shell writes that file.
 const NEW_BLOCK_GRACE: Duration = Duration::from_millis(300);
+/// Longer grace for remote blocks, since `space rex new <host>` creates the
+/// remote session before spawning the local terminal that claims it.
+const REMOTE_NEW_BLOCK_GRACE: Duration = Duration::from_millis(1500);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
 const TRANSFER_COOLDOWN: Duration = Duration::from_secs(5);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
@@ -82,8 +96,15 @@ impl DaemonOptions {
 
 enum DaemonMsg {
     Space(SpaceEvent),
-    Rex(RexEvent),
-    RexDisconnected,
+    Rex {
+        host: Option<String>,
+        generation: u64,
+        event: RexEvent,
+    },
+    RexDisconnected {
+        host: Option<String>,
+        generation: u64,
+    },
     Shutdown,
 }
 
@@ -168,8 +189,10 @@ struct EndedSession {
     until: Instant,
 }
 
-/// Pure reconciliation state machine driving `space-rex daemon`.
+/// Pure reconciliation state machine driving one Rex server in `space-rex daemon`.
 struct Reconciler {
+    /// Remote host name this reconciler owns (`None` for the local Rex server).
+    host: Option<String>,
     adopt_enabled: bool,
     adopt_new_spaces: bool,
     close_enabled: bool,
@@ -300,18 +323,38 @@ impl PendingRename {
 }
 
 impl Reconciler {
+    #[cfg(test)]
     fn new(
         adopt_enabled: bool,
         adopt_new_spaces: bool,
         close_enabled: bool,
         close_debounce: Duration,
     ) -> Self {
-        Self {
+        Self::new_for_host(
+            None,
             adopt_enabled,
             adopt_new_spaces,
             close_enabled,
             close_debounce,
-            new_block_grace: NEW_BLOCK_GRACE,
+            NEW_BLOCK_GRACE,
+        )
+    }
+
+    fn new_for_host(
+        host: Option<String>,
+        adopt_enabled: bool,
+        adopt_new_spaces: bool,
+        close_enabled: bool,
+        close_debounce: Duration,
+        new_block_grace: Duration,
+    ) -> Self {
+        Self {
+            host,
+            adopt_enabled,
+            adopt_new_spaces,
+            close_enabled,
+            close_debounce,
+            new_block_grace,
             move_settle: MOVE_SETTLE,
             spaces_ready: false,
             rex_ready: false,
@@ -531,6 +574,31 @@ impl Reconciler {
         self.tab_renames.clear();
     }
 
+    /// Extracts the bare `block:...` ID if `sess` is a Rex handle owned by
+    /// this reconciler's host.
+    fn token_block_id<'a>(&self, sess: &'a Handle) -> Option<&'a str> {
+        if sess.provider != "rex" {
+            return None;
+        }
+        let (host, block_id) = split_block_token(&sess.token);
+        (host == self.host.as_deref()).then_some(block_id)
+    }
+
+    /// Whether `space` belongs to this reconciler's host (by `rex.host` meta).
+    fn space_belongs_to_host(&self, space: &SpaceInfo) -> bool {
+        spaces::rex_host(space) == self.host.as_deref()
+    }
+
+    /// Whether `space` is already owned by a *different* Rex server.
+    fn space_owned_by_other_host(&self, space: &SpaceInfo) -> bool {
+        match (self.host.as_deref(), spaces::rex_host(space)) {
+            (None, Some(_)) => true,
+            (Some(mine), Some(other)) => mine != other,
+            (Some(_), None) => spaces::rex_session(space).is_some(),
+            (None, None) => false,
+        }
+    }
+
     /// The Spaces tabs (`(space_id, tab_id)`) showing blocks of Rex window
     /// `window_id`.
     fn tabs_of_rex_window(&self, window_id: &str) -> BTreeSet<(String, String)> {
@@ -542,10 +610,10 @@ impl Reconciler {
                 .map(|w| (w.tab.as_deref(), w.session.as_ref()));
             for (tab, sess) in rex_windows {
                 if let (Some(tab), Some(sess)) = (tab, sess)
-                    && sess.provider == "rex"
+                    && let Some(block_id) = self.token_block_id(sess)
                     && self
                         .rex_blocks
-                        .get(&sess.token)
+                        .get(block_id)
                         .is_some_and(|b| b.window_id.as_deref() == Some(window_id))
                 {
                     tabs.insert((space.id.clone(), tab.to_string()));
@@ -556,7 +624,9 @@ impl Reconciler {
     }
 
     fn index_space(&mut self, space: SpaceInfo) {
-        if let Some(rex_sid) = spaces::rex_session(&space) {
+        if self.space_belongs_to_host(&space)
+            && let Some(rex_sid) = spaces::rex_session(&space)
+        {
             self.adopted_sessions
                 .insert(rex_sid.to_string(), space.id.clone());
             self.meta_pushed
@@ -571,13 +641,13 @@ impl Reconciler {
         for space in self.spaces.values() {
             for win in &space.windows {
                 if let Some(sess) = &win.session
-                    && sess.provider == "rex"
+                    && let Some(block_id) = self.token_block_id(sess)
                 {
-                    self.adopting.remove(&sess.token);
-                    self.closing.remove(&sess.token);
-                    self.closed_in_flight.remove(&sess.token);
+                    self.adopting.remove(block_id);
+                    self.closing.remove(block_id);
+                    self.closed_in_flight.remove(block_id);
                     self.attached.insert(
-                        sess.token.clone(),
+                        block_id.to_string(),
                         AttachedWindow {
                             space_id: space.id.clone(),
                             address: win.address.clone(),
@@ -627,6 +697,7 @@ impl Reconciler {
     fn space_rex_session(&self, space_id: &str) -> Option<&str> {
         self.spaces
             .get(space_id)
+            .filter(|s| self.space_belongs_to_host(s))
             .and_then(spaces::rex_session)
             .or_else(|| self.meta_pushed.get(space_id).map(String::as_str))
     }
@@ -663,6 +734,12 @@ impl Reconciler {
             let Some(rex) = self.rex_blocks.get(block_id) else {
                 continue;
             };
+            let Some(space) = self.spaces.get(&att.space_id) else {
+                continue;
+            };
+            if self.space_owned_by_other_host(space) {
+                continue;
+            }
             if self.space_rex_session(&att.space_id).is_none()
                 && !claimed_sessions.contains(rex.session_id.as_str())
             {
@@ -716,7 +793,9 @@ impl Reconciler {
             if space.label.is_empty() {
                 continue;
             }
-            let Some(session_id) = spaces::rex_session(space)
+            let Some(session_id) = Some(space)
+                .filter(|s| spaces::rex_host(s) == self.host.as_deref())
+                .and_then(spaces::rex_session)
                 .or_else(|| self.meta_pushed.get(&space.id).map(String::as_str))
             else {
                 continue;
@@ -794,13 +873,13 @@ impl Reconciler {
                 .iter()
                 .map(|w| (w.tab.as_deref(), w.session.as_ref()));
             for (tab, sess) in rex_windows {
-                let Some(sess) = sess.filter(|s| s.provider == "rex") else {
+                let Some(block_id) = sess.and_then(|s| self.token_block_id(s)) else {
                     continue;
                 };
                 let Some(label) = tab.and_then(|t| space.tab_name(t)) else {
                     continue;
                 };
-                let Some(block) = self.rex_blocks.get(&sess.token) else {
+                let Some(block) = self.rex_blocks.get(block_id) else {
                     continue;
                 };
                 let Some(window_id) = block.window_id.as_deref() else {
@@ -865,6 +944,10 @@ impl Reconciler {
                 self.mismatch_since.remove(&block_id);
                 continue;
             };
+            if self.space_owned_by_other_host(dest_space) {
+                self.mismatch_since.remove(&block_id);
+                continue;
+            }
             let dest_session_id = self.space_rex_session(&att.space_id).map(String::from);
             let mismatched = match dest_session_id.as_deref() {
                 Some(dest_sid) => dest_sid != rex.session_id,
@@ -1000,7 +1083,8 @@ impl Reconciler {
             let closing = space.windows.iter().any(|w| {
                 w.session
                     .as_ref()
-                    .is_some_and(|s| s.provider == "rex" && entry.blocks.contains(&s.token))
+                    .and_then(|s| self.token_block_id(s))
+                    .is_some_and(|bid| entry.blocks.contains(bid))
             });
             if closing && now < entry.until {
                 continue;
@@ -1109,7 +1193,7 @@ impl Reconciler {
         if let Some(space) = self
             .spaces
             .values()
-            .find(|s| spaces::rex_session(s) == Some(session_id))
+            .find(|s| self.space_belongs_to_host(s) && spaces::rex_session(s) == Some(session_id))
         {
             return Some(space.id.clone());
         }
@@ -1170,6 +1254,14 @@ impl Reconciler {
                 REX_SESSION_META_KEY.into(),
                 serde_json::json!(dest_session_id),
             );
+            if let Some(ref host) = self.host {
+                space
+                    .meta
+                    .insert(REX_HOST_META_KEY.into(), serde_json::json!(host));
+                space
+                    .meta
+                    .insert(GROUP_META_KEY.into(), serde_json::json!(host));
+            }
         }
     }
 
@@ -1204,6 +1296,254 @@ impl Reconciler {
     fn clear_closing_state(&mut self) {
         self.closing.clear();
         self.closed_in_flight.clear();
+    }
+}
+
+struct ServerWorker {
+    target: ServerTarget,
+    reconciler: Reconciler,
+    closer: UndoCloser,
+    remote_cfg: Option<RemoteConfig>,
+    online: bool,
+    status: &'static str,
+    generation: u64,
+    stop: Arc<AtomicBool>,
+}
+
+/// Cached Spaces state so dynamically added remote workers can be seeded with
+/// the latest snapshot without reconnecting `space events`.
+#[derive(Default)]
+struct SpacesCache {
+    ready: bool,
+    restoring: bool,
+    spaces: BTreeMap<String, SpaceInfo>,
+}
+
+impl SpacesCache {
+    fn apply(&mut self, event: &SpaceEvent) {
+        match event {
+            SpaceEvent::Snapshot { restoring, spaces } => {
+                self.ready = true;
+                self.restoring = *restoring;
+                self.spaces.clear();
+                for space in spaces {
+                    self.spaces.insert(space.id.clone(), space.clone());
+                }
+            }
+            SpaceEvent::SpaceCreated(space) | SpaceEvent::SpaceChanged { space, .. } => {
+                self.spaces.insert(space.id.clone(), space.clone());
+            }
+            SpaceEvent::SpaceRemoved { id } => {
+                self.spaces.remove(id);
+            }
+            SpaceEvent::RestoreStarted => {
+                self.restoring = true;
+            }
+            SpaceEvent::RestoreFinished => {
+                self.restoring = false;
+            }
+            SpaceEvent::TabChanged { space, tab } => {
+                if let Some(s) = self.spaces.get_mut(space) {
+                    match s.tabs.iter_mut().find(|t| t.id == tab.id) {
+                        Some(existing) => *existing = tab.clone(),
+                        None => s.tabs.push(tab.clone()),
+                    }
+                }
+            }
+            SpaceEvent::TabRemoved { space, id } => {
+                if let Some(s) = self.spaces.get_mut(space) {
+                    s.tabs.retain(|t| t.id != *id);
+                }
+            }
+            SpaceEvent::Other => {}
+        }
+    }
+
+    fn snapshot_event(&self) -> SpaceEvent {
+        SpaceEvent::Snapshot {
+            restoring: self.restoring,
+            spaces: self.spaces.values().cloned().collect(),
+        }
+    }
+}
+
+fn spawn_rex_watcher(
+    tx: mpsc::Sender<DaemonMsg>,
+    host: Option<String>,
+    endpoint: rex_client::Endpoint,
+    generation: u64,
+    stop: Arc<AtomicBool>,
+) {
+    thread::spawn(move || {
+        let mut backoff = RECONNECT_MIN;
+        while !stop.load(Ordering::Relaxed) {
+            let res = rex::watch_sessions(&endpoint, &mut |ev| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(anyhow::anyhow!("remote removed"));
+                }
+                backoff = RECONNECT_MIN;
+                tx.send(DaemonMsg::Rex {
+                    host: host.clone(),
+                    generation,
+                    event: ev,
+                })
+                .map_err(|_| anyhow::anyhow!("daemon stopped"))
+            });
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            if tx
+                .send(DaemonMsg::RexDisconnected {
+                    host: host.clone(),
+                    generation,
+                })
+                .is_err()
+            {
+                return;
+            }
+            if let Err(err) = res {
+                let who = host.as_deref().unwrap_or("local");
+                eprintln!("space-rex: {who} Rex watch disconnected: {err:#}");
+            }
+            let deadline = Instant::now() + backoff;
+            while Instant::now() < deadline {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now())));
+            }
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    });
+}
+
+fn publish_remote_group(
+    dir: &Path,
+    name: &str,
+    worker: &ServerWorker,
+    pid: u32,
+    started: Option<&str>,
+) {
+    let Some(cfg) = &worker.remote_cfg else {
+        return;
+    };
+    let mut report = GroupReport::new(name);
+    report.label = Some(cfg.display_label(name).to_string());
+    report.icon = Some(cfg.icon().to_string());
+    report.online = Some(worker.online);
+    report.status = (!worker.online).then(|| worker.status.to_string());
+    report.new_command = Some(vec![current_exe_string(), "new".into(), name.to_string()]);
+    report.pid = Some(pid);
+    report.started = started.map(String::from);
+    if let Err(err) = write_group_report(dir, &report) {
+        eprintln!("space-rex: failed to write group report for {name}: {err:#}");
+    }
+}
+
+fn config_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_remotes(
+    remotes: &mut BTreeMap<String, ServerWorker>,
+    next_gen: &mut u64,
+    tx: &mpsc::Sender<DaemonMsg>,
+    opts: &DaemonOptions,
+    cfg: &RexConfig,
+    spaces_cache: &SpacesCache,
+    group_dir: &Path,
+    daemon_pid: u32,
+    daemon_started: Option<&str>,
+    now: Instant,
+) {
+    // Remove deleted remotes.
+    let removed: Vec<String> = remotes
+        .keys()
+        .filter(|name| !cfg.remotes.contains_key(*name))
+        .cloned()
+        .collect();
+    for name in removed {
+        if let Some(worker) = remotes.remove(&name) {
+            worker.stop.store(true, Ordering::Relaxed);
+        }
+        remove_group_report(group_dir, &name);
+    }
+
+    // Add or update configured remotes.
+    for (name, rcfg) in &cfg.remotes {
+        let endpoint = match rcfg.parsed_endpoint() {
+            Ok(ep) => ep,
+            Err(err) => {
+                eprintln!("space-rex: skipping remote '{name}': {err:#}");
+                continue;
+            }
+        };
+        let needs_restart = match remotes.get(name) {
+            None => true,
+            Some(existing) => {
+                existing.target.endpoint != endpoint
+                    || existing
+                        .remote_cfg
+                        .as_ref()
+                        .is_none_or(|old| {
+                            old.adopt_new_spaces() != rcfg.adopt_new_spaces()
+                                || old.close_on_missing() != rcfg.close_on_missing()
+                        })
+            }
+        };
+        if !needs_restart {
+            if let Some(worker) = remotes.get_mut(name)
+                && worker.remote_cfg.as_ref() != Some(rcfg)
+            {
+                worker.remote_cfg = Some(rcfg.clone());
+                publish_remote_group(group_dir, name, worker, daemon_pid, daemon_started);
+            }
+            continue;
+        }
+
+        if let Some(old) = remotes.remove(name) {
+            old.stop.store(true, Ordering::Relaxed);
+        }
+        *next_gen += 1;
+        let generation = *next_gen;
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = ServerTarget {
+            host: Some(name.clone()),
+            endpoint: endpoint.clone(),
+            restore: Some(RestoreTarget::Server(name.clone())),
+        };
+        let mut reconciler = Reconciler::new_for_host(
+            Some(name.clone()),
+            opts.adopt,
+            rcfg.adopt_new_spaces(),
+            opts.close_on_missing && rcfg.close_on_missing(),
+            CLOSE_DEBOUNCE,
+            REMOTE_NEW_BLOCK_GRACE,
+        );
+        if spaces_cache.ready {
+            reconciler.on_space_event(spaces_cache.snapshot_event(), now);
+        }
+        spawn_rex_watcher(
+            tx.clone(),
+            Some(name.clone()),
+            endpoint.clone(),
+            generation,
+            Arc::clone(&stop),
+        );
+        let worker = ServerWorker {
+            target,
+            reconciler,
+            closer: UndoCloser::new(endpoint),
+            remote_cfg: Some(rcfg.clone()),
+            online: false,
+            status: "connecting",
+            generation,
+            stop,
+        };
+        publish_remote_group(group_dir, name, &worker, daemon_pid, daemon_started);
+        remotes.insert(name.clone(), worker);
     }
 }
 
@@ -1254,46 +1594,69 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         }
     });
 
-    let rex_tx = tx;
-    let watch_endpoint = Endpoint::Unix(opts.socket.clone());
-    thread::spawn(move || {
-        let mut backoff = RECONNECT_MIN;
-        loop {
-            let res = rex::watch_sessions(&watch_endpoint, &mut |ev| {
-                backoff = RECONNECT_MIN;
-                rex_tx
-                    .send(DaemonMsg::Rex(ev))
-                    .map_err(|_| anyhow::anyhow!("daemon stopped"))
-            });
-            if rex_tx.send(DaemonMsg::RexDisconnected).is_err() {
-                return;
-            }
-            if let Err(err) = res {
-                eprintln!("space-rex: Rex watch disconnected: {err:#}");
-            }
-            thread::sleep(backoff);
-            backoff = (backoff * 2).min(RECONNECT_MAX);
-        }
-    });
-
     let reports_dir = windows_dir();
-    let mut reconciler = Reconciler::new(
-        opts.adopt,
-        opts.adopt_new_spaces,
-        opts.close_on_missing,
-        CLOSE_DEBOUNCE,
+    let group_dir = groups_dir();
+    let cfg_path = config_path();
+    let daemon_pid = std::process::id();
+    let daemon_started = process_started(daemon_pid);
+
+    let local_target = ServerTarget::local(opts.socket.clone(), opts.explicit_socket.clone());
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let mut next_gen: u64 = 1;
+    spawn_rex_watcher(
+        tx.clone(),
+        None,
+        local_target.endpoint.clone(),
+        next_gen,
+        Arc::clone(&local_stop),
     );
-    let mut undo_closer = UndoCloser::new(opts.socket.clone());
+    let mut local = ServerWorker {
+        closer: UndoCloser::new(local_target.endpoint.clone()),
+        target: local_target,
+        reconciler: Reconciler::new_for_host(
+            None,
+            opts.adopt,
+            opts.adopt_new_spaces,
+            opts.close_on_missing,
+            CLOSE_DEBOUNCE,
+            NEW_BLOCK_GRACE,
+        ),
+        remote_cfg: None,
+        online: false,
+        status: "connecting",
+        generation: next_gen,
+        stop: local_stop,
+    };
+
+    let mut spaces_cache = SpacesCache::default();
+    let mut remotes: BTreeMap<String, ServerWorker> = BTreeMap::new();
+    let mut cfg_seen = config_stamp(&cfg_path);
+    let initial_cfg = RexConfig::load_or_default();
+    sync_remotes(
+        &mut remotes,
+        &mut next_gen,
+        &tx,
+        &opts,
+        &initial_cfg,
+        &spaces_cache,
+        &group_dir,
+        daemon_pid,
+        daemon_started.as_deref(),
+        Instant::now(),
+    );
 
     loop {
         let now = Instant::now();
-        let next_deadline = [
-            reconciler.next_deadline(now),
-            undo_closer.next_commit_deadline(opts.close_grace),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
+        let next_deadline = std::iter::once(&local)
+            .chain(remotes.values())
+            .flat_map(|w| {
+                [
+                    w.reconciler.next_deadline(now),
+                    w.closer.next_commit_deadline(opts.close_grace),
+                ]
+            })
+            .flatten()
+            .min();
         let timeout = next_deadline
             .map(|d| d.saturating_duration_since(now).min(TICK_MAX))
             .unwrap_or(TICK_MAX);
@@ -1301,11 +1664,29 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         let mut shutdown = false;
         match rx.recv_timeout(timeout) {
             Ok(msg) => {
-                if apply_msg(&mut reconciler, msg, Instant::now()) {
+                if apply_msg(
+                    &mut local,
+                    &mut remotes,
+                    &mut spaces_cache,
+                    &group_dir,
+                    daemon_pid,
+                    daemon_started.as_deref(),
+                    msg,
+                    Instant::now(),
+                ) {
                     shutdown = true;
                 }
                 while let Ok(more) = rx.try_recv() {
-                    if apply_msg(&mut reconciler, more, Instant::now()) {
+                    if apply_msg(
+                        &mut local,
+                        &mut remotes,
+                        &mut spaces_cache,
+                        &group_dir,
+                        daemon_pid,
+                        daemon_started.as_deref(),
+                        more,
+                        Instant::now(),
+                    ) {
                         shutdown = true;
                     }
                 }
@@ -1315,63 +1696,150 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         }
 
         if shutdown {
-            undo_closer.rollback_recent(Instant::now(), opts.close_grace);
+            let now = Instant::now();
+            local.stop.store(true, Ordering::Relaxed);
+            local.closer.rollback_recent(now, opts.close_grace);
+            for (name, worker) in &mut remotes {
+                worker.stop.store(true, Ordering::Relaxed);
+                worker.closer.rollback_recent(now, opts.close_grace);
+                remove_group_report(&group_dir, name);
+            }
             return Ok(());
         }
 
-        // Loop while planning produces adoptions or transfers so multi-block
-        // bursts process sequentially with updated space/window state.
-        loop {
-            let now = Instant::now();
-            undo_closer.poll_connection();
-            let need_health =
-                reconciler.closing.values().any(|&d| d <= now) || undo_closer.has_uncommitted();
-            let healthy = if need_health {
-                hyprland_alive() && !shutting_down()
-            } else {
-                true
-            };
-            if undo_closer.has_uncommitted() {
-                if !healthy || reconciler.restoring {
-                    undo_closer.rollback_recent(now, opts.close_grace);
-                    reconciler.clear_closing_state();
+        // Hot-reload rex.toml whenever it changes so `space rex remote add/rm`
+        // takes effect without restarting `space-rex.service`.
+        let stamp_now = config_stamp(&cfg_path);
+        if stamp_now != cfg_seen {
+            cfg_seen = stamp_now;
+            if let Ok(cfg) = RexConfig::load_from(&cfg_path) {
+                sync_remotes(
+                    &mut remotes,
+                    &mut next_gen,
+                    &tx,
+                    &opts,
+                    &cfg,
+                    &spaces_cache,
+                    &group_dir,
+                    daemon_pid,
+                    daemon_started.as_deref(),
+                    Instant::now(),
+                );
+            }
+        }
+
+        // Reconcile local and each remote worker.
+        let mut all_workers: Vec<&mut ServerWorker> =
+            std::iter::once(&mut local).chain(remotes.values_mut()).collect();
+        let all_live_reports = list_live_reports(&reports_dir);
+
+        for worker in &mut all_workers {
+            loop {
+                let now = Instant::now();
+                worker.closer.poll_connection();
+                let need_health = worker.reconciler.closing.values().any(|&d| d <= now)
+                    || worker.closer.has_uncommitted();
+                let healthy = if need_health {
+                    hyprland_alive() && !shutting_down()
                 } else {
-                    undo_closer.commit_expired(now, opts.close_grace);
+                    true
+                };
+                if worker.closer.has_uncommitted() {
+                    if !healthy || worker.reconciler.restoring {
+                        worker.closer.rollback_recent(now, opts.close_grace);
+                        worker.reconciler.clear_closing_state();
+                    } else {
+                        worker.closer.commit_expired(now, opts.close_grace);
+                    }
                 }
-            }
-            let live_reports = live_rex_reports(&reports_dir);
-            let actions = reconciler.plan(now, &live_reports, healthy);
-            if actions.is_empty() {
-                break;
-            }
-            let mut progress = false;
-            for action in actions {
-                if execute_action(&opts, &mut reconciler, &mut undo_closer, action, now) {
-                    progress = true;
+                let live_reports =
+                    live_rex_reports_for_host(&all_live_reports, worker.target.host.as_deref());
+                let actions = worker.reconciler.plan(now, &live_reports, healthy);
+                if actions.is_empty() {
+                    break;
                 }
-            }
-            if !progress {
-                break;
+                let mut progress = false;
+                for action in actions {
+                    if execute_action(&opts, worker, action, now) {
+                        progress = true;
+                    }
+                }
+                if !progress {
+                    break;
+                }
             }
         }
     }
 }
 
-fn live_rex_reports(dir: &Path) -> HashSet<String> {
-    list_live_reports(dir)
-        .into_iter()
-        .filter_map(|rep| rep.session)
+fn live_rex_reports_for_host(reports: &[WindowReport], host: Option<&str>) -> HashSet<String> {
+    reports
+        .iter()
+        .filter_map(|rep| rep.session.as_ref())
         .filter(|h| h.provider == "rex")
-        .map(|h| h.token)
+        .filter_map(|h| {
+            let (tok_host, block_id) = split_block_token(&h.token);
+            (tok_host == host).then(|| block_id.to_string())
+        })
         .collect()
 }
 
 /// Applies one daemon message. Returns `true` if shutdown was requested.
-fn apply_msg(reconciler: &mut Reconciler, msg: DaemonMsg, now: Instant) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn apply_msg(
+    local: &mut ServerWorker,
+    remotes: &mut BTreeMap<String, ServerWorker>,
+    spaces_cache: &mut SpacesCache,
+    group_dir: &Path,
+    daemon_pid: u32,
+    daemon_started: Option<&str>,
+    msg: DaemonMsg,
+    now: Instant,
+) -> bool {
     match msg {
-        DaemonMsg::Space(ev) => reconciler.on_space_event(ev, now),
-        DaemonMsg::Rex(ev) => reconciler.on_rex_event(ev, now),
-        DaemonMsg::RexDisconnected => reconciler.on_rex_disconnected(),
+        DaemonMsg::Space(ev) => {
+            spaces_cache.apply(&ev);
+            local.reconciler.on_space_event(ev.clone(), now);
+            for worker in remotes.values_mut() {
+                worker.reconciler.on_space_event(ev.clone(), now);
+            }
+        }
+        DaemonMsg::Rex {
+            host,
+            generation,
+            event,
+        } => {
+            let is_ready = matches!(event, RexEvent::Ready);
+            let worker = match host.as_deref() {
+                None => Some(local),
+                Some(name) => remotes.get_mut(name),
+            };
+            if let Some(worker) = worker.filter(|w| w.generation == generation) {
+                worker.reconciler.on_rex_event(event, now);
+                if is_ready && !worker.online {
+                    worker.online = true;
+                    worker.status = "connected";
+                    if let Some(name) = host.as_deref() {
+                        publish_remote_group(group_dir, name, worker, daemon_pid, daemon_started);
+                    }
+                }
+            }
+        }
+        DaemonMsg::RexDisconnected { host, generation } => {
+            let worker = match host.as_deref() {
+                None => Some(local),
+                Some(name) => remotes.get_mut(name),
+            };
+            if let Some(worker) = worker.filter(|w| w.generation == generation) {
+                worker.reconciler.on_rex_disconnected();
+                let changed = worker.online || worker.status != "offline";
+                worker.online = false;
+                worker.status = "offline";
+                if changed && let Some(name) = host.as_deref() {
+                    publish_remote_group(group_dir, name, worker, daemon_pid, daemon_started);
+                }
+            }
+        }
         DaemonMsg::Shutdown => return true,
     }
     false
@@ -1381,22 +1849,25 @@ fn apply_msg(reconciler: &mut Reconciler, msg: DaemonMsg, now: Instant) -> bool 
 /// again straight away.
 fn execute_action(
     opts: &DaemonOptions,
-    reconciler: &mut Reconciler,
-    undo_closer: &mut UndoCloser,
+    worker: &mut ServerWorker,
     action: Action,
     now: Instant,
 ) -> bool {
+    let reconciler = &mut worker.reconciler;
+    let undo_closer = &mut worker.closer;
+    let target = &worker.target;
+    let is_remote = target.is_remote();
     match action {
         Action::AdoptNewSpace { block } => {
-            let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
-            match spaces::new_space(
-                block.dir.as_deref(),
-                block.session_label.as_deref(),
-                true,
-                &attach,
-            ) {
+            let attach = restore_argv(&block.block_id, target.restore.as_ref());
+            let dir = (!is_remote).then_some(block.dir.as_deref()).flatten();
+            match spaces::new_space(dir, block.session_label.as_deref(), true, &attach) {
                 Ok(created) => {
                     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &block.session_id);
+                    if let Some(ref host) = target.host {
+                        let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
+                        let _ = spaces::set_meta(&created.id, GROUP_META_KEY, host);
+                    }
                     reconciler.note_adopted(&block.session_id, &created.id);
                     true
                 }
@@ -1407,10 +1878,11 @@ fn execute_action(
             }
         }
         Action::AdoptNewTab { space_id, block } => {
-            let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
+            let attach = restore_argv(&block.block_id, target.restore.as_ref());
+            let dir = (!is_remote).then_some(block.dir.as_deref()).flatten();
             match spaces::new_tab(
                 &space_id,
-                block.dir.as_deref(),
+                dir,
                 block.window_label.as_deref(),
                 true,
                 &attach,
@@ -1433,7 +1905,7 @@ fn execute_action(
             beside_window,
             block,
         } => {
-            let attach = restore_argv(&block.block_id, opts.explicit_socket.as_deref());
+            let attach = restore_argv(&block.block_id, target.restore.as_ref());
             match spaces::open_terminal(None, Some(&beside_window), true, &attach) {
                 Ok(_) => {
                     reconciler.note_adopted(&block.session_id, &space_id);
@@ -1455,11 +1927,15 @@ fn execute_action(
             if let Err(err) = spaces::set_meta(&space_id, REX_SESSION_META_KEY, &session_id) {
                 eprintln!("space-rex: failed to set meta on {space_id}: {err:#}");
             }
+            if let Some(ref host) = target.host {
+                let _ = spaces::set_meta(&space_id, REX_HOST_META_KEY, host);
+                let _ = spaces::set_meta(&space_id, GROUP_META_KEY, host);
+            }
             false
         }
         Action::SyncLabel { session_id, label } => {
-            let ep = Endpoint::Unix(opts.socket.clone());
-            if let Err(err) = client::set_session_label(&ep, &session_id, Some(&label)) {
+            if let Err(err) = client::set_session_label(&target.endpoint, &session_id, Some(&label))
+            {
                 eprintln!(
                     "space-rex: failed to rename {session_id}: {:#}",
                     anyhow::Error::from(err)
@@ -1473,8 +1949,9 @@ fn execute_action(
             window_id,
             label,
         } => {
-            let ep = Endpoint::Unix(opts.socket.clone());
-            if let Err(err) = client::set_window_label(&ep, &session_id, &window_id, &label) {
+            if let Err(err) =
+                client::set_window_label(&target.endpoint, &session_id, &window_id, &label)
+            {
                 eprintln!(
                     "space-rex: failed to rename {window_id}: {:#}",
                     anyhow::Error::from(err)
@@ -1503,10 +1980,9 @@ fn execute_action(
             dest_session_id,
             dest_label,
         } => {
-            let ep = Endpoint::Unix(opts.socket.clone());
             let kept = |sid: &str| reconciler.session_linked(sid);
             match rex::transfer_block(
-                &ep,
+                &target.endpoint,
                 &block_id,
                 dest_session_id.as_deref(),
                 Some(&dest_label),
@@ -1520,6 +1996,10 @@ fn execute_action(
                         != Some(new_sid.as_str())
                     {
                         let _ = spaces::set_meta(&dest_space_id, REX_SESSION_META_KEY, &new_sid);
+                    }
+                    if let Some(ref host) = target.host {
+                        let _ = spaces::set_meta(&dest_space_id, REX_HOST_META_KEY, host);
+                        let _ = spaces::set_meta(&dest_space_id, GROUP_META_KEY, host);
                     }
                     reconciler.note_transferred(&block_id, &dest_space_id, &new_sid);
                     true
@@ -1557,6 +2037,10 @@ fn execute_action(
         Action::UnlinkSpace { space_id } => {
             if let Err(err) = spaces::remove_meta(&space_id, REX_SESSION_META_KEY) {
                 eprintln!("space-rex: failed to unlink {space_id}: {err:#}");
+            }
+            if target.host.is_some() {
+                let _ = spaces::remove_meta(&space_id, REX_HOST_META_KEY);
+                let _ = spaces::remove_meta(&space_id, GROUP_META_KEY);
             }
             false
         }
@@ -3029,5 +3513,68 @@ mod tests {
         assert_eq!(rec.plan(t0, &live, true), vec![rename_space("lost")]);
         let expired = t0 + RENAME_TTL + Duration::from_millis(10);
         assert_eq!(rec.plan(expired, &live, true), vec![sync_label("folder")]);
+    }
+
+    #[test]
+    fn remote_and_local_reconcilers_isolate_spaces_and_tokens_by_host() {
+        let t0 = Instant::now();
+        let after_grace = t0 + REMOTE_NEW_BLOCK_GRACE + Duration::from_millis(50);
+        let live = HashSet::new();
+
+        let mut local_space = space_with("s1", "local-app", Some("session:s1"), &[("0x1", "block:b1")]);
+        local_space.meta.remove(REX_HOST_META_KEY);
+
+        let mut remote_space =
+            space_with("s2", "remote-api", Some("session:s1"), &[("0x2", "hal-1:block:b1")]);
+        remote_space
+            .meta
+            .insert(REX_HOST_META_KEY.into(), json!("hal-1"));
+        remote_space
+            .meta
+            .insert(GROUP_META_KEY.into(), json!("hal-1"));
+
+        let snap = SpaceEvent::Snapshot {
+            restoring: false,
+            spaces: vec![local_space, remote_space],
+        };
+
+        let mut local = Reconciler::new(true, false, true, Duration::from_millis(100));
+        let mut remote = Reconciler::new_for_host(
+            Some("hal-1".into()),
+            true,
+            true,
+            true,
+            Duration::from_millis(100),
+            REMOTE_NEW_BLOCK_GRACE,
+        );
+
+        local.on_space_event(snap.clone(), t0);
+        remote.on_space_event(snap, t0);
+
+        // Both servers happen to have session:s1 / block:b1, plus remote has an
+        // unattached session:s2 / block:b2.
+        local.on_rex_event(RexEvent::Up(rex_block("block:b1", "session:s1", Some("w1"), Some("local-app"))), t0);
+        local.on_rex_event(RexEvent::Ready, t0);
+
+        remote.on_rex_event(RexEvent::Up(rex_block("block:b1", "session:s1", Some("w1"), Some("remote-api"))), t0);
+        remote.on_rex_event(RexEvent::Up(rex_block("block:b2", "session:s2", Some("w2"), Some("remote-new"))), t0);
+        remote.on_rex_event(RexEvent::Ready, t0);
+
+        // Local sees only s1/0x1 attached, doesn't touch s2 or remote blocks.
+        assert_eq!(local.attached.get("block:b1").map(|a| a.space_id.as_str()), Some("s1"));
+        assert!(local.plan(after_grace, &live, true).is_empty());
+
+        // Remote sees only s2/0x2 attached, and adopts its unattached block:b2 into a new space.
+        assert_eq!(remote.attached.get("block:b1").map(|a| a.space_id.as_str()), Some("s2"));
+        let actions = remote.plan(after_grace, &live, true);
+        assert_eq!(actions.len(), 1);
+        assert!(matches!(
+            &actions[0],
+            Action::AdoptNewSpace { block } if block.block_id == "block:b2"
+        ));
+
+        // Closing the local space s1 destroys nothing on remote.
+        remote.on_space_event(SpaceEvent::SpaceRemoved { id: "s1".into() }, after_grace);
+        assert!(remote.ending.is_empty());
     }
 }
