@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, hostName, addFailure, suggestedCommand } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -764,12 +764,9 @@ test("adds hosts through the providers that offer it", () => {
   ])
   assert.deepEqual(parseDiscoveredHosts("not json"), [])
 
-  assert.equal(hostName("vps"), "vps")
-  assert.equal(hostName(" me@nas.local:2222 "), "nas.local")
-  assert.equal(hostName("ssh://me@vps:22/run/rex.sock"), "vps")
-  assert.equal(hostName("https://box.tailnet.ts.net/api"), "box.tailnet.ts.net")
-  assert.equal(hostName("[2001:db8::1]:22"), "2001-db8--1")
-  assert.equal(hostName("me@"), "")
+  assert.equal(addedName("vps\n"), "vps")
+  assert.equal(addedName("note\n nas.local \n\n"), "nas.local")
+  assert.equal(addedName(""), "")
 
   const cmd = ["/usr/bin/space-rex", "host", "add", "--check"]
   assert.equal(addFailure("warning\nspace-rex: Rex isn't running on vps. Run `rex server install` there.\n", cmd),

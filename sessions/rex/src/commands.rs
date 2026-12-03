@@ -25,8 +25,8 @@ use space_session::{
 
 use crate::attach::{self, AttachOptions, restore_argv};
 use crate::config::{
-    HostConfig, RexConfig, ServerTarget, config_path, parse_host_endpoint, resolve_target,
-    split_block_token, validate_host_name,
+    HostConfig, RexConfig, ServerTarget, config_path, default_host_name, parse_host_endpoint,
+    resolve_target, split_block_token, validate_host_name,
 };
 use crate::rex::chosen_window_label;
 use crate::spaces::{
@@ -438,8 +438,8 @@ fn fetch_listed_sessions(target: &ServerTarget) -> Result<Vec<ListedSession>> {
 }
 
 pub struct HostAddArgs {
-    pub name: String,
     pub endpoint: String,
+    pub name: Option<String>,
     pub check: bool,
     pub label: Option<String>,
     pub icon: Option<String>,
@@ -447,16 +447,28 @@ pub struct HostAddArgs {
     pub no_close: bool,
 }
 
+/// `host add`: saves the host in rex.toml, under `--name` or else its
+/// endpoint's host part. Prints the name it's under on stdout, for the
+/// sidebar's "Add a host" dialog, which follows the sidebar group of that name.
 pub fn host_add(args: HostAddArgs) -> Result<()> {
-    validate_host_name(&args.name)?;
     let parsed = parse_host_endpoint(&args.endpoint)?;
+    let name = match args.name {
+        Some(name) => name,
+        None => default_host_name(&parsed).with_context(|| {
+            format!(
+                "can't name a host from '{}': pass --name",
+                args.endpoint.trim()
+            )
+        })?,
+    };
+    validate_host_name(&name)?;
     if args.check {
-        check_host(&args.name, &parsed)?;
+        check_host(&name, &parsed)?;
     }
     let path = config_path();
     let mut cfg = RexConfig::load_from(&path)?;
     cfg.hosts.insert(
-        args.name.clone(),
+        name.clone(),
         HostConfig {
             endpoint: parsed.address(),
             label: args.label,
@@ -466,7 +478,8 @@ pub fn host_add(args: HostAddArgs) -> Result<()> {
         },
     );
     cfg.save_to(&path)?;
-    println!("Added host '{}' ({})", args.name, parsed.address());
+    eprintln!("Added host '{name}' ({})", parsed.address());
+    println!("{name}");
     Ok(())
 }
 

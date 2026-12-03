@@ -11,11 +11,12 @@ import "Spaces.mjs" as Spaces
 // The "Add a host" dialog, from the button at the sidebar's foot. It lists
 // candidate hosts from the chosen provider's `hosts.discover` command (if
 // offered) and takes one typed manually, adding each through the provider's
-// `hosts.add` command (`providers/<id>.json`), with its name and target
-// appended. Spaces knows nothing of SSH or any specific transport: a host
-// shows as added once the command succeeds or a sidebar group of its name is
-// there. The command can't prompt, so when it fails, its message says what
-// to do in a terminal instead, with a Copy button for the command it names.
+// `hosts.add` command (`providers/<id>.json`), with its target appended. The
+// provider names the host, and Spaces knows nothing of SSH or any specific
+// transport: a host shows as added once the command succeeds (printing the
+// name it's under) or a sidebar group of its name is there. The command can't
+// prompt, so when it fails, its message says what to do in a terminal
+// instead, with a Copy button for the command it names.
 // It's a floating window rather than a layer above the windows, so whatever
 // the provider brings up meanwhile, such as a password manager approving a
 // key, opens on top of it (`hypr/omarchy-spaces.lua` floats and centres it,
@@ -40,11 +41,12 @@ FloatingWindow {
   readonly property var groups: controller ? (controller.now.groups || []) : []
   property var hosts: []
   property bool hostsRead: false
-  // What adding each host came to, by `<providerId>:<name>`: `{ state:
-  // "adding" | "failed" | "added", message }`. Replaced whole, so bindings
-  // see a change.
+  // What adding each host came to, by `<providerId>:<target>`: `{ state:
+  // "adding" | "failed" | "added", message, name, grouped }`, `name` being
+  // what the provider named it once added, and `grouped` whether its sidebar
+  // group has come since. Replaced whole, so bindings see a change.
   property var progress: ({})
-  readonly property string typedName: Spaces.hostName(field.text)
+  readonly property string typedTarget: field.text.trim()
 
   readonly property color foreground: Commons.Color.popups.text
   readonly property color accent: Commons.Color.accent
@@ -83,26 +85,26 @@ FloatingWindow {
   }
 
   onGroupsChanged: {
-    // Once a sidebar group reports the host, let `groups` be the sole source
-    // of truth so removing it later immediately flips it back to "Add".
+    // Once a sidebar group reports an added host, let `groups` be the source
+    // of truth (`grouped`), so removing it later flips it back to "Add".
     var next = null
     for (var key in root.progress) {
-      if (root.progress[key].state !== "added") continue
-      var name = key.slice(key.indexOf(":") + 1)
-      if (root.groups.some(function(g) { return g.id === name })) {
+      var entry = root.progress[key]
+      if (entry.state !== "added" || !entry.name || entry.grouped) continue
+      if (root.groups.some(function(g) { return g.id === entry.name })) {
         if (!next) next = Object.assign({}, root.progress)
-        delete next[key]
+        next[key] = Object.assign({}, entry, { grouped: true })
       }
     }
     if (next) root.progress = next
   }
 
-  function progressKey(name) {
-    return (root.provider ? root.provider.id : "") + ":" + name
+  function progressKey(target) {
+    return (root.provider ? root.provider.id : "") + ":" + target
   }
 
-  function entryFor(name) {
-    return name ? (root.progress[root.progressKey(name)] || null) : null
+  function entryFor(target) {
+    return target ? (root.progress[root.progressKey(target)] || null) : null
   }
 
   function selectProvider(id) {
@@ -127,11 +129,17 @@ FloatingWindow {
     if (root.controller) root.controller.closeAddHost()
   }
 
-  function isAdded(name) {
-    if (!name) return false
-    var entry = root.entryFor(name)
-    if (entry && entry.state === "added") return true
-    return root.groups.some(function(g) { return g.id === name })
+  function hasGroup(name) {
+    return !!name && root.groups.some(function(g) { return g.id === name })
+  }
+
+  // Whether the host at `target` is added: adding it here succeeded (and its
+  // group, once it came, is still there), or a sidebar group has its `name`,
+  // when the provider said it in advance (a discovered host's).
+  function isAdded(target, name) {
+    var entry = root.entryFor(target)
+    if (entry && entry.state === "added") return entry.grouped ? root.hasGroup(entry.name) : true
+    return root.hasGroup(name)
   }
 
   function setProgress(key, value) {
@@ -140,21 +148,21 @@ FloatingWindow {
     root.progress = next
   }
 
-  // Adds `name` at `target` through the selected provider.
-  function add(name, target) {
-    if (!root.provider || !root.hostSpec || !name || !target) return
-    if (root.isAdded(name)) return
-    var key = root.progressKey(name)
+  // Adds the host at `target` through the selected provider, which names
+  // it. `name`, for a discovered host, is the name it will have.
+  function add(target, name) {
+    if (!root.provider || !root.hostSpec || !target) return
+    if (root.isAdded(target, name)) return
+    var key = root.progressKey(target)
     var current = root.progress[key]
     if (current && current.state === "adding") return
-    var command = root.hostSpec.add.concat([name, target])
-    root.setProgress(key, { state: "adding", message: "" })
+    var command = root.hostSpec.add.concat([target])
+    root.setProgress(key, { state: "adding", message: "", name: "" })
     adding.createObject(root, { progressKey: key, command: command })
   }
 
   function addTyped() {
-    var target = field.text.trim()
-    if (target && root.typedName && !root.isAdded(root.typedName)) root.add(root.typedName, target)
+    root.add(root.typedTarget, "")
   }
 
   function copy(text) {
@@ -172,8 +180,8 @@ FloatingWindow {
     }
   }
 
-  // One add, running beside any others. It's done once it has both exited
-  // and finished saying why.
+  // One add, running beside any others. It's done once it has exited and
+  // finished saying both the name it's under and why it failed.
   Component {
     id: adding
 
@@ -181,20 +189,24 @@ FloatingWindow {
       id: proc
       property string progressKey: ""
       property int code: -1
-      property bool told: false
+      property int streamsDone: 0
       running: true
-      stdout: StdioCollector {}
+      stdout: StdioCollector {
+        id: said
+        onStreamFinished: { proc.streamsDone += 1; proc.finish() }
+      }
       stderr: StdioCollector {
         id: why
-        onStreamFinished: { proc.told = true; proc.finish() }
+        onStreamFinished: { proc.streamsDone += 1; proc.finish() }
       }
       onExited: function(exitCode) { proc.code = exitCode; proc.finish() }
 
       function finish() {
-        if (proc.code < 0 || !proc.told) return
+        if (proc.code < 0 || proc.streamsDone < 2) return
+        var name = Spaces.addedName(said.text)
         root.setProgress(proc.progressKey, proc.code === 0
-          ? { state: "added", message: "" }
-          : { state: "failed", message: Spaces.addFailure(why.text, proc.command) })
+          ? { state: "added", message: "", name: name, grouped: root.hasGroup(name) }
+          : { state: "failed", message: Spaces.addFailure(why.text, proc.command), name: "" })
         proc.destroy()
       }
     }
@@ -319,8 +331,8 @@ FloatingWindow {
       delegate: Column {
         id: host
         required property var modelData
-        readonly property var entry: root.entryFor(modelData.name)
-        readonly property bool added: root.isAdded(modelData.name)
+        readonly property var entry: root.entryFor(modelData.target)
+        readonly property bool added: root.isAdded(modelData.target, modelData.name)
         readonly property bool failed: !added && !!entry && entry.state === "failed"
         readonly property string suggested: failed ? Spaces.suggestedCommand(entry.message) : ""
 
@@ -333,7 +345,7 @@ FloatingWindow {
           detail: host.modelData.detail
           added: host.added
           busy: !host.added && !!host.entry && host.entry.state === "adding"
-          onAdd: root.add(host.modelData.name, host.modelData.target)
+          onAdd: root.add(host.modelData.target, host.modelData.name)
         }
 
         Failure {
@@ -384,10 +396,10 @@ FloatingWindow {
 
         Button {
           id: typedAdd
-          readonly property var entry: root.entryFor(root.typedName)
-          readonly property bool added: root.isAdded(root.typedName)
+          readonly property var entry: root.entryFor(root.typedTarget)
+          readonly property bool added: root.isAdded(root.typedTarget, "")
           readonly property bool busy: !added && !!entry && entry.state === "adding"
-          readonly property bool ready: !!root.typedName && !busy && !added
+          readonly property bool ready: !!root.typedTarget && !busy && !added
           anchors.right: parent.right
           anchors.verticalCenter: parent.verticalCenter
           height: field.height
@@ -400,8 +412,8 @@ FloatingWindow {
       }
 
       Failure {
-        readonly property var entry: root.entryFor(root.typedName)
-        visible: !!entry && entry.state === "failed" && !root.hosts.some(function(h) { return h.name === root.typedName })
+        readonly property var entry: root.entryFor(root.typedTarget)
+        visible: !!entry && entry.state === "failed" && !root.hosts.some(function(h) { return h.target === root.typedTarget })
         width: parent.width
         leftPadding: 0
         message: visible ? entry.message : ""

@@ -107,10 +107,12 @@ enum Cmd {
 enum HostCmd {
     /// Add or update a remote Rex host in rex.toml.
     Add {
-        /// Short name for the host (shown in the sidebar, e.g. `hal-1`).
-        name: String,
         /// SSH target or endpoint (`hal-1`, `user@hal-1`, `ssh://hal-1`, `tcp://...`).
         endpoint: String,
+        /// Short name for the host (shown in the sidebar, e.g. `hal-1`). Defaults
+        /// to the endpoint's host part.
+        #[arg(long)]
+        name: Option<String>,
         /// Optional display label shown in the sidebar header.
         #[arg(long)]
         label: Option<String>,
@@ -242,8 +244,8 @@ fn main() -> ExitCode {
                 no_close,
                 check,
             } => commands::host_add(commands::HostAddArgs {
-                name,
                 endpoint,
+                name,
                 check,
                 label,
                 icon,

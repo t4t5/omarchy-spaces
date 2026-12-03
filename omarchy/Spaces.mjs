@@ -121,17 +121,11 @@ export function parseDiscoveredHosts(text) {
     }))
 }
 
-// The name a typed host target (`user@host:2222`, `ssh://user@host:2222/sock`,
-// `https://box.ts.net`) is added under: its host part, as the sidebar shows
-// it. "" when there's none to be had.
-export function hostName(target) {
-  let rest = String(target || "").trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "")
-  rest = rest.split("/")[0]
-  rest = rest.slice(rest.lastIndexOf("@") + 1)
-  // An IPv6 address in brackets keeps its colons.
-  const bracketed = /^\[([^\]]+)\]/.exec(rest)
-  const host = bracketed ? bracketed[1] : rest.split(":")[0]
-  return host.replace(/[^A-Za-z0-9._-]/g, "-").replace(/^[.-]+/, "").slice(0, 64)
+// The name a host was added under, which its sidebar group has: the last
+// line its provider's add command printed. "" when it printed none.
+export function addedName(stdout) {
+  const lines = String(stdout || "").split("\n").map((l) => l.trim()).filter(Boolean)
+  return lines.length > 0 ? lines[lines.length - 1] : ""
 }
 
 // What adding a machine failed with, from the add command's stderr: its last

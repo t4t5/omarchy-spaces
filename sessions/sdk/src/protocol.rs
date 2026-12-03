@@ -167,9 +167,11 @@ impl GroupReport {
 /// and add hosts without teaching Spaces about SSH or any specific transport.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderHosts {
-    /// Command that adds a host, run with `<name>` and `<target>` appended.
-    /// It must not prompt: it exits 0 once the host is added, or prints why
-    /// not on its last line of stderr and exits non-zero.
+    /// Command that adds a host, run with the `<target>` (a discovered host's,
+    /// or what was typed) appended. The provider picks the host's name. It
+    /// must not prompt: it exits 0 once the host is added, printing the name
+    /// (its sidebar group's id) as its last line of stdout, or prints why not
+    /// as its last line of stderr and exits non-zero.
     pub add: Vec<String>,
     /// Optional command that prints discoverable hosts as a JSON array of
     /// [`DiscoveredHost`] objects (`[{ name, target, detail }]`).
@@ -195,7 +197,7 @@ pub struct ProviderHosts {
 /// One candidate host printed as JSON by a provider's `hosts.discover` command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHost {
-    /// Short name used as the sidebar group id and display name.
+    /// The name `add` gives the host, which is its sidebar group's id.
     pub name: String,
     /// Value passed to `hosts.add` as the target argument.
     pub target: String,

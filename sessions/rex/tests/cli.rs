@@ -1230,9 +1230,9 @@ fn remote_cli_and_daemon_publish_group_and_adopt_remote_sessions() {
 
     // 1. `space-rex host add / ls / rm` round-trips cleanly.
     let add = Command::new(space_rex_bin())
-        .args(["host", "add", "hal-1"])
+        .args(["host", "add"])
         .arg(&remote_sock)
-        .args(["--label", "HAL-1"])
+        .args(["--name", "hal-1", "--label", "HAL-1"])
         .env("SPACE_REX_CONFIG", &cfg_path)
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()
@@ -1242,6 +1242,8 @@ fn remote_cli_and_daemon_publish_group_and_adopt_remote_sessions() {
         "{}",
         String::from_utf8_lossy(&add.stderr)
     );
+    // The name it's under, for the sidebar's "Add a host" dialog.
+    assert_eq!(String::from_utf8_lossy(&add.stdout), "hal-1\n");
 
     let ls = Command::new(space_rex_bin())
         .args(["host", "ls", "--json"])

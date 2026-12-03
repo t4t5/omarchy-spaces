@@ -277,6 +277,30 @@ fn endpoint_host_name(endpoint: &Endpoint) -> Option<String> {
     }
 }
 
+/// The name `host add` gives a host reached at `endpoint` when none is given:
+/// its host part (`vps` for `me@vps:2222`), made a valid host name. `None`
+/// for a local socket, or when nothing valid is left.
+pub fn default_host_name(endpoint: &Endpoint) -> Option<String> {
+    let host = endpoint_host_name(endpoint)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let name: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let name: String = name
+        .trim_start_matches(['.', '-'])
+        .chars()
+        .take(64)
+        .collect();
+    validate_host_name(&name).is_ok().then_some(name)
+}
+
 /// Qualifies a Rex block ID for `windows/<pid>.json` `session.token`.
 /// Local blocks stay bare (`block:b1`); remote blocks are `<host>:block:b1`.
 pub fn qualify_block_token(host: Option<&str>, block_id: &str) -> String {
@@ -358,6 +382,17 @@ close_on_missing = false
             split_block_token("hal-1:block:b1"),
             (Some("hal-1"), "block:b1")
         );
+    }
+
+    #[test]
+    fn names_a_host_after_its_endpoint() {
+        let name = |raw: &str| default_host_name(&parse_host_endpoint(raw).unwrap());
+        assert_eq!(name("vps").as_deref(), Some("vps"));
+        assert_eq!(name(" me@nas.local:2222 ").as_deref(), Some("nas.local"));
+        assert_eq!(name("ssh://me@vps:22/run/rex.sock").as_deref(), Some("vps"));
+        assert_eq!(name("tcp://10.0.0.5:7297").as_deref(), Some("10.0.0.5"));
+        assert_eq!(name("local"), None);
+        assert_eq!(name("/run/user/1000/rex/server.sock"), None);
     }
 
     #[test]
