@@ -1093,8 +1093,12 @@ export function moveRow(rows, from, to) {
 // ---------------------------------------------------------------- groups
 //
 // When companions report groups (`groups/<id>.json`) or any space has
-// `meta.group`, the sidebar groups spaces under collapsible headers:
-// `This computer` for ungrouped spaces, followed by each group.
+// `meta.group`, the sidebar puts headers over the spaces: `This computer`
+// over ungrouped ones, and each group's over its own. Spaces lists them in
+// that order already, each group's together (`group_rank` in `live.rs`), and
+// `space next`, `space prev` and `space go --nth` follow it, so the sidebar
+// only adds headers where the group changes and never reorders the spaces.
+// Folding a group only hides its spaces here: keys still go to them.
 
 const LOCAL_GROUP_ICON = "\u{f0379}" // nf-md-monitor
 const REMOTE_GROUP_ICON = "\u{f048b}" // nf-md-server_outline
@@ -1111,11 +1115,35 @@ export function hasGroups(rows, groups) {
   return Array.isArray(rows) && rows.some((row) => spaceGroup(row) !== "")
 }
 
-// Builds the flat display list for the sidebar:
+// The header for group `id`: this computer's, a reported group's, or a
+// plain one for a group no companion reports now (its companion stopped,
+// say), so its spaces don't look like this computer's.
+function groupSection(id, reported) {
+  if (id === "") {
+    return { id: "", label: "This computer", icon: LOCAL_GROUP_ICON, online: null, status: "", newCommand: ["space", "new"], local: true, at: -1 }
+  }
+  const at = reported.findIndex((g) => g.id === id)
+  if (at < 0) return { id, label: id, icon: REMOTE_GROUP_ICON, online: null, status: "", newCommand: [], local: false, at: Infinity }
+  const g = reported[at]
+  return {
+    id,
+    label: g.label || id,
+    icon: g.icon || REMOTE_GROUP_ICON,
+    online: g.online,
+    status: g.status || "",
+    newCommand: Array.isArray(g.newCommand) ? g.newCommand : [],
+    local: false,
+    at,
+  }
+}
+
+// Builds the flat display list for the sidebar, the spaces in `rows`' order:
 // - When searching: matching space items flat (across all groups, even folded).
-// - When ungrouped: plain space items in their order (identical to before).
-// - When grouped: `{ kind: "group" }` headers, `{ kind: "space" }` rows, and
-//   `{ kind: "empty" }` rows for open empty groups that have a `newCommand`.
+// - When ungrouped: plain space items.
+// - When grouped: a `{ kind: "group" }` header wherever the group changes,
+//   `{ kind: "space" }` rows, and `{ kind: "empty" }` rows for open groups
+//   with no spaces yet that have a `newCommand`. A folded group still shows
+//   the space you're in, so a key that took you there shows where you are.
 export function sidebarItems(rows, groups, collapsedIds, filterText) {
   const list = Array.isArray(rows) ? rows : []
   const query = String(filterText || "").trim()
@@ -1137,87 +1165,59 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
     }))
   }
   const collapsed = new Set(Array.isArray(collapsedIds) ? collapsedIds.map(String) : [])
-  const sections = [{
-    id: "",
-    label: "This computer",
-    icon: LOCAL_GROUP_ICON,
-    online: null,
-    status: "",
-    newCommand: ["space", "new"],
-    local: true,
-  }]
-  const seen = new Set([""])
-  for (const g of reported) {
-    if (seen.has(g.id)) continue
-    seen.add(g.id)
-    sections.push({
-      id: g.id,
-      label: g.label || g.id,
-      icon: g.icon || REMOTE_GROUP_ICON,
-      online: g.online,
-      status: g.status || "",
-      newCommand: Array.isArray(g.newCommand) ? g.newCommand : [],
-      local: false,
-    })
-  }
-  // Keep spaces whose group isn't currently reported (e.g. companion stopped)
-  // under a fallback header so they don't mix into `This computer`.
-  const orphans = []
+
+  // Runs of spaces in one group, as `rows` has them.
+  const runs = []
   for (const row of list) {
-    const gid = spaceGroup(row)
-    if (gid && !seen.has(gid)) {
-      seen.add(gid)
-      orphans.push(gid)
-    }
+    const id = spaceGroup(row)
+    const last = runs[runs.length - 1]
+    if (last && last.section.id === id) last.rows.push(row)
+    else runs.push({ section: groupSection(id, reported), rows: [row] })
   }
-  orphans.sort()
-  for (const gid of orphans) {
-    sections.push({
-      id: gid,
-      label: gid,
-      icon: REMOTE_GROUP_ICON,
-      online: null,
-      status: "",
-      newCommand: [],
-      local: false,
-    })
-  }
+  // A reported group with no spaces yet, for its `+`: after the groups
+  // reported before it, as Spaces would list its first space.
+  const present = new Set(runs.map((run) => run.section.id))
+  reported.forEach((g) => {
+    if (present.has(g.id)) return
+    present.add(g.id)
+    const section = groupSection(g.id, reported)
+    let at = 0
+    runs.forEach((run, i) => { if (run.section.at < section.at) at = i + 1 })
+    runs.splice(at, 0, { section, rows: [] })
+  })
 
   const out = []
-  sections.forEach((sec, secIdx) => {
-    const mine = list.filter((row) => spaceGroup(row) === sec.id)
-    const isCollapsed = collapsed.has(sec.id)
+  const keys = new Map()
+  runs.forEach(({ section, rows: mine }, i) => {
+    const base = "group:" + (section.id || "local")
+    const seen = keys.get(base) || 0
+    keys.set(base, seen + 1)
+    const isCollapsed = collapsed.has(section.id)
     out.push({
       kind: "group",
-      key: "group:" + (sec.id || "local"),
-      id: sec.id,
-      label: sec.label,
-      icon: sec.icon,
-      online: sec.online,
-      status: sec.status,
-      newCommand: sec.newCommand,
-      local: sec.local,
-      first: secIdx === 0,
+      key: seen ? base + "#" + seen : base,
+      id: section.id,
+      label: section.label,
+      icon: section.icon,
+      online: section.online,
+      status: section.status,
+      newCommand: section.newCommand,
+      local: section.local,
+      first: i === 0,
       collapsed: isCollapsed,
       count: mine.length,
     })
-    if (isCollapsed) return
-    if (mine.length > 0) {
-      for (const row of mine) {
-        out.push({
-          kind: "space",
-          key: "space:" + row.id,
-          group: sec.id,
-          row,
-        })
-      }
-    } else if (sec.newCommand.length > 0 && sec.online !== false) {
+    const shown = isCollapsed ? mine.filter((row) => row.active) : mine
+    for (const row of shown) {
+      out.push({ kind: "space", key: "space:" + row.id, group: section.id, row })
+    }
+    if (!isCollapsed && mine.length === 0 && section.newCommand.length > 0 && section.online !== false) {
       out.push({
         kind: "empty",
-        key: "empty:" + (sec.id || "local"),
-        group: sec.id,
-        label: sec.local ? "New space" : "New space there",
-        newCommand: sec.newCommand,
+        key: "empty:" + (section.id || "local"),
+        group: section.id,
+        label: section.local ? "New space" : "New space there",
+        newCommand: section.newCommand,
       })
     }
   })

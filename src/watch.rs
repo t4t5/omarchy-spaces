@@ -290,7 +290,8 @@ pub fn watch(sounds: bool) -> Result<()> {
             read_all = true;
             continue;
         }
-        let rows = live::rows(&mut store, Some(&live), &last);
+        let groups = space_session::list_live_groups(&groups_dir, true);
+        let rows = live::rows(&mut store, Some(&live), &last, &groups);
         if let Err(e) = store.save() {
             eprintln!("space: warning: {e:#}");
         }
@@ -317,7 +318,6 @@ pub fn watch(sounds: bool) -> Result<()> {
         if let Some(hub) = &hub {
             hub.publish(events::State::of(&snapshot, &live, &rows, restoring));
         }
-        let groups = space_session::list_live_groups(&groups_dir, true);
         let json = serde_json::to_string(&view::state(
             &snapshot,
             &live,

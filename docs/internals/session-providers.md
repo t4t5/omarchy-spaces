@@ -112,6 +112,8 @@ Companions that manage remote machines or separate clusters of spaces can group 
 
 When any group file exists (or any space has `meta.group`), the sidebar groups ungrouped spaces under **This computer** and each group under a collapsible header with its icon, online/offline indicator, and `+` action (`new_command`). If `pid` and `started` are set, `space watch` automatically prunes the group file if the companion exits.
 
+Spaces keeps each group's spaces together in its one order (this computer's, then reported groups by `order`, label and id, then unreported groups by id), so `space next`, `space prev` and `space go --nth` walk the spaces as the sidebar shows them. The sidebar only adds headers where the group changes; it never reorders spaces itself. See [Order](../guide/cli.md#order).
+
 ## Rust helper crate (`sessions/sdk`)
 
 Rust companions can depend on `space-session` (`sessions/sdk/`) for window reports, OSC 7577, typed `space` JSON and events, and the checks for closing a session when its window closes. It prescribes no daemon protocol.

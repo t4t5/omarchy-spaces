@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use space_session::GroupReport;
 
 use crate::browser;
 use crate::context;
@@ -704,11 +705,17 @@ fn named_after(terminal: &Terminal) -> Folder {
         .unwrap_or_else(|| terminal.shell.folder.checkout())
 }
 
-/// Every space: `home` first, then the rest in the order they were made.
-/// Those Hyprland has and those the store remembers, which stay when their
-/// last window goes, until they're closed. Updates the store: new spaces, the
-/// terminals they follow, and closed ones gone.
-pub(crate) fn rows(store: &mut Store, live: Option<&Live>, last: &Last) -> Vec<Row> {
+/// Every space: `home` first, then the rest by group (see [`group_rank`])
+/// and, within a group, in their places. Those Hyprland has and those the
+/// store remembers, which stay when their last window goes, until they're
+/// closed. Updates the store: new spaces, the terminals they follow, and
+/// closed ones gone.
+pub(crate) fn rows(
+    store: &mut Store,
+    live: Option<&Live>,
+    last: &Last,
+    groups: &[GroupReport],
+) -> Vec<Row> {
     if let Some(live) = live {
         let spaces = live.spaces();
         // One being closed ends once its windows have.
@@ -735,7 +742,14 @@ pub(crate) fn rows(store: &mut Store, live: Option<&Live>, last: &Last) -> Vec<R
         .filter(|id| *id != HOME)
         .cloned()
         .collect();
-    ids.sort_by_key(|id| (store.get(id).map_or(0, |e| e.order), id.clone()));
+    ids.sort_by_cached_key(|id| {
+        let entry = store.get(id);
+        (
+            group_rank(entry.and_then(|e| group_of(&e.meta)), groups),
+            entry.map_or(0, |e| e.order),
+            id.clone(),
+        )
+    });
 
     let row = |id: &str,
                label: String,
@@ -811,6 +825,33 @@ pub(crate) fn rows(store: &mut Store, live: Option<&Live>, last: &Last) -> Vec<R
     out
 }
 
+/// The space `meta` key that puts a space in a sidebar group, such as a
+/// remote machine's (`groups/<id>.json`).
+pub(crate) const GROUP_META: &str = "group";
+
+/// The group a space's `meta` puts it in, or `None` for this computer's.
+pub(crate) fn group_of(meta: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
+    meta.get(GROUP_META)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+}
+
+/// Where a group comes among the spaces, so each group's spaces sit together
+/// and every list of them (the sidebar, `space next`, `space go --nth`)
+/// agrees: this computer's first, then the groups companions report, in
+/// their order (`groups`, as `list_live_groups` sorts them), then groups no
+/// companion reports, by id.
+pub(crate) fn group_rank(group: Option<&str>, groups: &[GroupReport]) -> (u8, usize, String) {
+    match group {
+        None => (0, 0, String::new()),
+        Some(id) => match groups.iter().position(|g| g.id == id) {
+            Some(at) => (1, at, String::new()),
+            None => (2, 0, id.to_string()),
+        },
+    }
+}
+
 /// Reads the spaces and saves what changed about them. A failure to save is
 /// only a warning: the list itself is right.
 pub(crate) fn load_rows(hypr: Option<&Hypr>) -> Result<(Vec<Row>, Option<Seen>)> {
@@ -837,7 +878,13 @@ pub(crate) fn lock_rows(hypr: Option<&Hypr>) -> Result<(Store, Vec<Row>, Option<
             continue;
         }
         let last = Last::load(&state_dir)?;
-        let rows = rows(&mut store, live.as_ref().map(|(_, live)| live), &last);
+        let groups = space_session::list_live_groups(&paths::groups_dir(), false);
+        let rows = rows(
+            &mut store,
+            live.as_ref().map(|(_, live)| live),
+            &last,
+            &groups,
+        );
         if let Err(e) = store.save() {
             eprintln!("space: warning: {e:#}");
         }
@@ -1074,6 +1121,41 @@ mod tests {
         assert_eq!(label, "remote-api");
         assert_eq!(folder, Some(Folder::here(notes_s)));
         assert_eq!(remote_entry.folder, Some(Folder::here(notes_s)));
+    }
+
+    #[test]
+    fn keeps_each_groups_spaces_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(dir.path()).unwrap();
+        let spaces = [
+            ("s1", 10, None),
+            ("s2", 20, Some("hal-1")),
+            ("s3", 30, None),
+            ("s4", 40, Some("old-box")),
+            ("s5", 50, Some("vps")),
+            ("s6", 60, Some("hal-1")),
+        ];
+        for (id, order, group) in spaces {
+            let entry = store.entry(id);
+            entry.order = order;
+            entry.name = Some(id.to_string());
+            if let Some(group) = group {
+                entry
+                    .meta
+                    .insert(GROUP_META.into(), serde_json::json!(group));
+            }
+        }
+        // As `list_live_groups` sorts them; old-box isn't reported.
+        let groups = [GroupReport::new("vps"), GroupReport::new("hal-1")];
+        let last = Last::load(dir.path()).unwrap();
+        let rows = rows(&mut store, None, &last, &groups);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["home", "s1", "s3", "s5", "s2", "s6", "s4"]);
+
+        // With no group reported, groups still keep together, by id.
+        let rows = super::rows(&mut store, None, &last, &[]);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["home", "s1", "s3", "s2", "s6", "s4", "s5"]);
     }
 
     fn row(id: &str, label: &str) -> Row {

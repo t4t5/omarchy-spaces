@@ -1,7 +1,7 @@
 //! Space-level commands: `new`, `go`, `next`/`prev`, `rename`, `icon`,
 //! `reorder`, `close`, and `ls`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -460,7 +460,8 @@ pub fn meta_rm(space: Option<String>, key: String) -> Result<()> {
 
 /// `space reorder <space> <position>`: moves a space to `position` in the
 /// sidebar, counting from 1 below `home`, which stays first. Past the end
-/// puts it last.
+/// puts it last. A space stays among its group's (`meta.group`): moved past
+/// them, it stops at their end.
 pub fn reorder(target: String, position: usize) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let (mut store, rows, _) = live::lock_rows(Some(&hypr))?;
@@ -471,15 +472,30 @@ pub fn reorder(target: String, position: usize) -> Result<()> {
     if position == 0 {
         bail!("positions start at 1, the first space below home");
     }
-    let order: Vec<String> = rows
-        .into_iter()
-        .map(|r| r.id)
-        .filter(|r| r != HOME)
-        .collect();
+    let rows: Vec<Row> = rows.into_iter().filter(|r| r.id != HOME).collect();
+    let order: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let order = moved(order, id, position - 1);
+    let groups = space_session::list_live_groups(&paths::groups_dir(), false);
+    let group_of: HashMap<&str, &str> = rows
+        .iter()
+        .filter_map(|r| Some((r.id.as_str(), live::group_of(&r.meta)?)))
+        .collect();
+    let order = keep_groups(order, &group_of, &groups);
     restamp(&mut store, &order);
     store.save()?;
     Ok(())
+}
+
+/// `order` with each group's spaces back together, in the order groups come
+/// in (`live::group_rank`), keeping their order within it.
+fn keep_groups(
+    mut order: Vec<String>,
+    group_of: &HashMap<&str, &str>,
+    groups: &[space_session::GroupReport],
+) -> Vec<String> {
+    // Stable, so the move stands within the space's group.
+    order.sort_by_cached_key(|id| live::group_rank(group_of.get(id.as_str()).copied(), groups));
+    order
 }
 
 /// Puts the spaces in `order`, handing out the places they have again, made
@@ -689,5 +705,35 @@ mod tests {
         let place = |id| store.get(id).unwrap().order;
         assert!(place("s3") < place("s1") && place("s1") < place("s2"));
         assert!(place("s2") <= 30, "{}", place("s2"));
+    }
+
+    #[test]
+    fn keeps_a_moved_space_among_its_group() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let groups = [space_session::GroupReport::new("hal-1")];
+        let group_of = HashMap::from([("r1", "hal-1"), ("r2", "hal-1")]);
+        // This computer's a and b, then hal-1's r1 and r2.
+        let order = ids(&["a", "b", "r1", "r2"]);
+
+        // Moved past hal-1's spaces, a stops at the end of this computer's.
+        let past = moved(order.clone(), "a".to_string(), 9);
+        assert_eq!(
+            keep_groups(past, &group_of, &groups),
+            ids(&["b", "a", "r1", "r2"])
+        );
+
+        // Moved to the top, r2 stops at the start of hal-1's.
+        let top = moved(order.clone(), "r2".to_string(), 0);
+        assert_eq!(
+            keep_groups(top, &group_of, &groups),
+            ids(&["a", "b", "r2", "r1"])
+        );
+
+        // Within its group, a move stands.
+        let within = moved(order, "b".to_string(), 0);
+        assert_eq!(
+            keep_groups(within, &group_of, &groups),
+            ids(&["b", "a", "r1", "r2"])
+        );
     }
 }

@@ -670,3 +670,35 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
   const encoded = formatCollapsedGroups(["", "hal-1"])
   assert.deepEqual(parseCollapsedGroups(encoded), ["", "hal-1"])
 })
+
+test("sidebar groups follow the spaces' order rather than reordering them", () => {
+  const row = (id, group, active) => ({ id, label: id, active: !!active, meta: group ? { group } : {} })
+  const groups = [
+    { id: "vps", label: "VPS", online: true, newCommand: ["space-rex", "new", "vps"] },
+    { id: "hal-1", label: "HAL-1", online: true, newCommand: ["space-rex", "new", "hal-1"] },
+  ]
+
+  // As Spaces lists them: this computer's, then hal-1's (vps has none yet).
+  const rows = [row("home"), row("a"), row("r1", "hal-1"), row("r2", "hal-1", true)]
+  const items = sidebarItems(rows, groups, [], "")
+  assert.deepEqual(items.map((x) => x.key), [
+    "group:local", "space:home", "space:a",
+    "group:vps", "empty:vps",
+    "group:hal-1", "space:r1", "space:r2",
+  ])
+  // The spaces shown are exactly the spaces' own order, which keys follow.
+  assert.deepEqual(sidebarSpaces(items).map((r) => r.id), rows.map((r) => r.id))
+
+  // Should a list ever not keep a group together, the sidebar still shows it
+  // in its order, with a header each time the group changes.
+  const split = sidebarItems([row("home"), row("r1", "hal-1"), row("a")], [groups[1]], [], "")
+  assert.deepEqual(split.map((x) => x.key), [
+    "group:local", "space:home", "group:hal-1", "space:r1", "group:local#1", "space:a",
+  ])
+  assert.deepEqual(sidebarSpaces(split).map((r) => r.id), ["home", "r1", "a"])
+
+  // A folded group still shows the space you're in.
+  const folded = sidebarItems(rows, groups, ["hal-1"], "")
+  assert.deepEqual(folded.slice(-2).map((x) => x.key), ["group:hal-1", "space:r2"])
+  assert.equal(folded[folded.length - 2].count, 2)
+})
