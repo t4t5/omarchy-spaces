@@ -1142,8 +1142,8 @@ function groupSection(id, reported) {
 // - When ungrouped: plain space items.
 // - When grouped: a `{ kind: "group" }` header wherever the group changes,
 //   `{ kind: "space" }` rows, and `{ kind: "empty" }` rows for open groups
-//   with no spaces yet that have a `newCommand`. A folded group still shows
-//   the space you're in, so a key that took you there shows where you are.
+//   with no spaces yet that have a `newCommand`. A folded group shows none
+//   of its spaces, not even the one you're in.
 export function sidebarItems(rows, groups, collapsedIds, filterText) {
   const list = Array.isArray(rows) ? rows : []
   const query = String(filterText || "").trim()
@@ -1207,8 +1207,7 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
       collapsed: isCollapsed,
       count: mine.length,
     })
-    const shown = isCollapsed ? mine.filter((row) => row.active) : mine
-    for (const row of shown) {
+    for (const row of isCollapsed ? [] : mine) {
       out.push({ kind: "space", key: "space:" + row.id, group: section.id, row })
     }
     if (!isCollapsed && mine.length === 0 && section.newCommand.length > 0 && section.online !== false) {

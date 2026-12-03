@@ -697,8 +697,8 @@ test("sidebar groups follow the spaces' order rather than reordering them", () =
   ])
   assert.deepEqual(sidebarSpaces(split).map((r) => r.id), ["home", "r1", "a"])
 
-  // A folded group still shows the space you're in.
+  // A folded group hides all its spaces, even the one you're in.
   const folded = sidebarItems(rows, groups, ["hal-1"], "")
-  assert.deepEqual(folded.slice(-2).map((x) => x.key), ["group:hal-1", "space:r2"])
-  assert.equal(folded[folded.length - 2].count, 2)
+  assert.deepEqual(folded.slice(-1).map((x) => x.key), ["group:hal-1"])
+  assert.equal(folded[folded.length - 1].count, 2)
 })
