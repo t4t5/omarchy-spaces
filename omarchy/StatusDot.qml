@@ -28,22 +28,27 @@ Rectangle {
   }
   opacity: root.status === "working" ? root.breath : 1
 
-  // The breath, from 1 down to 0.25 and back every 1.8s, in 27 steps of a
-  // timer rather than an animation. An animation repaints the bar on every
-  // frame for as long as an agent works, which costs several times the CPU
-  // and slows other windows on weaker graphics; 15 steps a second still
-  // looks smooth on a dot this small.
+  // The breath, from 1 down to 0.25 and back every 1.8s, in 18 steps of a
+  // timer rather than an animation. Every change repaints the whole bar:
+  // animated on every frame, the breath cost about 15% of a core for as long
+  // as an agent worked; 10 steps a second costs a fraction of that.
+  //
+  // The step comes from the clock, not from when the dot started, so every
+  // dot breathes in step, and one remade with its row (the sidebar's are, on
+  // each state line) carries on rather than starting again from the top.
   property real breath: 1
-  property int step: 0
-  readonly property int steps: 27
+  readonly property int period: 1800
+  readonly property int steps: 18
   Timer {
-    interval: 1800 / root.steps
+    id: stepper
+    interval: root.period / root.steps
     repeat: true
+    triggeredOnStart: true
     running: root.visible && root.status === "working"
-    onRunningChanged: if (!running) { root.step = 0; root.breath = 1 }
+    onRunningChanged: if (!running) root.breath = 1
     onTriggered: {
-      root.step = (root.step + 1) % root.steps
-      root.breath = 0.625 + 0.375 * Math.cos(root.step / root.steps * 2 * Math.PI)
+      var step = Math.round(Date.now() / stepper.interval) % root.steps
+      root.breath = 0.625 + 0.375 * Math.cos(step / root.steps * 2 * Math.PI)
     }
   }
 }
