@@ -37,6 +37,7 @@ FloatingWindow {
     }
     return providers[0]
   }
+  readonly property string providerLabel: provider ? provider.label : ""
   readonly property var hostSpec: provider ? provider.hosts : null
   readonly property bool hasDiscover: !!hostSpec && hostSpec.discover.length > 0
   readonly property var groups: controller ? (controller.now.groups || []) : []
@@ -277,26 +278,12 @@ FloatingWindow {
         }
       }
 
-      Text {
-        width: parent.width
-        wrapMode: Text.Wrap
-        textFormat: Text.PlainText
-        text: root.hostSpec && root.hostSpec.description
-          ? root.hostSpec.description
-          : "Add another host through " + (root.provider ? root.provider.label : "your session provider") + "."
-        color: root.foreground
-        opacity: 0.7
-        font.family: Style.font.family
-        font.pixelSize: Style.font.body
-        lineHeight: 1.2
-      }
-
       Item { visible: root.hasDiscover; width: 1; height: Style.spacing.xs }
 
       Text {
         visible: root.hasDiscover
         textFormat: Text.PlainText
-        text: root.hostSpec && root.hostSpec.sourceLabel ? root.hostSpec.sourceLabel : "Available hosts"
+        text: "Found by " + root.providerLabel
         color: root.foreground
         opacity: 0.5
         font.family: Style.font.family
@@ -308,7 +295,7 @@ FloatingWindow {
         width: parent.width
         wrapMode: Text.Wrap
         textFormat: Text.PlainText
-        text: root.hostSpec && root.hostSpec.emptyLabel ? root.hostSpec.emptyLabel : "No hosts found."
+        text: root.providerLabel + " found no hosts."
         color: root.foreground
         opacity: 0.7
         font.family: Style.font.family
@@ -371,7 +358,7 @@ FloatingWindow {
 
       Text {
         textFormat: Text.PlainText
-        text: root.hostSpec && root.hostSpec.inputLabel ? root.hostSpec.inputLabel : "Or enter a host"
+        text: root.hasDiscover ? "Or type a host" : "Type a host"
         color: root.foreground
         opacity: 0.5
         font.family: Style.font.family
@@ -388,7 +375,7 @@ FloatingWindow {
           anchors.right: typedAdd.left
           anchors.rightMargin: Style.spacing.controlGap
           anchors.verticalCenter: parent.verticalCenter
-          placeholderText: root.hostSpec && root.hostSpec.placeholder ? root.hostSpec.placeholder : "host"
+          placeholderText: "host"
           foreground: root.foreground
           font.family: Style.font.family
           font.pixelSize: Style.font.body

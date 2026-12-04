@@ -626,11 +626,6 @@ mod tests {
                 "host".into(),
                 "discover".into(),
             ]),
-            source_label: Some("From your ssh config".into()),
-            empty_label: None,
-            input_label: None,
-            placeholder: Some("user@host".into()),
-            description: None,
         });
         live.pid = Some(pid);
         live.started = process_started(pid);

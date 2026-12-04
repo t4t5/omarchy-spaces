@@ -77,10 +77,10 @@ systemctl --user daemon-reload
 
 ## Remote hosts
 
-You can connect to Rex servers running on other computers over SSH (`ssh://`) and have them show up as collapsible host groups in the Spaces sidebar.
+You can connect to Rex servers running on other computers over SSH (`ssh://`) and have them show up as collapsible host groups in the Spaces sidebar. A VPS, a Mac mini, a box at home: what runs there keeps going while your laptop sleeps.
 
 1. Make sure passwordless SSH works to the remote host (e.g. `ssh hal-1`) and that `rex` is installed and running there (`rex server install`).
-2. Expand the sidebar and click the globe at the right of its search, then **Add** a host from your ssh config or type how ssh reaches it. If ssh needs something from you first, such as a password or accepting a new host key, the dialog says what to run in a terminal. Or add it from the command line:
+2. Expand the sidebar and click the globe at the right of its search, then **Add** one of the hosts Rex found in your `~/.ssh/config`, or type how ssh reaches it (such as `user@host`). If ssh needs something from you first, such as a password or accepting a new host key, the dialog says what to run in a terminal. Or add it from the command line:
 
 ```sh
 space rex host add hal-1

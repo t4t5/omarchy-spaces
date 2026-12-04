@@ -736,7 +736,7 @@ test("adds hosts through the providers that offer it", () => {
       hosts: {
         add: ["/bin/space-rex", "host", "add", "--check"],
         discover: ["/bin/space-rex", "host", "discover"],
-        source_label: "From your ssh config",
+        // Unknown fields, such as interface text, are left out.
         placeholder: "user@host",
       },
     },
@@ -748,11 +748,6 @@ test("adds hosts through the providers that offer it", () => {
     hosts: {
       add: ["/bin/space-rex", "host", "add", "--check"],
       discover: ["/bin/space-rex", "host", "discover"],
-      sourceLabel: "From your ssh config",
-      emptyLabel: "",
-      inputLabel: "",
-      placeholder: "user@host",
-      description: "",
     },
   }])
   assert.deepEqual(hostProviders(state).map((p) => p.id), ["rex"])

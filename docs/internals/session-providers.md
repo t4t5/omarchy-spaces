@@ -130,19 +130,14 @@ A provider that can discover and add hosts offers it while it runs, so the sideb
   "label": "Rex",
   "hosts": {
     "add": ["/usr/bin/space-rex", "host", "add", "--check"],
-    "discover": ["/usr/bin/space-rex", "host", "discover"],
-    "source_label": "From your ssh config",
-    "empty_label": "~/.ssh/config names no hosts yet.",
-    "input_label": "Or type how ssh reaches it",
-    "placeholder": "user@host",
-    "description": "A VPS, a Mac mini, a box at home: Rex reaches it over ssh, and what runs there keeps going while your laptop sleeps."
+    "discover": ["/usr/bin/space-rex", "host", "discover"]
   },
   "pid": 12345,
   "started": "987654"
 }
 ```
 
-While any running provider offers `hosts.add`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a host** dialog (with a provider selector when more than one provider offers it). If the provider sets `hosts.discover`, the dialog runs it and expects a JSON array of `{ "name", "target", "detail" }` entries, `name` being the name adding it will give it (providers that connect over SSH can use `space_session::ssh_hosts::discover_ssh_hosts()`). Adding a discovered or typed host runs `hosts.add` with only its target appended, such as `/usr/bin/space-rex host add --check vps`: the provider picks the name, and Spaces doesn't parse the target. Names are the provider's own, without its id: the host's sidebar group is `<provider>.<name>`, such as `rex.vps`.
+While any running provider offers `hosts.add`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a host** dialog (with a provider selector when more than one provider offers it). If the provider sets `hosts.discover`, the dialog runs it and expects a JSON array of `{ "name", "target", "detail" }` entries, `name` being the name adding it will give it (providers that connect over SSH can use `space_session::ssh_hosts::discover_ssh_hosts()`). Adding a discovered or typed host runs `hosts.add` with only its target appended, such as `/usr/bin/space-rex host add --check vps`: the provider picks the name, and Spaces doesn't parse the target. The dialog's own text comes from Spaces, naming the provider by its `label`, so a provider explains what a host is to it in its own docs. Names are the provider's own, without its id: the host's sidebar group is `<provider>.<name>`, such as `rex.vps`.
 
 The `hosts.add` command runs without a terminal, so it must not prompt. It exits `0` once the host is added, printing the name it's under as the last line of stdout, and the dialog shows it as added until that name's group goes; a discovered host shows as added too whenever the provider has a sidebar group of its `name`. Otherwise it prints why on the last line of stderr (an error prefixed `<program>: ` loses the prefix) and exits non-zero, and the dialog shows that line under the host. Say what to do in a terminal instead, with the command in backticks: the dialog offers a Copy button for the first one, as in ``Couldn't add vps here: ssh needs you to answer something (a password or a new host key). Run `ssh vps` in a terminal, then add it again.``
 

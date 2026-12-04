@@ -86,11 +86,6 @@ function parseProviders(list) {
       hosts: {
         add: p.hosts.add.map(String).filter(Boolean),
         discover: Array.isArray(p.hosts.discover) ? p.hosts.discover.map(String).filter(Boolean) : [],
-        sourceLabel: typeof p.hosts.source_label === "string" ? p.hosts.source_label : "",
-        emptyLabel: typeof p.hosts.empty_label === "string" ? p.hosts.empty_label : "",
-        inputLabel: typeof p.hosts.input_label === "string" ? p.hosts.input_label : "",
-        placeholder: typeof p.hosts.placeholder === "string" ? p.hosts.placeholder : "",
-        description: typeof p.hosts.description === "string" ? p.hosts.description : "",
       },
     }))
     .filter((p) => p.hosts.add.length > 0)

@@ -1427,14 +1427,6 @@ fn publish_provider(pid: u32, started: Option<&str>) {
     report.hosts = Some(ProviderHosts {
         add: vec![exe.clone(), "host".into(), "add".into(), "--check".into()],
         discover: Some(vec![exe, "host".into(), "discover".into()]),
-        source_label: Some("From your ssh config".into()),
-        empty_label: Some("~/.ssh/config names no hosts yet.".into()),
-        input_label: Some("Or type how ssh reaches it".into()),
-        placeholder: Some("user@host".into()),
-        description: Some(
-            "A VPS, a Mac mini, a box at home: Rex reaches it over ssh, and what runs there keeps going while your laptop sleeps."
-                .into(),
-        ),
     });
     report.pid = Some(pid);
     report.started = started.map(String::from);

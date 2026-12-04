@@ -184,21 +184,6 @@ pub struct ProviderHosts {
     /// [`DiscoveredHost`] objects (`[{ name, target, detail }]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discover: Option<Vec<String>>,
-    /// Optional heading above discovered hosts (e.g. "From your ssh config").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_label: Option<String>,
-    /// Optional empty-list copy when `discover` returns no hosts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub empty_label: Option<String>,
-    /// Optional heading above the manual target input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_label: Option<String>,
-    /// Optional placeholder for the manual target input (e.g. "user@host").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub placeholder: Option<String>,
-    /// Optional intro description shown at the top of the dialog.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
 }
 
 /// One candidate host printed as JSON by a provider's `hosts.discover` command.
