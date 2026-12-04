@@ -264,7 +264,10 @@ Item {
   // sidebar's foot, is open, and the providers that offer adding hosts,
   // without which there's no dialog.
   property bool addHostOpen: false
-  readonly property var hostProviders: Spaces.hostProviders(root.now)
+  // Off until remote hosts are released: with no providers there's neither
+  // the button nor the dialog.
+  readonly property bool addHostEnabled: false
+  readonly property var hostProviders: root.addHostEnabled ? Spaces.hostProviders(root.now) : []
 
   function openAddHost() {
     root.closeMenu()
