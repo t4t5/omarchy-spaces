@@ -3,7 +3,12 @@ import qs.Commons as Commons
 
 // A dot saying what an agent is doing: waiting for you, in the theme's red;
 // done while you were elsewhere, in its green; working, in its yellow (or
-// `workingColor` when the theme has none), breathing. Nothing when it's idle.
+// `workingColor` when the theme has none). Nothing when it's idle.
+//
+// The working dot stays lit rather than breathing. An animation with no end
+// repaints the bar on every frame for as long as any agent works, which costs
+// a good part of a core in the shell and keeps the compositor busy enough to
+// drop the frame rate of other windows.
 Rectangle {
   id: root
 
@@ -25,14 +30,5 @@ Rectangle {
     if (root.status === "waiting") return colors.waiting || Commons.Color.urgent
     if (root.status === "done") return colors.done || Commons.Color.accent
     return colors.working || root.workingColor
-  }
-  opacity: root.status === "working" ? root.breath : 1
-
-  property real breath: 1
-  SequentialAnimation on breath {
-    running: root.visible && root.status === "working"
-    loops: Animation.Infinite
-    NumberAnimation { to: 0.25; duration: 900; easing.type: Easing.InOutSine }
-    NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
   }
 }
