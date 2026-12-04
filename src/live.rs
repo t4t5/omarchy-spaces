@@ -1129,11 +1129,11 @@ mod tests {
         let mut store = Store::load(dir.path()).unwrap();
         let spaces = [
             ("s1", 10, None),
-            ("s2", 20, Some("hal-1")),
+            ("s2", 20, Some("rex.hal-1")),
             ("s3", 30, None),
-            ("s4", 40, Some("old-box")),
-            ("s5", 50, Some("vps")),
-            ("s6", 60, Some("hal-1")),
+            ("s4", 40, Some("rex.old-box")),
+            ("s5", 50, Some("rex.vps")),
+            ("s6", 60, Some("rex.hal-1")),
         ];
         for (id, order, group) in spaces {
             let entry = store.entry(id);
@@ -1146,7 +1146,10 @@ mod tests {
             }
         }
         // As `list_live_groups` sorts them; old-box isn't reported.
-        let groups = [GroupReport::new("vps"), GroupReport::new("hal-1")];
+        let groups = [
+            GroupReport::new("rex", "vps"),
+            GroupReport::new("rex", "hal-1"),
+        ];
         let last = Last::load(dir.path()).unwrap();
         let rows = rows(&mut store, None, &last, &groups);
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();

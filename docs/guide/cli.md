@@ -29,7 +29,7 @@ Given no `-- <cmd...>` and not `--silent`, `space new` runs the `[new_space]` co
 
 Spaces keeps the spaces in one order, which the sidebar shows, `space ls` lists, and `space next`, `space prev`, `space go --nth` and `next`/`prev` in `space tab send` and `space window send` follow. `home` comes first, then the spaces in the places `space reorder` gives them, new ones last.
 
-A space whose `meta` has a `group` (`space meta set group hal-1`) is kept with its group's spaces: this computer's come first, then each group a session provider reports (see [Sidebar groups](../internals/session-providers.md#sidebar-groups-groupsidjson-and-metagroup)), then any other groups, by name. `space reorder` moves a space only among its group's: past them, it stops at their end. A sidebar can fold a group, but the keys still go to its spaces.
+A space whose `meta` has a `group` (`space meta set group rex.hal-1`) is kept with its group's spaces: this computer's come first, then each group a session provider reports (see [Sidebar groups](../internals/session-providers.md#sidebar-groups-groupsidjson-and-metagroup)), then any other groups, by name. `space reorder` moves a space only among its group's: past them, it stops at their end. A sidebar can fold a group, but the keys still go to its spaces.
 
 To order the spaces some other way, such as by name, run `space reorder` from a script over `space ls --json`.
 

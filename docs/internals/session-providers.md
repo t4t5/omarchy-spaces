@@ -99,7 +99,7 @@ Providers that manage remote machines or separate clusters of spaces can group t
 ```json
 {
   "version": 1,
-  "id": "hal-1",
+  "id": "rex.hal-1",
   "label": "HAL-1",
   "icon": "󰒋",
   "online": true,
@@ -112,6 +112,8 @@ Providers that manage remote machines or separate clusters of spaces can group t
   "started": "987654"
 }
 ```
+
+A group's id is its provider's id, a dot and the group's name within that provider, such as `rex.hal-1` (`space_session::group_id`, or `GroupReport::new("rex", "hal-1")`). The provider's id is the one it writes `providers/<id>.json` under: ASCII letters and digits, then `-` and `_` too, so the id splits at its first dot. Each provider owns its own groups, so two providers reaching the same machine show two groups rather than writing over each other's file, and one stopping never takes away the other's. Spaces doesn't read group files whose id has no provider, and a header's label defaults to the name (`hal-1`).
 
 When any group file exists (or any space has `meta.group`), the sidebar groups ungrouped spaces under **This computer** and each group under a collapsible header with its icon, online/offline indicator, `+` action (`new_command`), and a right-click menu of the group's `actions` (each a `label`, a `command` Spaces runs when it's picked, and an optional `icon`). If `pid` and `started` are set, `space watch` automatically prunes the group file if the provider exits.
 
@@ -140,9 +142,9 @@ A provider that can discover and add hosts offers it while it runs, so the sideb
 }
 ```
 
-While any running provider offers `hosts.add`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a host** dialog (with a provider selector when more than one provider offers it). If the provider sets `hosts.discover`, the dialog runs it and expects a JSON array of `{ "name", "target", "detail" }` entries, `name` being the name adding it will give it (providers that connect over SSH can use `space_session::ssh_hosts::discover_ssh_hosts()`). Adding a discovered or typed host runs `hosts.add` with only its target appended, such as `/usr/bin/space-rex host add --check vps`: the provider picks the name, and Spaces doesn't parse the target.
+While any running provider offers `hosts.add`, the expanded sidebar shows a globe at the right of its search row, which opens an **Add a host** dialog (with a provider selector when more than one provider offers it). If the provider sets `hosts.discover`, the dialog runs it and expects a JSON array of `{ "name", "target", "detail" }` entries, `name` being the name adding it will give it (providers that connect over SSH can use `space_session::ssh_hosts::discover_ssh_hosts()`). Adding a discovered or typed host runs `hosts.add` with only its target appended, such as `/usr/bin/space-rex host add --check vps`: the provider picks the name, and Spaces doesn't parse the target. Names are the provider's own, without its id: the host's sidebar group is `<provider>.<name>`, such as `rex.vps`.
 
-The `hosts.add` command runs without a terminal, so it must not prompt. It exits `0` once the host is added, printing the name it's under (its sidebar group's id) as the last line of stdout, and the dialog shows it as added until that group goes; a discovered host shows as added too whenever a sidebar group with its `name` exists. Otherwise it prints why on the last line of stderr (an error prefixed `<program>: ` loses the prefix) and exits non-zero, and the dialog shows that line under the host. Say what to do in a terminal instead, with the command in backticks: the dialog offers a Copy button for the first one, as in ``Couldn't add vps here: ssh needs you to answer something (a password or a new host key). Run `ssh vps` in a terminal, then add it again.``
+The `hosts.add` command runs without a terminal, so it must not prompt. It exits `0` once the host is added, printing the name it's under as the last line of stdout, and the dialog shows it as added until that name's group goes; a discovered host shows as added too whenever the provider has a sidebar group of its `name`. Otherwise it prints why on the last line of stderr (an error prefixed `<program>: ` loses the prefix) and exits non-zero, and the dialog shows that line under the host. Say what to do in a terminal instead, with the command in backticks: the dialog offers a Copy button for the first one, as in ``Couldn't add vps here: ssh needs you to answer something (a password or a new host key). Run `ssh vps` in a terminal, then add it again.``
 
 The dialog is a floating window rather than a layer over the windows, so whatever the provider brings up meanwhile, such as a password manager asking to approve a key, opens on top of it. With `pid` and `started` set, `space watch` stops offering what a provider offered once it exits, and prunes its file.
 

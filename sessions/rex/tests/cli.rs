@@ -1343,7 +1343,7 @@ esac
         .unwrap();
 
     // Wait for the group file to report `online: true` and adoption to run.
-    let group_file = dir.path().join("omarchy-spaces/groups/hal-1.json");
+    let group_file = dir.path().join("omarchy-spaces/groups/rex.hal-1.json");
     let provider_file = dir.path().join("omarchy-spaces/providers/rex.json");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut saw_online = false;
@@ -1359,7 +1359,7 @@ esac
         if let Ok(log) = fs::read_to_string(&log_file)
             && log.contains("--server hal-1 attach block:rb1")
             && log.contains("meta set -s s1 rex.host hal-1")
-            && log.contains("meta set -s s1 group hal-1")
+            && log.contains("meta set -s s1 group rex.hal-1")
         {
             saw_adopted = true;
         }
@@ -1368,7 +1368,10 @@ esac
         }
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(saw_online, "expected groups/hal-1.json with online: true");
+    assert!(
+        saw_online,
+        "expected groups/rex.hal-1.json with online: true"
+    );
     assert!(provider_file.exists(), "expected providers/rex.json");
     assert!(
         saw_adopted,

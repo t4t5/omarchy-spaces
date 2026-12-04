@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use rex_client::Endpoint;
 use serde::{Deserialize, Deserializer, Serialize};
-use space_session::valid_group_id;
+use space_session::valid_group_name;
 
 /// Default Nerd Font server icon (`nf-md-server_outline`) for remote groups.
 pub const DEFAULT_REMOTE_ICON: &str = "\u{f048b}";
@@ -216,9 +216,10 @@ impl RexConfig {
     }
 }
 
-/// Validates a host name (used in `rex.toml`, `meta.group`, and token prefixes).
+/// Validates a host name (used in `rex.toml`, token prefixes, and, after
+/// `rex.`, `meta.group`).
 pub fn validate_host_name(name: &str) -> Result<()> {
-    if !valid_group_id(name) || name.eq_ignore_ascii_case("local") {
+    if !valid_group_name(name) || name.eq_ignore_ascii_case("local") {
         bail!(
             "invalid host name '{name}': use 1-64 ASCII letters, digits, '-', '_', or '.' (not 'local')"
         );
@@ -400,7 +401,6 @@ close_on_missing = false
         assert!(validate_host_name("hal-1").is_ok());
         assert!(validate_host_name("prod_01.ts").is_ok());
         assert!(validate_host_name("local").is_err());
-        assert!(validate_host_name("__local__").is_err());
         assert!(validate_host_name("a:b").is_err());
         assert!(validate_host_name("../x").is_err());
         assert!(validate_host_name("").is_err());

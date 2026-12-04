@@ -14,7 +14,8 @@ import "Spaces.mjs" as Spaces
 // `hosts.add` command (`providers/<id>.json`), with its target appended. The
 // provider names the host, and Spaces knows nothing of SSH or any specific
 // transport: a host shows as added once the command succeeds (printing the
-// name it's under) or a sidebar group of its name is there. The command can't
+// name it's under) or the provider's sidebar group of that name is there
+// (`<provider>.<name>`, Spaces.groupId). The command can't
 // prompt, so when it fails, its message says what to do in a terminal
 // instead, with a Copy button for the command it names.
 // It's a floating window rather than a layer above the windows, so whatever
@@ -42,9 +43,9 @@ FloatingWindow {
   property var hosts: []
   property bool hostsRead: false
   // What adding each host came to, by `<providerId>:<target>`: `{ state:
-  // "adding" | "failed" | "added", message, name, grouped }`, `name` being
-  // what the provider named it once added, and `grouped` whether its sidebar
-  // group has come since. Replaced whole, so bindings see a change.
+  // "adding" | "failed" | "added", message, group, grouped }`, `group` being
+  // the id of its sidebar group once added, from the name the provider gave
+  // it, and `grouped` whether that group has come since. Replaced whole, so bindings see a change.
   property var progress: ({})
   readonly property string typedTarget: field.text.trim()
 
@@ -90,8 +91,8 @@ FloatingWindow {
     var next = null
     for (var key in root.progress) {
       var entry = root.progress[key]
-      if (entry.state !== "added" || !entry.name || entry.grouped) continue
-      if (root.groups.some(function(g) { return g.id === entry.name })) {
+      if (entry.state !== "added" || !entry.group || entry.grouped) continue
+      if (root.hasGroup(entry.group)) {
         if (!next) next = Object.assign({}, root.progress)
         next[key] = Object.assign({}, entry, { grouped: true })
       }
@@ -129,17 +130,17 @@ FloatingWindow {
     if (root.controller) root.controller.closeAddHost()
   }
 
-  function hasGroup(name) {
-    return !!name && root.groups.some(function(g) { return g.id === name })
+  function hasGroup(id) {
+    return !!id && root.groups.some(function(g) { return g.id === id })
   }
 
   // Whether the host at `target` is added: adding it here succeeded (and its
-  // group, once it came, is still there), or a sidebar group has its `name`,
-  // when the provider said it in advance (a discovered host's).
+  // group, once it came, is still there), or the provider has a sidebar group
+  // of its `name`, when the provider said it in advance (a discovered host's).
   function isAdded(target, name) {
     var entry = root.entryFor(target)
-    if (entry && entry.state === "added") return entry.grouped ? root.hasGroup(entry.name) : true
-    return root.hasGroup(name)
+    if (entry && entry.state === "added") return entry.grouped ? root.hasGroup(entry.group) : true
+    return root.hasGroup(Spaces.groupId(root.provider ? root.provider.id : "", name))
   }
 
   function setProgress(key, value) {
@@ -157,8 +158,8 @@ FloatingWindow {
     var current = root.progress[key]
     if (current && current.state === "adding") return
     var command = root.hostSpec.add.concat([target])
-    root.setProgress(key, { state: "adding", message: "", name: "" })
-    adding.createObject(root, { progressKey: key, command: command })
+    root.setProgress(key, { state: "adding", message: "", group: "" })
+    adding.createObject(root, { progressKey: key, providerId: root.provider.id, command: command })
   }
 
   function addTyped() {
@@ -188,6 +189,7 @@ FloatingWindow {
     Process {
       id: proc
       property string progressKey: ""
+      property string providerId: ""
       property int code: -1
       property int streamsDone: 0
       running: true
@@ -203,10 +205,10 @@ FloatingWindow {
 
       function finish() {
         if (proc.code < 0 || proc.streamsDone < 2) return
-        var name = Spaces.addedName(said.text)
+        var group = Spaces.groupId(proc.providerId, Spaces.addedName(said.text))
         root.setProgress(proc.progressKey, proc.code === 0
-          ? { state: "added", message: "", name: name, grouped: root.hasGroup(name) }
-          : { state: "failed", message: Spaces.addFailure(why.text, proc.command), name: "" })
+          ? { state: "added", message: "", group: group, grouped: root.hasGroup(group) }
+          : { state: "failed", message: Spaces.addFailure(why.text, proc.command), group: "" })
         proc.destroy()
       }
     }

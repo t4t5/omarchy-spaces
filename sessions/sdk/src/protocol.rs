@@ -87,14 +87,17 @@ pub struct WindowReport {
 
 /// Ephemeral sidebar group definition written atomically by a provider under
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/groups/<id>.json`. Spaces whose `meta.group`
-/// matches `id` are grouped under it in the sidebar.
+/// matches `id` are grouped under it in the sidebar. The id starts with its
+/// provider's (`rex.hal-1`, see [`crate::group_id`]), so providers never
+/// share a group.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupReport {
     #[serde(default = "default_group_report_version")]
     pub version: u32,
-    /// Stable group identifier (matched against `space.meta["group"]`).
+    /// Stable group identifier, `<provider>.<name>` (matched against
+    /// `space.meta["group"]`).
     pub id: String,
-    /// Display name shown in the group header (defaults to `id`).
+    /// Display name shown in the group header (defaults to the name in `id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Optional Nerd Font glyph or icon for the group header.
@@ -139,10 +142,12 @@ fn is_zero_i32(value: &i32) -> bool {
 }
 
 impl GroupReport {
-    pub fn new(id: impl Into<String>) -> Self {
+    /// Provider `provider`'s group `name`, with the id
+    /// [`group_id`](crate::group_id) gives it.
+    pub fn new(provider: &str, name: &str) -> Self {
         Self {
             version: GROUP_REPORT_VERSION,
-            id: id.into(),
+            id: crate::group_id(provider, name),
             label: None,
             icon: None,
             online: None,
@@ -155,11 +160,12 @@ impl GroupReport {
         }
     }
 
+    /// Its label, else the name in its id (`hal-1` in `rex.hal-1`).
     pub fn display_label(&self) -> &str {
         self.label
             .as_deref()
             .filter(|l| !l.trim().is_empty())
-            .unwrap_or(&self.id)
+            .unwrap_or_else(|| self.id.split_once('.').map_or(&self.id, |(_, name)| name))
     }
 }
 
@@ -169,9 +175,10 @@ impl GroupReport {
 pub struct ProviderHosts {
     /// Command that adds a host, run with the `<target>` (a discovered host's,
     /// or what was typed) appended. The provider picks the host's name. It
-    /// must not prompt: it exits 0 once the host is added, printing the name
-    /// (its sidebar group's id) as its last line of stdout, or prints why not
-    /// as its last line of stderr and exits non-zero.
+    /// must not prompt: it exits 0 once the host is added, printing its name
+    /// (its sidebar group's id is `<provider>.<name>`) as its last line of
+    /// stdout, or prints why not as its last line of stderr and exits
+    /// non-zero.
     pub add: Vec<String>,
     /// Optional command that prints discoverable hosts as a JSON array of
     /// [`DiscoveredHost`] objects (`[{ name, target, detail }]`).
@@ -197,7 +204,8 @@ pub struct ProviderHosts {
 /// One candidate host printed as JSON by a provider's `hosts.discover` command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiscoveredHost {
-    /// The name `add` gives the host, which is its sidebar group's id.
+    /// The name `add` gives the host: its sidebar group's id is
+    /// `<provider>.<name>`.
     pub name: String,
     /// Value passed to `hosts.add` as the target argument.
     pub target: String,

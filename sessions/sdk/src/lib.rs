@@ -15,11 +15,12 @@ pub use protocol::{
     WindowReport, deserialize_restore,
 };
 pub use runtime::{
-    ReportGuard, build_interactive_argv, build_resume_interactive_argv, groups_dir, hyprland_alive,
-    is_known_shell_path, list_live_groups, list_live_providers, list_live_reports,
+    ReportGuard, build_interactive_argv, build_resume_interactive_argv, group_id, groups_dir,
+    hyprland_alive, is_known_shell_path, list_live_groups, list_live_providers, list_live_reports,
     parse_etc_shells, process_started, providers_dir, read_window_report, remove_group_report,
     remove_provider_report, should_close_on_hangup, shutting_down, user_shell, valid_group_id,
-    windows_dir, write_group_report, write_provider_report, write_window_report,
+    valid_group_name, valid_provider_id, windows_dir, write_group_report, write_provider_report,
+    write_window_report,
 };
 pub use spaces::{
     CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, SpaceEvent, SpaceInfo, SpaceList,

@@ -138,15 +138,40 @@ impl Drop for ReportGuard {
     }
 }
 
-/// Validates a group id for use as a file stem under `groups/`.
-pub fn valid_group_id(id: &str) -> bool {
+/// Whether `id` can name a session provider (`rex`): its
+/// `providers/<id>.json` and the prefix of its group ids. ASCII letters and
+/// digits, then `-` and `_` too, as `space <name>` finds `space-<name>`: no
+/// `.`, so a group id splits at its first.
+pub fn valid_provider_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 64
-        && !id.starts_with('.')
-        && id != "__local__"
+        && id.len() <= 32
         && id
             .bytes()
+            .enumerate()
+            .all(|(i, b)| b.is_ascii_alphanumeric() || (i > 0 && matches!(b, b'-' | b'_')))
+}
+
+/// Whether `name` can name a group among its provider's (`hal-1`,
+/// `nas.local`): the part of its id after the provider.
+pub fn valid_group_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The id of `provider`'s group `name`, `<provider>.<name>` (`rex.hal-1`), so
+/// two providers never share a group, nor its `groups/<id>.json`.
+pub fn group_id(provider: &str, name: &str) -> String {
+    format!("{provider}.{name}")
+}
+
+/// Whether `id` is a group id, `<provider>.<name>` (see [`group_id`]).
+pub fn valid_group_id(id: &str) -> bool {
+    id.split_once('.')
+        .is_some_and(|(provider, name)| valid_provider_id(provider) && valid_group_name(name))
 }
 
 /// Atomically writes a [`GroupReport`] JSON file under `dir` with mode `0600`.
@@ -160,7 +185,7 @@ pub fn write_group_report(dir: &Path, report: &GroupReport) -> Result<PathBuf> {
 /// Atomically writes a [`ProviderReport`] JSON file under `dir` with mode
 /// `0600`.
 pub fn write_provider_report(dir: &Path, report: &ProviderReport) -> Result<PathBuf> {
-    if !valid_group_id(&report.id) {
+    if !valid_provider_id(&report.id) {
         bail!("invalid provider id '{}'", report.id);
     }
     write_report_file(dir, &report.id, &serde_json::to_string(report)?)
@@ -200,15 +225,21 @@ pub fn remove_group_report(dir: &Path, id: &str) {
 /// Removes a [`ProviderReport`] file for `id` from `dir`, ignoring missing
 /// files.
 pub fn remove_provider_report(dir: &Path, id: &str) {
-    remove_group_report(dir, id)
+    if valid_provider_id(id) {
+        let _ = fs::remove_file(dir.join(format!("{id}.json")));
+    }
 }
 
 /// Reads live [`GroupReport`]s from `dir`, verifying any owning `pid`/`started`.
 /// When `prune` is `true`, files whose owning process has exited are removed.
 pub fn list_live_groups(dir: &Path, prune: bool) -> Vec<GroupReport> {
-    let mut out = list_live_files(dir, prune, GROUP_REPORT_VERSION, |r: &GroupReport| {
-        (r.id.as_str(), r.pid, r.started.as_deref())
-    });
+    let mut out = list_live_files(
+        dir,
+        prune,
+        GROUP_REPORT_VERSION,
+        valid_group_id,
+        |r: &GroupReport| (r.id.as_str(), r.pid, r.started.as_deref()),
+    );
     out.sort_by(|a, b| {
         a.order
             .cmp(&b.order)
@@ -226,9 +257,13 @@ pub fn list_live_groups(dir: &Path, prune: bool) -> Vec<GroupReport> {
 /// `pid`/`started`. When `prune` is `true`, files whose owning process has
 /// exited are removed.
 pub fn list_live_providers(dir: &Path, prune: bool) -> Vec<ProviderReport> {
-    let mut out = list_live_files(dir, prune, PROVIDER_REPORT_VERSION, |r: &ProviderReport| {
-        (r.id.as_str(), r.pid, r.started.as_deref())
-    });
+    let mut out = list_live_files(
+        dir,
+        prune,
+        PROVIDER_REPORT_VERSION,
+        valid_provider_id,
+        |r: &ProviderReport| (r.id.as_str(), r.pid, r.started.as_deref()),
+    );
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
@@ -240,6 +275,7 @@ fn list_live_files<T: serde::de::DeserializeOwned>(
     dir: &Path,
     prune: bool,
     max_version: u32,
+    valid_id: fn(&str) -> bool,
     owner: impl Fn(&T) -> (&str, Option<u32>, Option<&str>),
 ) -> Vec<T> {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -254,7 +290,7 @@ fn list_live_files<T: serde::de::DeserializeOwned>(
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !valid_group_id(stem) {
+        if !valid_id(stem) {
             continue;
         }
         let Ok(text) = fs::read_to_string(&path) else {
@@ -523,7 +559,9 @@ mod tests {
         let pid = std::process::id();
         let started = process_started(pid).unwrap();
 
-        let mut live = GroupReport::new("hal-1");
+        let mut live = GroupReport::new("rex", "hal-1");
+        assert_eq!(live.id, "rex.hal-1");
+        assert_eq!(live.display_label(), "hal-1");
         live.label = Some("HAL-1".into());
         live.online = Some(true);
         live.new_command = Some(vec![
@@ -549,7 +587,7 @@ mod tests {
             0o600
         );
 
-        let mut stale = GroupReport::new("dead-box");
+        let mut stale = GroupReport::new("rex", "dead-box");
         stale.pid = Some(u32::MAX);
         stale.started = Some("999".into());
         let stale_path = write_group_report(dir.path(), &stale).unwrap();
@@ -558,8 +596,14 @@ mod tests {
         assert_eq!(groups, vec![live]);
         assert!(!stale_path.exists());
 
-        assert!(write_group_report(dir.path(), &GroupReport::new("../bad")).is_err());
-        remove_group_report(dir.path(), "hal-1");
+        assert!(write_group_report(dir.path(), &GroupReport::new("rex", "../bad")).is_err());
+        // A group id without its provider's isn't read.
+        fs::write(
+            dir.path().join("hal-1.json"),
+            r#"{"version":1,"id":"hal-1"}"#,
+        )
+        .unwrap();
+        remove_group_report(dir.path(), "rex.hal-1");
         assert!(list_live_groups(dir.path(), false).is_empty());
     }
 
@@ -592,7 +636,8 @@ mod tests {
         live.started = process_started(pid);
         write_provider_report(dir.path(), &live).unwrap();
 
-        assert!(!valid_group_id("__local__"));
+        assert!(!valid_provider_id("__local__"));
+        assert!(!valid_provider_id("rex.x"));
 
         let mut stale = ProviderReport::new("gone");
         stale.pid = Some(u32::MAX);
@@ -608,6 +653,21 @@ mod tests {
         assert!(write_provider_report(dir.path(), &ProviderReport::new("a/b")).is_err());
         remove_provider_report(dir.path(), "rex");
         assert!(list_live_providers(dir.path(), false).is_empty());
+    }
+
+    #[test]
+    fn group_ids_start_with_their_provider() {
+        assert_eq!(group_id("rex", "nas.local"), "rex.nas.local");
+        assert!(valid_group_id("rex.hal-1"));
+        assert!(valid_group_id("rex.nas.local"));
+        assert!(valid_group_id("my-tool_2.box"));
+        assert!(!valid_group_id("hal-1"));
+        assert!(!valid_group_id("rex."));
+        assert!(!valid_group_id(".hal-1"));
+        assert!(!valid_group_id("-rex.hal-1"));
+        assert!(!valid_group_id("rex..hal-1"));
+        assert!(!valid_group_id("rex.a/b"));
+        assert!(!valid_group_id("__local__"));
     }
 
     #[test]

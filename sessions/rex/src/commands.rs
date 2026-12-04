@@ -146,7 +146,7 @@ pub fn shell(args: ShellArgs) -> Result<()> {
         let _ = spaces::set_meta(sid, REX_SESSION_META_KEY, &session_id);
         if let Some(ref host) = server.host {
             let _ = spaces::set_meta(sid, REX_HOST_META_KEY, host);
-            let _ = spaces::set_meta(sid, GROUP_META_KEY, host);
+            let _ = spaces::set_meta(sid, GROUP_META_KEY, &spaces::host_group(host));
         }
     }
 
@@ -194,7 +194,7 @@ pub fn new_space(server: ServerTarget, name: Option<&str>, silent: bool) -> Resu
     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &session_id);
     if let Some(ref host) = server.host {
         let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
-        let _ = spaces::set_meta(&created.id, GROUP_META_KEY, host);
+        let _ = spaces::set_meta(&created.id, GROUP_META_KEY, &spaces::host_group(host));
     }
     Ok(())
 }
@@ -583,7 +583,7 @@ pub fn host_rm(name: &str) -> Result<()> {
         bail!("no host named '{name}' in {}", path.display());
     }
     cfg.save_to(&path)?;
-    remove_group_report(&groups_dir(), name);
+    remove_group_report(&groups_dir(), &spaces::host_group(name));
     println!("Removed host '{name}'");
     Ok(())
 }
@@ -611,7 +611,7 @@ pub fn host_ls(json_output: bool) -> Result<()> {
         .hosts
         .iter()
         .map(|(name, hc)| {
-            let group = live.get(name);
+            let group = live.get(&spaces::host_group(name));
             ListedHost {
                 name: name.clone(),
                 label: hc.display_label(name).to_string(),

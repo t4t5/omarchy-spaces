@@ -713,8 +713,8 @@ mod tests {
     #[test]
     fn keeps_a_moved_space_among_its_group() {
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let groups = [space_session::GroupReport::new("hal-1")];
-        let group_of = HashMap::from([("r1", "hal-1"), ("r2", "hal-1")]);
+        let groups = [space_session::GroupReport::new("rex", "hal-1")];
+        let group_of = HashMap::from([("r1", "rex.hal-1"), ("r2", "rex.hal-1")]);
         // This computer's a and b, then hal-1's r1 and r2.
         let order = ids(&["a", "b", "r1", "r2"]);
 

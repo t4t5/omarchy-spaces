@@ -1255,9 +1255,10 @@ impl Reconciler {
                 space
                     .meta
                     .insert(REX_HOST_META_KEY.into(), serde_json::json!(host));
-                space
-                    .meta
-                    .insert(GROUP_META_KEY.into(), serde_json::json!(host));
+                space.meta.insert(
+                    GROUP_META_KEY.into(),
+                    serde_json::json!(spaces::host_group(host)),
+                );
             }
         }
     }
@@ -1421,7 +1422,7 @@ fn spawn_rex_watcher(
 /// Spaces stops offering it once the daemon exits.
 fn publish_provider(pid: u32, started: Option<&str>) {
     let exe = current_exe_string();
-    let mut report = ProviderReport::new("rex");
+    let mut report = ProviderReport::new(spaces::PROVIDER_ID);
     report.label = Some("Rex".into());
     report.hosts = Some(ProviderHosts {
         add: vec![exe.clone(), "host".into(), "add".into(), "--check".into()],
@@ -1452,7 +1453,7 @@ fn publish_remote_group(
     let Some(cfg) = &worker.host_cfg else {
         return;
     };
-    let mut report = GroupReport::new(name);
+    let mut report = GroupReport::new(spaces::PROVIDER_ID, name);
     report.label = Some(cfg.display_label(name).to_string());
     report.icon = Some(cfg.icon().to_string());
     report.online = Some(worker.online);
@@ -1504,7 +1505,7 @@ fn sync_hosts(
         if let Some(worker) = host_workers.remove(&name) {
             worker.stop.store(true, Ordering::Relaxed);
         }
-        remove_group_report(group_dir, &name);
+        remove_group_report(group_dir, &spaces::host_group(&name));
     }
 
     // Add or update configured hosts.
@@ -1736,9 +1737,9 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
             for (name, worker) in &mut host_workers {
                 worker.stop.store(true, Ordering::Relaxed);
                 worker.closer.rollback_recent(now, opts.close_grace);
-                remove_group_report(&group_dir, name);
+                remove_group_report(&group_dir, &spaces::host_group(name));
             }
-            remove_provider_report(&providers_dir(), "rex");
+            remove_provider_report(&providers_dir(), spaces::PROVIDER_ID);
             return Ok(());
         }
 
@@ -1904,7 +1905,11 @@ fn execute_action(
                     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &block.session_id);
                     if let Some(ref host) = target.host {
                         let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
-                        let _ = spaces::set_meta(&created.id, GROUP_META_KEY, host);
+                        let _ = spaces::set_meta(
+                            &created.id,
+                            GROUP_META_KEY,
+                            &spaces::host_group(host),
+                        );
                     }
                     reconciler.note_adopted(&block.session_id, &created.id);
                     true
@@ -1967,7 +1972,7 @@ fn execute_action(
             }
             if let Some(ref host) = target.host {
                 let _ = spaces::set_meta(&space_id, REX_HOST_META_KEY, host);
-                let _ = spaces::set_meta(&space_id, GROUP_META_KEY, host);
+                let _ = spaces::set_meta(&space_id, GROUP_META_KEY, &spaces::host_group(host));
             }
             false
         }
@@ -2037,7 +2042,11 @@ fn execute_action(
                     }
                     if let Some(ref host) = target.host {
                         let _ = spaces::set_meta(&dest_space_id, REX_HOST_META_KEY, host);
-                        let _ = spaces::set_meta(&dest_space_id, GROUP_META_KEY, host);
+                        let _ = spaces::set_meta(
+                            &dest_space_id,
+                            GROUP_META_KEY,
+                            &spaces::host_group(host),
+                        );
                     }
                     reconciler.note_transferred(&block_id, &dest_space_id, &new_sid);
                     true
@@ -3578,7 +3587,7 @@ mod tests {
             .insert(REX_HOST_META_KEY.into(), json!("hal-1"));
         remote_space
             .meta
-            .insert(GROUP_META_KEY.into(), json!("hal-1"));
+            .insert(GROUP_META_KEY.into(), json!("rex.hal-1"));
 
         let snap = SpaceEvent::Snapshot {
             restoring: false,

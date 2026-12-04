@@ -121,8 +121,8 @@ export function parseDiscoveredHosts(text) {
     }))
 }
 
-// The name a host was added under, which its sidebar group has: the last
-// line its provider's add command printed. "" when it printed none.
+// The name a host was added under: the last line its provider's add command
+// printed, "" when it printed none. Its sidebar group is `groupId` of it.
 export function addedName(stdout) {
   const lines = String(stdout || "").split("\n").map((l) => l.trim()).filter(Boolean)
   return lines.length > 0 ? lines[lines.length - 1] : ""
@@ -145,13 +145,26 @@ export function suggestedCommand(message) {
   return found ? found[1] : ""
 }
 
+// The id of `provider`'s group `name`: `<provider>.<name>` (`rex.hal-1`), so
+// two providers never share a group.
+export function groupId(provider, name) {
+  return provider && name ? provider + "." + name : ""
+}
+
+// The name in a group's id, after its provider's (`hal-1` in `rex.hal-1`).
+export function groupName(id) {
+  const value = String(id || "")
+  const dot = value.indexOf(".")
+  return dot > 0 && dot < value.length - 1 ? value.slice(dot + 1) : value
+}
+
 function parseGroups(list) {
   if (!Array.isArray(list)) return []
   return list
     .filter((g) => g && typeof g.id === "string" && g.id !== "")
     .map((g) => ({
       id: g.id,
-      label: typeof g.label === "string" && g.label ? g.label : g.id,
+      label: typeof g.label === "string" && g.label ? g.label : groupName(g.id),
       icon: typeof g.icon === "string" ? g.icon : "",
       online: typeof g.online === "boolean" ? g.online : null,
       status: typeof g.status === "string" ? g.status : "",
@@ -1228,11 +1241,11 @@ function groupSection(id, reported) {
     return { id: "", label: "This computer", icon: LOCAL_GROUP_ICON, online: null, status: "", newCommand: ["space", "new"], local: true, at: -1 }
   }
   const at = reported.findIndex((g) => g.id === id)
-  if (at < 0) return { id, label: id, icon: REMOTE_GROUP_ICON, online: null, status: "", newCommand: [], local: false, at: Infinity }
+  if (at < 0) return { id, label: groupName(id), icon: REMOTE_GROUP_ICON, online: null, status: "", newCommand: [], local: false, at: Infinity }
   const g = reported[at]
   return {
     id,
-    label: g.label || id,
+    label: g.label || groupName(id),
     icon: g.icon || REMOTE_GROUP_ICON,
     online: g.online,
     status: g.status || "",

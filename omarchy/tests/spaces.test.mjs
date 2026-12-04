@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -615,29 +615,35 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
   const state = parseState(line([
     { id: "home", label: "home" },
     { id: "s1", label: "app" },
-    { id: "s2", label: "api", meta: { group: "hal-1" } },
-    { id: "s3", label: "worker", meta: { group: "hal-1" } },
-    { id: "s4", label: "orphan", meta: { group: "old-box" } },
+    { id: "s2", label: "api", meta: { group: "rex.hal-1" } },
+    { id: "s3", label: "worker", meta: { group: "rex.hal-1" } },
+    { id: "s4", label: "orphan", meta: { group: "rex.old-box" } },
   ], {
     groups: [
       {
-        id: "hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"],
+        id: "rex.hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"],
         actions: [
           { label: "Remove host", icon: "\u{f01b4}", command: ["/bin/space-rex", "host", "rm", "hal-1"] },
           { label: "No command", command: [] },
           { command: ["true"] },
         ],
       },
-      { id: "vps", label: "VPS", online: true, new_command: ["/bin/space-rex", "new", "vps"] },
-      { id: "sleepy", label: "Sleepy", online: false, status: "offline", new_command: ["/bin/space-rex", "new", "sleepy"] },
+      { id: "rex.vps", label: "VPS", online: true, new_command: ["/bin/space-rex", "new", "vps"] },
+      { id: "rex.sleepy", label: "Sleepy", online: false, status: "offline", new_command: ["/bin/space-rex", "new", "sleepy"] },
     ],
   }))
   assert.equal(state.groups.length, 3)
   assert.equal(hasGroups(state.spaces, state.groups), true)
   assert.equal(hasGroups([{ id: "home", meta: {} }], []), false)
-  assert.equal(spaceGroup({ id: "home", meta: { group: "hal-1" } }), "")
-  assert.equal(hasGroups([{ id: "home", meta: { group: "hal-1" } }], []), false)
-  assert.equal(spaceGroup(state.spaces[2]), "hal-1")
+  assert.equal(spaceGroup({ id: "home", meta: { group: "rex.hal-1" } }), "")
+  assert.equal(hasGroups([{ id: "home", meta: { group: "rex.hal-1" } }], []), false)
+  assert.equal(spaceGroup(state.spaces[2]), "rex.hal-1")
+  // A group's label defaults to the name in its id, without its provider's.
+  assert.equal(groupId("rex", "nas.local"), "rex.nas.local")
+  assert.equal(groupId("rex", ""), "")
+  assert.equal(groupName("rex.nas.local"), "nas.local")
+  assert.equal(groupName("work"), "work")
+  assert.equal(parseState(line([], { groups: [{ id: "rex.vps" }] })).groups[0].label, "vps")
 
   // A group's menu: its valid reported items, run by index; none when it
   // reports none, or no provider reports it.
@@ -657,16 +663,17 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
     "group:local",
     "space:home",
     "space:s1",
-    "group:hal-1",
+    "group:rex.hal-1",
     "space:s2",
     "space:s3",
-    "group:vps",
-    "empty:vps",
-    "group:sleepy",
-    "group:old-box",
+    "group:rex.vps",
+    "empty:rex.vps",
+    "group:rex.sleepy",
+    "group:rex.old-box",
     "space:s4",
   ])
   assert.deepEqual(sidebarSpaces(items).map((r) => r.id), ["home", "s1", "s2", "s3", "s4"])
+  assert.equal(items.find((x) => x.key === "group:rex.old-box").label, "old-box")
   assert.equal(itemIndexOfSpace(items, "s2"), 4)
 
   // Drag bounds stay within each group and never include `home`.
@@ -678,45 +685,45 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
   assert.equal(dropIndexInBounds(4, 500, 30, 4, 5), 5)
 
   // Collapsing a group hides its spaces; searching finds them anyway.
-  const folded = sidebarItems(state.spaces, state.groups, ["hal-1"], "")
+  const folded = sidebarItems(state.spaces, state.groups, ["rex.hal-1"], "")
   assert.deepEqual(sidebarSpaces(folded).map((r) => r.id), ["home", "s1", "s4"])
-  const searched = sidebarItems(state.spaces, state.groups, ["hal-1"], "api")
+  const searched = sidebarItems(state.spaces, state.groups, ["rex.hal-1"], "api")
   assert.deepEqual(searched.map((x) => [x.kind, x.row.id]), [["space", "s2"]])
 
   // Collapsed groups file round-trip handles local ("") via __local__.
-  const encoded = formatCollapsedGroups(["", "hal-1"])
-  assert.deepEqual(parseCollapsedGroups(encoded), ["", "hal-1"])
+  const encoded = formatCollapsedGroups(["", "rex.hal-1"])
+  assert.deepEqual(parseCollapsedGroups(encoded), ["", "rex.hal-1"])
 })
 
 test("sidebar groups follow the spaces' order rather than reordering them", () => {
   const row = (id, group, active) => ({ id, label: id, active: !!active, meta: group ? { group } : {} })
   const groups = [
-    { id: "vps", label: "VPS", online: true, newCommand: ["space-rex", "new", "vps"] },
-    { id: "hal-1", label: "HAL-1", online: true, newCommand: ["space-rex", "new", "hal-1"] },
+    { id: "rex.vps", label: "VPS", online: true, newCommand: ["space-rex", "new", "vps"] },
+    { id: "rex.hal-1", label: "HAL-1", online: true, newCommand: ["space-rex", "new", "hal-1"] },
   ]
 
   // As Spaces lists them: this computer's, then hal-1's (vps has none yet).
-  const rows = [row("home"), row("a"), row("r1", "hal-1"), row("r2", "hal-1", true)]
+  const rows = [row("home"), row("a"), row("r1", "rex.hal-1"), row("r2", "rex.hal-1", true)]
   const items = sidebarItems(rows, groups, [], "")
   assert.deepEqual(items.map((x) => x.key), [
     "group:local", "space:home", "space:a",
-    "group:vps", "empty:vps",
-    "group:hal-1", "space:r1", "space:r2",
+    "group:rex.vps", "empty:rex.vps",
+    "group:rex.hal-1", "space:r1", "space:r2",
   ])
   // The spaces shown are exactly the spaces' own order, which keys follow.
   assert.deepEqual(sidebarSpaces(items).map((r) => r.id), rows.map((r) => r.id))
 
   // Should a list ever not keep a group together, the sidebar still shows it
   // in its order, with a header each time the group changes.
-  const split = sidebarItems([row("home"), row("r1", "hal-1"), row("a")], [groups[1]], [], "")
+  const split = sidebarItems([row("home"), row("r1", "rex.hal-1"), row("a")], [groups[1]], [], "")
   assert.deepEqual(split.map((x) => x.key), [
-    "group:local", "space:home", "group:hal-1", "space:r1", "group:local#1", "space:a",
+    "group:local", "space:home", "group:rex.hal-1", "space:r1", "group:local#1", "space:a",
   ])
   assert.deepEqual(sidebarSpaces(split).map((r) => r.id), ["home", "r1", "a"])
 
   // A folded group hides all its spaces, even the one you're in.
-  const folded = sidebarItems(rows, groups, ["hal-1"], "")
-  assert.deepEqual(folded.slice(-1).map((x) => x.key), ["group:hal-1"])
+  const folded = sidebarItems(rows, groups, ["rex.hal-1"], "")
+  assert.deepEqual(folded.slice(-1).map((x) => x.key), ["group:rex.hal-1"])
   assert.equal(folded[folded.length - 1].count, 2)
 })
 

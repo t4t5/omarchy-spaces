@@ -4855,7 +4855,7 @@ fn meta_round_trips_through_ls_and_restore() {
             .contains("no metadata key")
     );
     assert!(
-        env.fails(&["meta", "set", "-s", "home", "group", "hal-1"])
+        env.fails(&["meta", "set", "-s", "home", "group", "rex.hal-1"])
             .contains("home can't be put in a group")
     );
 
