@@ -26,6 +26,7 @@ local function tabs(space, count)
 end
 hl = {
   on = function() end,
+  window_rule = function() end,
   dsp = dispatcher(),
   dispatch = function(action)
     dispatched[#dispatched + 1] = action
