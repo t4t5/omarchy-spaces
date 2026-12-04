@@ -13,7 +13,7 @@ Omarchy Spaces (`com.t4t5.spaces`) adds project-based spaces (sidebar rail on th
 - **Never edit files inside `~/.config/omarchy/plugins/com.t4t5.spaces/`** — plugin updates overwrite them.
 - Edit user config instead:
   - `~/.config/omarchy/shell.json` — the `tabs`, `tabsWidget` and `sidebar` keys on the `com.t4t5.spaces` entry. Applied when saved.
-  - `~/.config/omarchy/bar/modules/<id>.qml` (or any file named by `source`) — custom QML widgets for `tabsWidget` and `sidebar.space.widgets`.
+  - `~/.config/omarchy/bar/modules/<id>.qml` (or any file named by `source`) — custom QML widgets for `tabs.widgets`, `tabsWidget`, `sidebar.widgets` and `sidebar.space.widgets`.
   - `~/.config/omarchy-spaces/config.toml` — restore and sound settings. Applied live.
   - `~/.config/hypr/bindings.lua` — Spaces keybindings. Validate with `hyprctl reload && hyprctl configerrors`.
 - Do **not** clone `omarchy.workspaces` to customize Spaces tabs: `omarchy.workspaces` only reads numeric Hyprland workspaces, whereas Spaces uses named workspaces (`s1:1`, …) and drives tabs from `space watch`. Put a widget in Spaces' `tabsWidget` instead.
@@ -31,12 +31,13 @@ Spaces' own tabs:
   "tabs": {
     "numerals": ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"],
     "labels": false,
+    "widgets": [{ "id": "tab-icons", "type": "qml" }],
     "newTab": false
   }
 }
 ```
 
-`numerals`: strings for tabs 1–10, or `false` for none. `labels: false` hides tab names. `newTab: false` hides `+`.
+`numerals`: strings for tabs 1–10, or `false` for none. `labels: false` hides tab names. `widgets`: per-tab widgets shown after the numeral and before the label, taking the same widget entry forms as `tabsWidget`; each gets `tab` (`{ id, slot, label, named, status, apps, active }`), `settings`, `foreground`, `accent`, `statusColors` and `maxWidth` (see `~/.config/omarchy/plugins/com.t4t5.spaces/examples/tab-icons/`). `newTab: false` hides `+`.
 
 To replace them, set `tabsWidget` to a widget entry, written as in the bar's own layout:
 - A registered bar widget by id: `"tabsWidget": "io.github.someone.kanji-tabs"`. Also add `{ "id": "io.github.someone.kanji-tabs" }` to the top-level `plugins` list, or the shell won't load it.
@@ -44,7 +45,7 @@ To replace them, set `tabsWidget` to a widget entry, written as in the bar's own
 - `"tabs": false` hides Spaces' own tabs (if `tabsWidget` is also set, `tabsWidget` still shows, with no fallback to Spaces' own tabs).
 - Until a widget loads, the slot shows Spaces' own unless `"tabs": false`.
 
-A widget in `tabsWidget` is an ordinary bar widget (`bar`, `moduleName`, `settings`), plus `maxWidth` (room before the clock) and `spaces`: `version` (now `1`; it goes up when a field changes or goes, so check it), `space` (`{ id, label, named, icon, folder, meta, status, terminals }`; each terminal `{ address, tab, folder, program, label, title, status, statusChangedAt }`, the last in Unix ms, counted from when the shell started), `spaces` (all spaces in sidebar order, each `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }`), `tabs` (`{ id, slot, label, named, status, active }`), `sidebarOpen` (on this screen), `renaming`, `renameText`, `renameSelected`, `goToSpace(id)`, `goToTab(idOrNumber)`, `goToWindow(address)`, `newSpace()`, `newTab()`, `renameSpace(id)`, `renameTab(id)`, `reorderSpace(id, position)`, `reorderTab(id, position)`, `openSpaceMenu(id, x, y)`, `openTabMenu(id, x, y)` (window coordinates from `mapToItem(null, x, y)`), `toggleSidebar()`, `search()`. Treat ids as opaque. These properties are assigned once the widget loads, so bind to them rather than marking them `required` or reading them in `Component.onCompleted`. Set `textFormat: Text.PlainText` on any `Text` showing tab or space names. A new or edited `.qml` file may need `omarchy restart shell` before it loads.
+A widget in `tabsWidget` is an ordinary bar widget (`bar`, `moduleName`, `settings`), plus `maxWidth` (room before the clock) and `spaces`: `version` (now `1`; it goes up when a field changes or goes, so check it), `space` (`{ id, label, named, icon, folder, meta, status, terminals }`; each terminal `{ address, tab, folder, program, label, title, status, statusChangedAt }`, the last in Unix ms, counted from when the shell started), `spaces` (all spaces in sidebar order, each `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }`), `tabs` (`{ id, slot, label, named, status, apps, active }`, `apps` last used first, each `{ class, program }`, `""` when unknown), `sidebarOpen` (on this screen), `renaming`, `renameText`, `renameSelected`, `goToSpace(id)`, `goToTab(idOrNumber)`, `goToWindow(address)`, `newSpace()`, `newTab()`, `renameSpace(id)`, `renameTab(id)`, `reorderSpace(id, position)`, `reorderTab(id, position)`, `openSpaceMenu(id, x, y)`, `openTabMenu(id, x, y)` (window coordinates from `mapToItem(null, x, y)`), `toggleSidebar()`, `search()`. Treat ids as opaque. These properties are assigned once the widget loads, so bind to them rather than marking them `required` or reading them in `Component.onCompleted`. Set `textFormat: Text.PlainText` on any `Text` showing tab or space names. A new or edited `.qml` file may need `omarchy restart shell` before it loads.
 
 ## Customizing the sidebar (`~/.config/omarchy/shell.json`)
 

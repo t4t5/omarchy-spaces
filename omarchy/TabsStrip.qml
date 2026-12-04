@@ -30,6 +30,13 @@ Item {
   property var numerals: null
   property bool labels: true
   property bool newTab: true
+  // The widgets inside each tab, as bar widget entries (Spaces.tabsSlot),
+  // and the bar's widget registry, where a plugin's widget is found.
+  property var widgets: []
+  property var widgetRegistry: null
+  readonly property string home: Quickshell.env("HOME") || ""
+  readonly property var statusColors: root.controller ? root.controller.statusColors : null
+  readonly property int widgetGap: Style.spacing.xs
 
   signal goToTab(string target)
   signal newTabRequested()
@@ -240,9 +247,83 @@ Item {
     }
   }
 
-  // One tab, or an empty number on `home`: draws its numeral, label, status
-  // dot, and inline rename field, and handles clicks, double-clicks, menus,
-  // and drag-to-reorder.
+  // A widget from `tabs.widgets` inside a tab: a registered bar widget by its
+  // id, or a custom QML module, loaded and handed, if it has them, `tab`
+  // (Spaces.publicTab), `settings` (the rest of its entry), `foreground`,
+  // `accent`, `statusColors` and `maxWidth` (the room inside the tab). Each is
+  // as wide as it would be (`implicitWidth`), or its share when they don't all
+  // fit; one hidden, or no wider than nothing, takes no room.
+  component TabWidget: Item {
+    id: host
+    property var entry: null
+    property var tab: null
+    property real maxWidth: 0
+    // Whether a module that fails to load goes unmentioned, as all but one
+    // tab's do.
+    property bool quiet: false
+    readonly property string customUrl: Spaces.customModuleUrl(host.entry, root.home)
+    readonly property var registered: {
+      var registry = root.widgetRegistry
+      if (!host.entry || !host.entry.id || host.customUrl || !registry) return null
+      var revision = registry.revision
+      var widgets = registry.widgets
+      return widgets && widgets[host.entry.id] ? widgets[host.entry.id].component : null
+    }
+    readonly property var item: registryLoader.item || moduleLoader.item
+    // Read from the widget, but never bound back to `host.visible`, which
+    // `item.visible` follows, so a hidden host can't keep itself hidden.
+    readonly property real natural: host.item && host.item.visible ? Math.max(0, host.item.implicitWidth) : 0
+
+    clip: true
+
+    // Two loaders, since setting `source` clears `sourceComponent`.
+    Loader {
+      id: registryLoader
+      active: !!host.registered
+      sourceComponent: host.registered
+      width: host.width
+      height: host.height
+      onLoaded: host.inject()
+    }
+
+    Loader {
+      id: moduleLoader
+      active: !!host.entry && host.customUrl !== ""
+      source: active ? host.customUrl : ""
+      width: host.width
+      height: host.height
+      onLoaded: host.inject()
+      onStatusChanged: if (status === Loader.Error && !host.quiet) console.warn("omarchy-spaces: couldn't load", host.customUrl)
+    }
+
+    onEntryChanged: host.inject()
+    onTabChanged: host.give("tab", host.tab)
+    onMaxWidthChanged: host.give("maxWidth", host.maxWidth)
+    Connections {
+      target: root
+      function onForegroundChanged() { host.give("foreground", root.foreground) }
+      function onAccentChanged() { host.give("accent", root.accent) }
+      function onStatusColorsChanged() { host.give("statusColors", root.statusColors) }
+    }
+
+    function give(name, value) {
+      if (host.item && name in host.item) host.item[name] = value
+    }
+
+    function inject() {
+      if (!host.item || !host.entry) return
+      host.give("settings", host.entry.settings)
+      host.give("tab", host.tab)
+      host.give("foreground", root.foreground)
+      host.give("accent", root.accent)
+      host.give("statusColors", root.statusColors)
+      host.give("maxWidth", host.maxWidth)
+    }
+  }
+
+  // One tab, or an empty number on `home`: draws its numeral, widgets, label,
+  // status dot, and inline rename field, and handles clicks, double-clicks,
+  // menus, and drag-to-reorder.
   component TabCell: Item {
     id: button
 
@@ -258,14 +339,20 @@ Item {
     readonly property bool menuOpen: !!button.tab && !!root.controller && root.controller.menuTabFor === button.tab.id
       && !!root.controller.menuScreen && root.controller.menuScreen.name === root.screenName
 
+    readonly property bool hasWidgets: !root.vertical && !button.gap && root.widgets.length > 0
+    readonly property var publicTab: button.hasWidgets ? Spaces.publicTab(button.tab) : null
+    readonly property bool widgetsShown: button.hasWidgets && !button.editing && tabWidgets.totalWidth > 0
+
     readonly property string numberText: Spaces.numeralFor(button.slot, root.numerals)
     readonly property string fallbackSlot: button.slot > 0 ? String(button.slot) : "·"
+    readonly property string labelText: root.labels && button.tab ? button.tab.label : ""
     readonly property string displayText: {
       if (button.gap) return button.gapRun ? "…" : (button.numberText || button.fallbackSlot)
       if (root.vertical) return button.numberText || button.fallbackSlot
-      var text = root.labels && button.tab ? button.tab.label : ""
-      if (!button.numberText && !text) return button.fallbackSlot
-      return button.numberText + (button.numberText && text ? " " : "") + text
+      // The numeral is drawn before the widgets.
+      if (button.widgetsShown) return button.labelText
+      if (!button.numberText && !button.labelText) return button.fallbackSlot
+      return button.numberText + (button.numberText && button.labelText ? " " : "") + button.labelText
     }
 
     property Item mouseLayer: null
@@ -280,9 +367,19 @@ Item {
     transform: Translate { x: button.dragged ? root.dragDx : button.shift }
 
     readonly property real dotRoom: button.status !== "" && !root.vertical ? dot.width + Style.spacing.sm : 0
+    // How far the numeral and widgets push the label along.
+    readonly property real widgetsRoom: button.widgetsShown
+      ? (widgetNumber.visible ? widgetNumber.implicitWidth : 0) + tabWidgets.totalWidth + (button.displayText !== "" ? Style.spacing.sm : 0)
+      : 0
 
     property real cap: Infinity
-    readonly property real natural: Math.min((button.editing ? editor.implicitWidth : label.implicitWidth) + button.dotRoom + root.tabPadding * 2, Style.space(220))
+    readonly property real natural: Math.min(
+      (button.editing ? editor.implicitWidth
+        : button.widgetsShown ? button.widgetsRoom + (button.displayText !== "" ? label.implicitWidth : 0)
+        : label.implicitWidth)
+      + button.dotRoom + root.tabPadding * 2,
+      Style.space(220)
+    )
     width: root.vertical ? root.barSize : (button.editing ? button.natural : Math.min(button.natural, button.cap))
     height: root.vertical ? Style.space(26) : root.barSize
 
@@ -296,22 +393,91 @@ Item {
       border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.6)
     }
 
-    Text {
-      id: label
-      visible: !button.editing
+    Item {
       anchors.fill: parent
-      anchors.leftMargin: root.vertical ? 0 : root.tabPadding
-      anchors.rightMargin: root.vertical ? 0 : root.tabPadding + button.dotRoom
-      verticalAlignment: Text.AlignVCenter
-      horizontalAlignment: Text.AlignHCenter
-      textFormat: Text.PlainText
-      text: button.displayText
-      elide: Text.ElideRight
-      color: button.current ? root.accent : root.foreground
-      opacity: button.current ? 1 : button.gap ? 0.3 : 0.6
-      font.family: root.fontFamily
-      font.pixelSize: root.fontSize
-      font.bold: button.current
+      clip: true
+
+      Text {
+        id: widgetNumber
+        visible: button.widgetsShown && button.numberText !== ""
+        x: root.tabPadding
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: button.numberText + " "
+        color: label.color
+        opacity: label.opacity
+        font: label.font
+      }
+
+      // Its widgets, side by side, each as wide as it gets
+      // (Spaces.widgetWidths); one that takes none takes no gap either.
+      // Visibility tracks `hasWidgets && !editing`, never `totalWidth`, so
+      // hidden children can't deadlock their own `visible`.
+      Item {
+        id: tabWidgets
+        visible: button.hasWidgets && !button.editing
+        x: root.tabPadding + (widgetNumber.visible ? widgetNumber.implicitWidth : 0)
+        width: tabWidgets.shownWidth
+        height: parent.height
+        property int revision: 0
+        readonly property var naturals: {
+          var revision = tabWidgets.revision
+          var out = []
+          for (var i = 0; i < tabWidgetHosts.count; i++) {
+            var host = tabWidgetHosts.itemAt(i)
+            out.push(host ? host.natural : 0)
+          }
+          return out
+        }
+        readonly property real totalWidth: Spaces.sumWidths(tabWidgets.naturals, root.widgetGap)
+        readonly property real room: Math.max(0, button.width - root.tabPadding * 2 - (widgetNumber.visible ? widgetNumber.implicitWidth : 0) - button.dotRoom)
+        readonly property var widths: Spaces.widgetWidths(tabWidgets.naturals, tabWidgets.room, root.widgetGap)
+        readonly property real shownWidth: Spaces.sumWidths(tabWidgets.widths, root.widgetGap)
+
+        Repeater {
+          id: tabWidgetHosts
+          model: button.hasWidgets ? root.widgets : []
+          onItemAdded: tabWidgets.revision++
+          onItemRemoved: tabWidgets.revision++
+
+          TabWidget {
+            required property var modelData
+            required property int index
+            entry: modelData
+            tab: button.publicTab
+            maxWidth: tabWidgets.room
+            quiet: button.tabIndex !== 0
+            x: {
+              var at = 0
+              for (var i = 0; i < index; i++) {
+                var w = tabWidgets.widths[i] || 0
+                if (w > 0) at += w + root.widgetGap
+              }
+              return at
+            }
+            width: tabWidgets.widths[index] || 0
+            height: tabWidgets.height
+          }
+        }
+      }
+
+      Text {
+        id: label
+        visible: !button.editing && (!button.widgetsShown || button.displayText !== "")
+        x: root.vertical ? 0 : root.tabPadding + button.widgetsRoom
+        width: Math.max(0, parent.width - (root.vertical ? 0 : root.tabPadding * 2 + button.widgetsRoom + button.dotRoom))
+        height: parent.height
+        verticalAlignment: Text.AlignVCenter
+        horizontalAlignment: button.widgetsShown ? Text.AlignLeft : Text.AlignHCenter
+        textFormat: Text.PlainText
+        text: button.displayText
+        elide: Text.ElideRight
+        color: button.current ? root.accent : root.foreground
+        opacity: button.current ? 1 : button.gap ? 0.3 : 0.6
+        font.family: root.fontFamily
+        font.pixelSize: root.fontSize
+        font.bold: button.current
+      }
     }
 
     Row {
@@ -394,6 +560,8 @@ Item {
       size: Math.max(5, Math.round(root.fontSize * 0.45))
       x: root.vertical ? parent.width * 0.7
         : button.editing ? editor.x + editor.implicitWidth + Style.spacing.sm
+        : button.widgetsShown && button.displayText === ""
+          ? tabWidgets.x + tabWidgets.shownWidth + Style.spacing.sm
         : label.x + Math.min(label.contentWidth, label.width) + Style.spacing.sm
       y: root.vertical ? Style.spacing.xs : (parent.height - height) / 2
     }
