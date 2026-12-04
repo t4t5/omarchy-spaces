@@ -4,7 +4,7 @@ An agent in a terminal says what it's doing, and its tab and its space's badge s
 
 | Dot | Means |
 |---|---|
-| Yellow | It's working |
+| Yellow, breathing | It's working |
 | Red | It's waiting for you: a permission prompt, a question |
 | Green | It finished while you were elsewhere. It clears once you focus the agent's window |
 
