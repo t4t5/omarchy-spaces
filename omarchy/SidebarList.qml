@@ -730,7 +730,8 @@ Item {
 
               Text {
                 id: nameText
-                width: parent.width
+                // Leaves room for the tab count, so the name is what elides.
+                width: Math.max(0, parent.width - (tabCount.visible ? tabCount.implicitWidth + Style.spacing.xs : 0))
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.verticalCenterOffset: details.shown ? -(root.detailHeight + Style.spacing.xxs) / 2 : 0
                 textFormat: Text.PlainText
@@ -773,6 +774,22 @@ Item {
                     PauseAnimation { duration: 530 }
                   }
                 }
+              }
+
+              // How many tabs it has, after the name, when more than one.
+              Text {
+                id: tabCount
+                readonly property string label: !entryItem.renaming ? Spaces.tabCountLabel(entryItem.row) : ""
+                visible: tabCount.label !== ""
+                anchors.left: nameText.left
+                anchors.leftMargin: Math.min(nameText.contentWidth, nameText.width) + Style.spacing.xs
+                anchors.baseline: nameText.baseline
+                textFormat: Text.PlainText
+                text: tabCount.label
+                color: root.foreground
+                opacity: 0.6
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
               }
 
               // Its widgets, side by side, each as wide as it gets

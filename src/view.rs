@@ -141,6 +141,9 @@ struct Space<'a> {
     meta: &'a BTreeMap<String, serde_json::Value>,
     active: bool,
     windows: Option<u32>,
+    /// How many tabs it has: the most on any one monitor, as that monitor's
+    /// bar shows them.
+    tabs: u32,
     left_at: u64,
     status: Option<Status>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -167,7 +170,7 @@ pub(crate) fn state<'a>(
             .collect(),
         spaces: rows
             .iter()
-            .map(|row| space(row, status_changed_at))
+            .map(|row| space(row, snapshot, status_changed_at))
             .collect(),
         groups: groups.iter().map(group).collect(),
         providers: providers
@@ -246,7 +249,17 @@ fn terminal<'a>(
     }
 }
 
-fn space<'a>(row: &'a Row, status_changed_at: &HashMap<String, u64>) -> Space<'a> {
+fn space<'a>(
+    row: &'a Row,
+    snapshot: &Snapshot,
+    status_changed_at: &HashMap<String, u64>,
+) -> Space<'a> {
+    let tabs = snapshot
+        .screens
+        .iter()
+        .map(|screen| tabs::count_on_monitor(&row.id, &screen.name, snapshot))
+        .max()
+        .unwrap_or(0);
     Space {
         id: &row.id,
         label: &row.label,
@@ -256,6 +269,7 @@ fn space<'a>(row: &'a Row, status_changed_at: &HashMap<String, u64>) -> Space<'a
         meta: &row.meta,
         active: row.active,
         windows: row.windows,
+        tabs: u32::try_from(tabs).unwrap_or(u32::MAX),
         left_at: row.left_at,
         status: row.status,
         terminals: row
@@ -269,7 +283,27 @@ fn space<'a>(row: &'a Row, status_changed_at: &HashMap<String, u64>) -> Space<'a
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::TabPlace;
     use crate::name::HOME;
+
+    fn row(id: &str) -> Row {
+        Row {
+            id: id.into(),
+            label: id.into(),
+            named: false,
+            icon: None,
+            folder: None,
+            meta: BTreeMap::new(),
+            active: false,
+            windows: None,
+            workspaces: None,
+            last: 1,
+            left_at: 0,
+            status: None,
+            tabs: BTreeMap::new(),
+            terminals: Vec::new(),
+        }
+    }
 
     #[test]
     fn a_workspace_without_a_number_is_homes_but_no_tab() {
@@ -286,5 +320,38 @@ mod tests {
         assert_eq!(state.monitors[0].space, HOME);
         assert_eq!(state.monitors[0].tab, None);
         assert_eq!(state.monitors[0].tabs, []);
+    }
+
+    #[test]
+    fn a_space_counts_the_most_tabs_on_any_one_monitor() {
+        let mut snapshot = Snapshot::default();
+        for name in ["eDP-1", "DP-1"] {
+            snapshot.screens.push(Screen {
+                name: name.into(),
+                focused: name == "eDP-1",
+                refresh: 60.0,
+                shows: name::locate(-5, "chat"),
+            });
+        }
+        for (key, monitor) in [(1, "eDP-1"), (11, "DP-1"), (12, "DP-1"), (13, "DP-1")] {
+            snapshot.places.insert(
+                ("s1".into(), key),
+                TabPlace {
+                    monitor: monitor.into(),
+                    ..TabPlace::default()
+                },
+            );
+        }
+        let rows = [row("s1"), row("s2")];
+        let state = state(
+            &snapshot,
+            &Live::default(),
+            &rows,
+            &HashMap::new(),
+            &[],
+            &[],
+        );
+        assert_eq!(state.spaces[0].tabs, 3, "the most on one monitor");
+        assert_eq!(state.spaces[1].tabs, 0, "none for an empty space");
     }
 }
