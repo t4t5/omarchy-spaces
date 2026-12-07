@@ -61,6 +61,7 @@ To check it from the command line, run `space rex ls`.
 - Terminals you already had open stay as they are. Only new ones go through Rex.
 - If Rex isn't running, new terminals just open your normal shell.
 - Want a plain terminal for once? `space terminal --exec -- "$SHELL"`
+- Links a program opens through Rex (Rex sets `BROWSER=rex-open` in its terminals), and `rex open` itself, open on this computer, from the terminal window they were run in.
 - To turn it off again, take the `wrapper` line out and run `systemctl --user disable --now space-rex`.
 
 For the details of how Spaces and Rex keep in step, see [`space-rex`](../../sessions/rex/README.md).
@@ -89,6 +90,8 @@ space rex host add hal-1
 You can also pass a full endpoint such as `user@hal-1:2222`, `ssh://hal-1/run/user/1000/rex/server.sock`, or `tcp://10.0.0.5:7297`. The host is named after the endpoint's host part (`hal-1` for `user@hal-1:2222`) unless you pass `--name`, and you can customize `--label`, `--icon`, `--no-adopt`, or `--no-close`. `--check` only adds it once ssh gets in without asking anything and Rex answers there, as the sidebar adds hosts. Hosts are saved in `~/.config/omarchy-spaces/rex.toml` and picked up live by `space-rex.service`.
 
 Once connected, existing Rex sessions on `hal-1` appear in the sidebar under a collapsible **hal-1** group with an online indicator and a `+` button to start a new space there (or run `space rex new hal-1`). Opening new tabs or splits inside a remote space (`Super+T`, `Super+Enter`) automatically creates them on that host.
+
+`rex open`, and a program on the host that opens a link (such as a CLI's sign-in page), opens it in your laptop's browser. A host can open only `http`, `https` and `mailto` links, not files.
 
 Everything that connects to a host over ssh shares one login: the daemon and every terminal on it reuse a single background ssh connection. When several connect at once, after your laptop wakes for example, only the first one logs in and the rest wait for it. If your ssh agent asks before each use of a key, as 1Password does, that's one prompt rather than one per terminal.
 

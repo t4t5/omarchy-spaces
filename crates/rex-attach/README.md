@@ -9,6 +9,7 @@ Unlike full TUI clients that embed a second terminal emulator, `rex-attach` pass
 - Drops terminal queries that Rex already answered (`QueryFilter`) so your outer terminal doesn't inject late replies as stray keystrokes.
 - Re-emits Rex server-side `program_status` records as OSC 7501 sequences.
 - Reports its own resume command via OSC 7577 when running inside an OSC 7577-capable terminal.
+- Claims the block it shows (`session.own_block`), so `rex open` run in it opens its URL on this machine: with `xdg-open` (`open` on macOS), or through `AttachHooks::open_url`. A remote server can open only `http`, `https` and `mailto` links.
 - Reconnects with backoff when the server drops, and follows `session.transfer_window` moves in-place.
 
 ## Install

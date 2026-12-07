@@ -29,10 +29,32 @@ pub enum Event {
         session_id: String,
         event: SessionEvent,
     },
+    /// Another client asks this one to perform one of its actions
+    /// (`client.perform`), as `rex open` does with `client.url.open`. Answer
+    /// every one with [`RexControl::send_reply`].
+    ///
+    /// [`RexControl::send_reply`]: crate::RexControl::send_reply
+    PerformRequested(PerformRequest),
     /// An event this crate doesn't read yet.
     Other {
         kind: String,
     },
+}
+
+/// A request to perform an action, carried by [`Event::PerformRequested`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PerformRequest {
+    /// What to pass back to [`RexControl::send_reply`](crate::RexControl::send_reply).
+    pub call_id: String,
+    /// The action's name, such as `client.url.open`.
+    pub action: String,
+    /// The action's arguments, `null` when it has none.
+    pub args: Value,
+    /// The session and block the request is about, as the requester gave
+    /// them. Rex doesn't check them.
+    pub session_id: Option<String>,
+    pub block_id: Option<String>,
 }
 
 /// A change inside one session, carried by [`Event::Session`].
@@ -121,6 +143,17 @@ impl Event {
                     session_id: id.into(),
                 },
                 None => other(),
+            },
+            "client_perform_requested" => match (str_at(inner, "call_id"), str_at(inner, "action"))
+            {
+                (Some(call_id), Some(action)) => Self::PerformRequested(PerformRequest {
+                    call_id: call_id.into(),
+                    action: action.into(),
+                    args: field(inner, "args").clone(),
+                    session_id: str_at(inner, "session_id").map(String::from),
+                    block_id: str_at(inner, "block_id").map(String::from),
+                }),
+                _ => other(),
             },
             "session_event" => match str_at(inner, "session_id") {
                 Some(id) => Self::Session {
@@ -252,6 +285,51 @@ mod tests {
                 "payload": {"session_id": "session:s1", "event": event}
             }
         })
+    }
+
+    #[test]
+    fn reads_perform_requests() {
+        // As Rex sends it for `rex open https://example.com`.
+        let frame = json!({
+            "type": "event",
+            "seq": 1,
+            "payload": {
+                "type": "client_perform_requested",
+                "payload": {
+                    "call_id": "1",
+                    "action": "client.url.open",
+                    "args": {"url": "https://example.com"},
+                    "origin": "cli",
+                    "session_id": "session:s1",
+                    "block_id": "block:b1",
+                    "requester": {"client_id": "client:c1", "info": {"kind": "cli"}}
+                }
+            }
+        });
+        assert_eq!(
+            Event::from_frame(&frame),
+            Some(Event::PerformRequested(PerformRequest {
+                call_id: "1".into(),
+                action: "client.url.open".into(),
+                args: json!({"url": "https://example.com"}),
+                session_id: Some("session:s1".into()),
+                block_id: Some("block:b1".into()),
+            }))
+        );
+
+        let no_call_id = json!({
+            "type": "event",
+            "payload": {
+                "type": "client_perform_requested",
+                "payload": {"action": "client.url.open"}
+            }
+        });
+        assert_eq!(
+            Event::from_frame(&no_call_id),
+            Some(Event::Other {
+                kind: "client_perform_requested".into()
+            })
+        );
     }
 
     fn block_event(name: &str, payload: Value) -> Option<BlockEvent> {

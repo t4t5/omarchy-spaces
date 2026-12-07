@@ -480,6 +480,39 @@ impl RexControl {
         self.send_request("block.method", payload).map(drop)
     }
 
+    // Clients.
+
+    /// Makes this client the owner of a block in an attached session
+    /// (`session.own_block`), taking it from any other owner. Rex sends the
+    /// owner what `rex open` run in the block asks for, and applies its
+    /// resizes at once.
+    pub fn own_block(&mut self, session_id: &str, block_id: &str) -> Result<()> {
+        self.call(
+            "session.own_block",
+            json!({ "session_id": session_id, "block_ids": [block_id], "mode": "take" }),
+        )?;
+        Ok(())
+    }
+
+    /// Answers an [`Event::PerformRequested`] (`client.reply`) without waiting
+    /// for Rex's reply: `Ok` with what the action returned (`null` for
+    /// nothing), or `Err` with an error code such as `not_found`,
+    /// `not_supported` or `internal` and a message for people.
+    pub fn send_reply(
+        &mut self,
+        call_id: &str,
+        result: std::result::Result<Value, (&str, &str)>,
+    ) -> Result<()> {
+        let payload = match result {
+            Ok(value) => json!({ "call_id": call_id, "result": value }),
+            Err((code, message)) => json!({
+                "call_id": call_id,
+                "error": { "code": code, "message": message },
+            }),
+        };
+        self.send_request("client.reply", payload).map(drop)
+    }
+
     // Events.
 
     /// Waits for the next event, up to the timeout set by

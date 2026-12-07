@@ -6,22 +6,28 @@
 //!   any outer terminal or proxy stays in sync across reconnects.
 //! - Advertises a resume command via OSC 7577 when `AttachHooks::restore_argv`
 //!   returns one and `OSC7577_TOKEN` is set in the environment.
+//! - Claims the block (`session.own_block`) and opens what `rex open` run in it
+//!   asks for through `AttachHooks::open_url`.
 //! - Exits immediately if Rex confirms the block is gone, while staying open
 //!   and reconnecting with backoff if the server is temporarily unreachable.
 
 use std::fs;
 use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rawtty::{HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
 use rex_client::{
-    BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, ProcessInfo,
-    ProgramStatusRecord, RexControl, SessionEvent, open_terminal_stream,
+    BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, PerformRequest,
+    ProcessInfo, ProgramStatusRecord, RexControl, SessionEvent, open_terminal_stream,
 };
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
+use serde_json::Value;
 
 use crate::error::{Error, Result, TerminalContext};
 use crate::lookup::{AttachLookup, connect_for_attach, destroy_if_empty, find_block_session};
@@ -110,6 +116,36 @@ pub trait AttachHooks {
     fn should_close_on_hangup(&self) -> bool {
         true
     }
+
+    /// Opens `url` on this machine, for `rex open` run in the attached block.
+    /// Return a message for `rex open` to print if it can't. The default is
+    /// [`open_with_system`].
+    fn open_url(&mut self, url: &str) -> std::result::Result<(), String> {
+        open_with_system(url)
+    }
+}
+
+/// Opens `url` with `open` on macOS and `xdg-open` elsewhere, without waiting
+/// for it. It runs in its own process group, so that closing the terminal
+/// doesn't take a browser it started down with it.
+pub fn open_with_system(url: &str) -> std::result::Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| format!("can't run {program}: {err}"))?;
+    // A browser that wasn't running yet can keep the opener waiting for as
+    // long as it stays open.
+    thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Default no-op [`AttachHooks`] implementation.
@@ -216,6 +252,9 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
     let stdin = io::stdin();
 
     'reconnect: loop {
+        // Owning the block makes `rex open` run in it come to this client.
+        let _ = ctrl.own_block(&session_id, &block_id);
+
         // Seed process, cwd, and status before opening the data stream.
         if let Ok(process) = ctrl.block_process(&session_id, &block_id) {
             tracker.apply_process(&process);
@@ -295,6 +334,10 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
         let mut outcome: Option<LoopOutcome> = None;
         let mut state_dirty = false;
         for ev in ctrl.take_events() {
+            if let Event::PerformRequested(req) = &ev {
+                answer_perform(&mut ctrl, req, opts.endpoint.is_remote(), hooks);
+                continue;
+            }
             let ev_out = tracker.apply_event(&ev);
             if !ev_out.osc_7501.is_empty() {
                 let _ = write_all_fd(io::stdout(), &ev_out.osc_7501);
@@ -335,6 +378,9 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                 loop {
                     match ctrl.try_next_event() {
                         Ok(None) => break,
+                        Ok(Some(Event::PerformRequested(req))) => {
+                            answer_perform(&mut ctrl, &req, opts.endpoint.is_remote(), hooks);
+                        }
                         Ok(Some(event)) => {
                             if let Some(exit) = handle_event(&event, &mut tracker, hooks) {
                                 outcome = Some(LoopOutcome::from(exit));
@@ -850,6 +896,71 @@ fn handle_event(
     outcome.exit
 }
 
+/// The action `rex open` asks the block's owner to perform.
+const OPEN_URL_ACTION: &str = "client.url.open";
+
+/// Performs what another client asked of this one, and answers it.
+fn answer_perform(
+    ctrl: &mut RexControl,
+    req: &PerformRequest,
+    remote: bool,
+    hooks: &mut dyn AttachHooks,
+) {
+    let result = if req.action == OPEN_URL_ACTION {
+        url_to_open(&req.args, remote, hooks.client_label())
+            .and_then(|url| hooks.open_url(url).map_err(|message| ("internal", message)))
+    } else {
+        Err((
+            "not_found",
+            format!("{} doesn't offer {}", hooks.client_label(), req.action),
+        ))
+    };
+    let _ = ctrl.send_reply(
+        &req.call_id,
+        match &result {
+            Ok(()) => Ok(Value::Null),
+            Err((code, message)) => Err((code, message.as_str())),
+        },
+    );
+}
+
+/// The URL a `client.url.open` request asks for, if this client will open
+/// it. A remote server may only ask for web and mail links: its file URLs
+/// name files on its machine, and other schemes could start any program
+/// registered for them here.
+fn url_to_open<'a>(
+    args: &'a Value,
+    remote: bool,
+    label: &str,
+) -> std::result::Result<&'a str, (&'static str, String)> {
+    let Some(url) = args.get("url").and_then(Value::as_str) else {
+        return Err(("bad_request", "no url to open".into()));
+    };
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .filter(|s| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    match scheme.as_deref() {
+        None => Err(("bad_request", format!("{url} is not a URL"))),
+        Some(_) if !remote => Ok(url),
+        Some("http" | "https" | "mailto") => Ok(url),
+        Some("file") => Err((
+            "not_supported",
+            format!("{label} can't open files from a remote Rex server yet"),
+        )),
+        Some(scheme) => Err((
+            "refused",
+            format!(
+                "{label} opens only http, https and mailto links from a remote Rex server, not {scheme}:"
+            ),
+        )),
+    }
+}
+
 /// Emits an OSC 7577 resume report without `cwd` (attach's own cwd is local,
 /// and a remote folder would make the outer terminal drop the resume).
 fn emit_osc_7577_report(pid: u32, argv: &[String], token: &str) {
@@ -1094,7 +1205,38 @@ impl BlockTracker {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn opens_any_url_from_a_local_server_but_only_web_links_from_a_remote_one() {
+        let open = |url: &str, remote| {
+            url_to_open(&json!({ "url": url }), remote, "rex-attach")
+                .map(String::from)
+                .map_err(|(code, _)| code)
+        };
+        for url in [
+            "https://example.com",
+            "http://localhost:3000/callback",
+            "mailto:a@example.com",
+        ] {
+            assert_eq!(open(url, false), Ok(url.into()));
+            assert_eq!(open(url, true), Ok(url.into()));
+        }
+        assert_eq!(
+            open("file:///tmp/report.pdf", false),
+            Ok("file:///tmp/report.pdf".into())
+        );
+        assert_eq!(open("file:///tmp/report.pdf", true), Err("not_supported"));
+        assert_eq!(open("ssh://example.com", true), Err("refused"));
+        assert_eq!(open("--help", false), Err("bad_request"));
+        assert_eq!(open("no scheme", false), Err("bad_request"));
+        assert_eq!(
+            url_to_open(&json!({}), false, "rex-attach").map_err(|(code, _)| code),
+            Err("bad_request")
+        );
+    }
 
     fn in_block(event: BlockEvent) -> Event {
         Event::Session {

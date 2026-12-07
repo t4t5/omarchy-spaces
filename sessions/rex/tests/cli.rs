@@ -208,6 +208,7 @@ fn attach_replays_vt_emits_osc_7501_and_exits_on_child_exited() {
                 }
                 // Its session stays, with its space.
                 "block.close" => json!({}),
+                "session.own_block" => json!({}),
                 other => panic!("unexpected method {other}"),
             };
             let resp = json!({
@@ -509,6 +510,7 @@ esac
                 }
                 // Its session stays, with its space.
                 "block.close" => json!({}),
+                "session.own_block" => json!({}),
                 other => panic!("unexpected method {other}"),
             };
             ws_send(
@@ -713,6 +715,7 @@ esac
                     continue;
                 }
                 "block.close" => json!({}),
+                "session.own_block" => json!({}),
                 other => panic!("unexpected method {other}"),
             };
             ws_send(
@@ -836,6 +839,7 @@ fn attach_closes_block_immediately_on_child_exited_in_multi_block_session() {
                     closed_block = true;
                     json!({})
                 }
+                "session.own_block" => json!({}),
                 other => panic!("unexpected method {other}"),
             };
             ws_send(
