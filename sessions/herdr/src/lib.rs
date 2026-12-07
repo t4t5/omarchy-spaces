@@ -7,6 +7,7 @@
 
 pub mod attach;
 pub mod commands;
+pub mod daemon;
 pub mod doc;
 pub mod hc;
 pub mod spaces;

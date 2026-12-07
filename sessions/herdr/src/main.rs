@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use space_herdr::{attach, commands};
+use space_herdr::{attach, commands, daemon};
 use space_session::windows_dir;
 
 #[derive(Debug, Parser)]
@@ -80,10 +80,16 @@ fn main() -> ExitCode {
             reconnect: !no_reconnect,
         }),
         Cmd::Ls { json } => commands::ls(cli.session, json),
-        Cmd::Daemon { .. } => {
-            eprintln!("space-herdr: `daemon` is not implemented yet");
-            return ExitCode::FAILURE;
-        }
+        Cmd::Daemon {
+            adopt_new_spaces,
+            no_adopt,
+            no_close,
+        } => daemon::run(daemon::DaemonOptions {
+            session: cli.session,
+            adopt: !no_adopt,
+            adopt_new_spaces,
+            close_on_missing: !no_close,
+        }),
     };
 
     match result {
