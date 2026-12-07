@@ -15,15 +15,15 @@ pub use protocol::{
     WindowReport, deserialize_restore,
 };
 pub use runtime::{
-    ReportGuard, build_interactive_argv, build_resume_interactive_argv, group_id, groups_dir,
-    hyprland_alive, is_known_shell_path, list_live_groups, list_live_providers, list_live_reports,
-    parse_etc_shells, process_started, providers_dir, read_window_report, remove_group_report,
-    remove_provider_report, should_close_on_hangup, shutting_down, user_shell, valid_group_id,
-    valid_group_name, valid_provider_id, windows_dir, write_group_report, write_provider_report,
-    write_window_report,
+    ReportGuard, build_interactive_argv, build_resume_interactive_argv, current_exe_string,
+    exec_local_shell, group_id, groups_dir, hyprland_alive, is_known_shell_path, list_live_groups,
+    list_live_providers, list_live_reports, parse_etc_shells, process_started, providers_dir,
+    read_window_report, remove_group_report, remove_provider_report, should_close_on_hangup,
+    shutting_down, user_shell, valid_group_id, valid_group_name, valid_provider_id, windows_dir,
+    write_group_report, write_provider_report, write_window_report,
 };
 pub use spaces::{
-    CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, SpaceEvent, SpaceInfo, SpaceList,
-    TabInfo, TerminalInfo, WindowInfo,
+    CreatedSpace, CreatedTab, CreatedTerminal, CurrentPlace, GROUP_META_KEY, SpaceEvent, SpaceInfo,
+    SpaceList, SpacesCache, TabInfo, TerminalInfo, WindowInfo,
 };
 pub use tty::{ExitReason, HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};

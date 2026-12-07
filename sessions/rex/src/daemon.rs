@@ -28,9 +28,10 @@ use rex_client as client;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use space_session::{
-    GroupAction, GroupReport, Handle, ProviderHosts, ProviderReport, WindowReport, groups_dir,
-    hyprland_alive, list_live_reports, process_started, providers_dir, remove_group_report,
-    remove_provider_report, shutting_down, windows_dir, write_group_report, write_provider_report,
+    GroupAction, GroupReport, Handle, ProviderHosts, ProviderReport, SpacesCache, WindowReport,
+    groups_dir, hyprland_alive, list_live_reports, process_started, providers_dir,
+    remove_group_report, remove_provider_report, shutting_down, windows_dir, write_group_report,
+    write_provider_report,
 };
 
 use crate::attach::{current_exe_string, restore_argv};
@@ -1317,63 +1318,6 @@ struct ServerWorker {
     stop: Arc<AtomicBool>,
 }
 
-/// Cached Spaces state so dynamically added remote workers can be seeded with
-/// the latest snapshot without reconnecting `space events`.
-#[derive(Default)]
-struct SpacesCache {
-    ready: bool,
-    restoring: bool,
-    spaces: BTreeMap<String, SpaceInfo>,
-}
-
-impl SpacesCache {
-    fn apply(&mut self, event: &SpaceEvent) {
-        match event {
-            SpaceEvent::Snapshot { restoring, spaces } => {
-                self.ready = true;
-                self.restoring = *restoring;
-                self.spaces.clear();
-                for space in spaces {
-                    self.spaces.insert(space.id.clone(), space.clone());
-                }
-            }
-            SpaceEvent::SpaceCreated(space) | SpaceEvent::SpaceChanged { space, .. } => {
-                self.spaces.insert(space.id.clone(), space.clone());
-            }
-            SpaceEvent::SpaceRemoved { id } => {
-                self.spaces.remove(id);
-            }
-            SpaceEvent::RestoreStarted => {
-                self.restoring = true;
-            }
-            SpaceEvent::RestoreFinished => {
-                self.restoring = false;
-            }
-            SpaceEvent::TabChanged { space, tab } => {
-                if let Some(s) = self.spaces.get_mut(space) {
-                    match s.tabs.iter_mut().find(|t| t.id == tab.id) {
-                        Some(existing) => *existing = tab.clone(),
-                        None => s.tabs.push(tab.clone()),
-                    }
-                }
-            }
-            SpaceEvent::TabRemoved { space, id } => {
-                if let Some(s) = self.spaces.get_mut(space) {
-                    s.tabs.retain(|t| t.id != *id);
-                }
-            }
-            SpaceEvent::Other => {}
-        }
-    }
-
-    fn snapshot_event(&self) -> SpaceEvent {
-        SpaceEvent::Snapshot {
-            restoring: self.restoring,
-            spaces: self.spaces.values().cloned().collect(),
-        }
-    }
-}
-
 fn spawn_rex_watcher(
     tx: mpsc::Sender<DaemonMsg>,
     host: Option<String>,
@@ -1610,7 +1554,7 @@ fn sync_hosts(
             CLOSE_DEBOUNCE,
             REMOTE_NEW_BLOCK_GRACE,
         );
-        if spaces_cache.ready {
+        if spaces_cache.ready() {
             reconciler.on_space_event(spaces_cache.snapshot_event(), now);
         }
         spawn_rex_watcher(

@@ -3,7 +3,6 @@
 //! Wires `windows/<pid>.json` reporting, `space-rex attach` restore argvs, and
 //! Hyprland/shutdown-aware hangup checks into [`rex_attach::run_with_hooks`].
 
-use std::env;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -27,11 +26,7 @@ pub struct AttachOptions {
 
 /// Returns the absolute path to the current `space-rex` executable.
 pub fn current_exe_string() -> String {
-    env::current_exe()
-        .ok()
-        .and_then(|p| p.into_os_string().into_string().ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "space-rex".into())
+    space_session::current_exe_string("space-rex")
 }
 
 /// Builds the absolute `restore` argv Spaces should run under

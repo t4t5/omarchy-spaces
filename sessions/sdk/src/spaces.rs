@@ -1,13 +1,23 @@
-//! Typed Rust structures for Spaces' public JSON interfaces (`space ls --json`,
-//! `space current --json`, `space new/tab/terminal --json`, and `space events`).
+//! Typed Rust structures, event cache, and thin CLI client for Spaces' public
+//! interfaces (`space ls --json`, `space current --json`,
+//! `space new/tab/terminal --json`, `space meta`, `space rename`, and
+//! `space events`).
 
 use std::collections::BTreeMap;
+use std::env;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::protocol::Handle;
+
+/// General Spaces sidebar group metadata key (`space.meta["group"]`).
+pub const GROUP_META_KEY: &str = "group";
 
 fn null_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -239,6 +249,264 @@ impl SpaceEvent {
     }
 }
 
+/// Cached live Spaces state updated from [`SpaceEvent`]s, so daemons can seed
+/// new workers or inspect the latest snapshot without reconnecting
+/// `space events`.
+#[derive(Debug, Default, Clone)]
+pub struct SpacesCache {
+    ready: bool,
+    restoring: bool,
+    spaces: BTreeMap<String, SpaceInfo>,
+}
+
+impl SpacesCache {
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn restoring(&self) -> bool {
+        self.restoring
+    }
+
+    pub fn spaces(&self) -> &BTreeMap<String, SpaceInfo> {
+        &self.spaces
+    }
+
+    pub fn apply(&mut self, event: &SpaceEvent) {
+        match event {
+            SpaceEvent::Snapshot { restoring, spaces } => {
+                self.ready = true;
+                self.restoring = *restoring;
+                self.spaces.clear();
+                for space in spaces {
+                    self.spaces.insert(space.id.clone(), space.clone());
+                }
+            }
+            SpaceEvent::SpaceCreated(space) | SpaceEvent::SpaceChanged { space, .. } => {
+                self.spaces.insert(space.id.clone(), space.clone());
+            }
+            SpaceEvent::SpaceRemoved { id } => {
+                self.spaces.remove(id);
+            }
+            SpaceEvent::RestoreStarted => {
+                self.restoring = true;
+            }
+            SpaceEvent::RestoreFinished => {
+                self.restoring = false;
+            }
+            SpaceEvent::TabChanged { space, tab } => {
+                if let Some(s) = self.spaces.get_mut(space) {
+                    match s.tabs.iter_mut().find(|t| t.id == tab.id) {
+                        Some(existing) => *existing = tab.clone(),
+                        None => s.tabs.push(tab.clone()),
+                    }
+                }
+            }
+            SpaceEvent::TabRemoved { space, id } => {
+                if let Some(s) = self.spaces.get_mut(space) {
+                    s.tabs.retain(|t| t.id != *id);
+                }
+            }
+            SpaceEvent::Other => {}
+        }
+    }
+
+    pub fn snapshot_event(&self) -> SpaceEvent {
+        SpaceEvent::Snapshot {
+            restoring: self.restoring,
+            spaces: self.spaces.values().cloned().collect(),
+        }
+    }
+}
+
+/// Resolves the `space` CLI binary, preferring a sibling next to the current
+/// executable over `PATH` (since `systemd --user` may not include
+/// `~/.cargo/bin` or `~/.local/bin`). `SPACES_BIN` overrides both, for tests.
+pub fn space_bin() -> PathBuf {
+    if let Some(path) = env::var_os("SPACES_BIN").filter(|s| !s.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("space");
+        if is_executable_file(&sibling) {
+            return sibling;
+        }
+    }
+    PathBuf::from("space")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+pub fn ls() -> Result<SpaceList> {
+    let out = run_space(&["ls", "--json"])?;
+    serde_json::from_str(&out).context("parsing `space ls --json`")
+}
+
+pub fn current() -> Result<CurrentPlace> {
+    let out = run_space(&["current", "--json"])?;
+    serde_json::from_str(&out).context("parsing `space current --json`")
+}
+
+pub fn new_space(
+    dir: Option<&Path>,
+    name: Option<&str>,
+    silent: bool,
+    exec_argv: &[String],
+) -> Result<CreatedSpace> {
+    let mut args: Vec<String> = vec!["new".into(), "--json".into()];
+    if silent {
+        args.push("--silent".into());
+    }
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        args.push("--name".into());
+        args.push(name.to_string());
+    }
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if !exec_argv.is_empty() {
+        args.push("--exec".into());
+        args.push("--".into());
+        args.extend(exec_argv.iter().cloned());
+    }
+    let out = run_space_owned(&args)?;
+    serde_json::from_str(&out).context("parsing `space new --json`")
+}
+
+pub fn new_tab(
+    space: &str,
+    dir: Option<&Path>,
+    name: Option<&str>,
+    silent: bool,
+    exec_argv: &[String],
+) -> Result<CreatedTab> {
+    let mut args: Vec<String> = vec![
+        "tab".into(),
+        "new".into(),
+        "-s".into(),
+        space.to_string(),
+        "--json".into(),
+    ];
+    if silent {
+        args.push("--silent".into());
+    }
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        args.push("--name".into());
+        args.push(name.to_string());
+    }
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        args.push("--dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if !exec_argv.is_empty() {
+        args.push("--exec".into());
+        args.push("--".into());
+        args.extend(exec_argv.iter().cloned());
+    }
+    let out = run_space_owned(&args)?;
+    serde_json::from_str(&out).context("parsing `space tab new --json`")
+}
+
+pub fn open_terminal(
+    space: Option<&str>,
+    beside: Option<&str>,
+    silent: bool,
+    exec_argv: &[String],
+) -> Result<CreatedTerminal> {
+    let mut args: Vec<String> = vec!["terminal".into(), "--json".into()];
+    if let Some(beside) = beside {
+        args.push("--beside".into());
+        args.push(beside.to_string());
+    } else if let Some(space) = space {
+        args.push("-s".into());
+        args.push(space.to_string());
+    }
+    if silent {
+        args.push("--silent".into());
+    }
+    if !exec_argv.is_empty() {
+        args.push("--exec".into());
+        args.push("--".into());
+        args.extend(exec_argv.iter().cloned());
+    }
+    let out = run_space_owned(&args)?;
+    serde_json::from_str(&out).context("parsing `space terminal --json`")
+}
+
+/// Names space `space`; an empty `name` has it called after its folder again.
+pub fn rename_space(space: &str, name: &str) -> Result<()> {
+    let _ = run_space(&["rename", "--", space, name])?;
+    Ok(())
+}
+
+/// Names tab `tab` (an id such as `s1:2`); an empty `name` unnames it.
+pub fn rename_tab(tab: &str, name: &str) -> Result<()> {
+    let _ = run_space(&["tab", "rename", "--", tab, name])?;
+    Ok(())
+}
+
+pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {
+    let _ = run_space(&["meta", "set", "-s", space, key, value])?;
+    Ok(())
+}
+
+pub fn remove_meta(space: &str, key: &str) -> Result<()> {
+    let _ = run_space(&["meta", "rm", "-s", space, key])?;
+    Ok(())
+}
+
+/// Closes space `space` and whatever is still open in it.
+pub fn close_space(space: &str) -> Result<()> {
+    let _ = run_space(&["close", "--", space])?;
+    Ok(())
+}
+
+pub fn spawn_events() -> Result<(Child, impl Iterator<Item = Result<SpaceEvent>>)> {
+    let mut child = Command::new(space_bin())
+        .arg("events")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("spawning `space events`")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("`space events` has no stdout")?;
+    let lines = BufReader::new(stdout).lines().map(|line| {
+        let line = line.context("reading `space events`")?;
+        SpaceEvent::parse_line(&line)
+    });
+    Ok((child, lines))
+}
+
+fn run_space(args: &[&str]) -> Result<String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    run_space_owned(&owned)
+}
+
+fn run_space_owned(args: &[String]) -> Result<String> {
+    let output = Command::new(space_bin())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running `space {}`", args.join(" ")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("`space {}` exited with {}", args.join(" "), output.status);
+        }
+        bail!("`space {}` failed: {msg}", args.join(" "));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +581,71 @@ mod tests {
             )
             .unwrap(),
             SpaceEvent::SpaceRemoved { id: "s1".into() }
+        );
+    }
+
+    #[test]
+    fn spaces_cache_tracks_events_and_snapshots() {
+        let mut cache = SpacesCache::default();
+        assert!(!cache.ready());
+
+        let s1 = SpaceInfo {
+            id: "s1".into(),
+            label: "app".into(),
+            named: false,
+            meta: BTreeMap::new(),
+            windows: Vec::new(),
+            tabs: vec![TabInfo {
+                id: "s1:1".into(),
+                label: "zsh".into(),
+                named: false,
+            }],
+        };
+        cache.apply(&SpaceEvent::Snapshot {
+            restoring: true,
+            spaces: vec![s1.clone()],
+        });
+        assert!(cache.ready());
+        assert!(cache.restoring());
+        assert_eq!(cache.spaces().len(), 1);
+
+        cache.apply(&SpaceEvent::RestoreFinished);
+        assert!(!cache.restoring());
+
+        cache.apply(&SpaceEvent::TabChanged {
+            space: "s1".into(),
+            tab: TabInfo {
+                id: "s1:1".into(),
+                label: "editor".into(),
+                named: true,
+            },
+        });
+        assert_eq!(cache.spaces()["s1"].tab_name("s1:1"), Some("editor"));
+
+        cache.apply(&SpaceEvent::TabRemoved {
+            space: "s1".into(),
+            id: "s1:1".into(),
+        });
+        assert!(cache.spaces()["s1"].tabs.is_empty());
+
+        let s2 = SpaceInfo {
+            id: "s2".into(),
+            label: "api".into(),
+            named: true,
+            meta: BTreeMap::new(),
+            windows: Vec::new(),
+            tabs: Vec::new(),
+        };
+        cache.apply(&SpaceEvent::SpaceCreated(s2));
+        assert_eq!(cache.spaces().len(), 2);
+
+        cache.apply(&SpaceEvent::SpaceRemoved { id: "s1".into() });
+        assert_eq!(
+            cache.snapshot_event(),
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: vec![cache.spaces()["s2"].clone()],
+            }
         );
     }
 }
