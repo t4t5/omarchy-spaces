@@ -21,4 +21,5 @@ signal-hook = { version = "0.4.6", default-features = false, features = ["iterat
 space-session = { path = "../sdk" }
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3.27.0"

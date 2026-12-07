@@ -43,7 +43,7 @@ For advanced workflows, check out [all the key bindings you can add](docs/guide/
 - <kbd>Super</kbd> <kbd>1</kbd>–<kbd>0</kbd> goes to a tab. Click **+** to open a new one.
 - Right-click a space or a tab to rename or close it.
 
-For persistent sessions, you can [hook up your Spaces to Rex](docs/guide/rex.md) and follow your terminals on your phone.
+For persistent sessions, you can hook up your Spaces to [Rex](docs/guide/rex.md) or [Herdr](docs/guide/herdr.md) and follow your terminals from the companion apps.
 
 For everything else, check out the [docs](docs/README.md).
 

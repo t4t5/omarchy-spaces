@@ -20,6 +20,20 @@ rex-uninstall:
     cargo uninstall space-rex 2>/dev/null || true
     echo 'Removed space-rex and space-rex.service. Remove any [terminal] wrapper = ["space", "rex", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
 
+# Build space-herdr from this checkout and enable its background daemon (leaves your keybindings untouched)
+herdr-install:
+    scripts/herdr-install.sh
+
+# Stop and remove space-herdr and its user service
+herdr-uninstall:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    systemctl --user disable --now space-herdr.service 2>/dev/null || true
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-herdr.service"
+    systemctl --user daemon-reload 2>/dev/null || true
+    cargo uninstall space-herdr 2>/dev/null || true
+    echo 'Removed space-herdr and space-herdr.service. Remove any [terminal] wrapper = ["space", "herdr", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
+
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:
     # Not into one that `omarchy plugin add` put there.
@@ -85,13 +99,13 @@ bump version:
     #!/usr/bin/env bash
     set -euo pipefail
     [[ {{quote(version)}} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Give a version such as 0.2.0, without the v" >&2; exit 1; }
-    sed -i 's/^version = ".*"$/version = "{{version}}"/' Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml
-    for pkg in omarchy-spaces space-session space-rex; do
+    sed -i 's/^version = ".*"$/version = "{{version}}"/' Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml sessions/herdr/Cargo.toml
+    for pkg in omarchy-spaces space-session space-rex space-herdr; do
       sed -i "/^name = \"$pkg\"$/{n;s/^version = \".*\"$/version = \"{{version}}\"/}" Cargo.lock
     done
     # install.sh reads it with a sed of its own, so the line stays as it is.
     sed -i 's/^  "version": ".*",$/  "version": "{{version}}",/' manifest.json
-    git commit --quiet -m "Release {{version}}" -- Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml Cargo.lock manifest.json
+    git commit --quiet -m "Release {{version}}" -- Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml sessions/herdr/Cargo.toml Cargo.lock manifest.json
     git tag v{{version}}
     git show --stat --oneline HEAD
 
