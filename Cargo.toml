@@ -7,6 +7,7 @@ members = [
     "crates/rex-attach",
     "sessions/sdk",
     "sessions/rex",
+    "sessions/herdr",
 ]
 resolver = "3"
 

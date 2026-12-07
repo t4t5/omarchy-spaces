@@ -1,0 +1,23 @@
+[package]
+name = "space-herdr"
+version = "0.4.0"
+edition = "2024"
+description = "Herdr (herdr-core / hc) session provider for Omarchy Spaces"
+license = "MIT"
+repository = "https://github.com/t4t5/omarchy-spaces"
+publish = false
+
+[[bin]]
+name = "space-herdr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.9", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
+space-session = { path = "../sdk" }
+
+[dev-dependencies]
+tempfile = "3.27.0"
