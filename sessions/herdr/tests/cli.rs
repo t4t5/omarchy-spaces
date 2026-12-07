@@ -68,7 +68,8 @@ if cmd == "connect":
         def handle(st):
             if method == "terminal.run":
                 st["next_id"] = st.get("next_id", 1) + 1
-                addr = f"t{{st['next_id']}}"
+                prefix = f"{{params['on']}}/" if params.get("on") else ""
+                addr = f"{{prefix}}t{{st['next_id']}}"
                 term = {{
                     "address": addr,
                     "state": "live",
@@ -79,6 +80,14 @@ if cmd == "connect":
                 }}
                 st["terminals"][addr] = term
                 return {{"result": {{"address": addr, "state": "live"}}}}
+            if method == "machine.list":
+                return {{"result": {{"machines": list(st.get("machines", {{}}).values())}}}}
+            if method == "machine.connect":
+                m = st.get("machines", {{}}).get(params["machine"], {{"name": params["machine"], "target": params["machine"], "state": "connected"}})
+                return {{"result": m}}
+            if method == "machine.rm":
+                st.get("machines", {{}}).pop(params["machine"], None)
+                return {{"result": {{"removed": True}}}}
             if method == "terminal.list":
                 return {{"result": {{"terminals": list(st["terminals"].values())}}}}
             if method == "terminal.get":
@@ -131,6 +140,17 @@ elif cmd == "attach":
                     reports.append(json.load(rf))
     log({{"attach": sys.argv[2:], "reports": reports}})
     time.sleep(0.05)
+    sys.exit(0)
+elif cmd == "machine" and len(sys.argv) >= 3 and sys.argv[2] == "add":
+    target = sys.argv[-1]
+    name = target.split("@")[-1].split(":")[0]
+    def add_m(st):
+        st.setdefault("machines", {{}})[name] = {{
+            "name": name, "target": target, "id": f"id-{{name}}", "host": name, "version": "0.1.23", "state": "connected"
+        }}
+        return st["machines"][name]
+    m = with_state(add_m)
+    print(json.dumps(m), flush=True)
     sys.exit(0)
 else:
     sys.exit(1)
@@ -246,7 +266,10 @@ elif args[:2] == ["ls", "--json"]:
         .iter()
         .find(|e| e["rpc"] == "terminal.run")
         .expect("terminal.run called");
-    assert_eq!(run_call["params"]["cwd"], workdir.to_string_lossy().as_ref());
+    assert_eq!(
+        run_call["params"]["cwd"],
+        workdir.to_string_lossy().as_ref()
+    );
     assert_eq!(run_call["params"]["env"]["SPACE_ID"], "s1");
     assert!(
         run_call["params"]["env"].get("OSC7577_TOKEN").is_none(),
@@ -512,7 +535,10 @@ else:
     let _ = daemon.kill();
     let _ = daemon.wait();
 
-    assert!(renamed, "daemon should sync space rename s1 -> webapp into herdr-app doc");
+    assert!(
+        renamed,
+        "daemon should sync space rename s1 -> webapp into herdr-app doc"
+    );
     assert!(
         adopted,
         "daemon should adopt t2 via `space tab new --name logs`, got: {:?}",
@@ -642,7 +668,10 @@ fn real_hc_ls_attach_restart_and_sighup() {
     while Instant::now() < deadline && !report_path.exists() {
         thread::sleep(Duration::from_millis(50));
     }
-    assert!(report_path.exists(), "expected window report at {report_path:?}");
+    assert!(
+        report_path.exists(),
+        "expected window report at {report_path:?}"
+    );
     let rep: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(rep["session"], json!({"provider": "herdr", "token": addr}));
 
@@ -664,11 +693,20 @@ fn real_hc_ls_attach_restart_and_sighup() {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
         }
-        assert!(Instant::now() < exit_deadline, "timed out waiting for SIGHUP exit");
+        assert!(
+            Instant::now() < exit_deadline,
+            "timed out waiting for SIGHUP exit"
+        );
         thread::sleep(Duration::from_millis(50));
     };
-    assert!(status.success(), "expected exit 0 after SIGHUP, got {status:?}");
-    assert!(!report_path.exists(), "window report should be cleaned up on exit");
+    assert!(
+        status.success(),
+        "expected exit 0 after SIGHUP, got {status:?}"
+    );
+    assert!(
+        !report_path.exists(),
+        "window report should be cleaned up on exit"
+    );
 
     let get_out = hc_cmd(&["get", &addr, "--json"]);
     assert!(get_out.status.success());
@@ -678,4 +716,234 @@ fn real_hc_ls_attach_restart_and_sighup() {
     let _ = hc_cmd(&["kill", &addr]);
     let _ = hc_cmd(&["server", "stop"]);
     drop(drain);
+}
+
+#[test]
+fn daemon_publishes_provider_and_machine_groups_and_adopts_remote_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.json");
+    let hc_log = dir.path().join("hc.log");
+    let space_log = dir.path().join("space.log");
+    fs::write(
+        &state,
+        serde_json::to_string(&json!({
+            "next_id": 7,
+            "machines": {
+                "vps": {
+                    "name": "vps",
+                    "target": "root@vps",
+                    "id": "m-vps",
+                    "host": "vps",
+                    "version": "0.1.23",
+                    "state": "connected"
+                }
+            },
+            "terminals": {
+                "vps/t7": {
+                    "address": "vps/t7",
+                    "state": "live",
+                    "cwd": "/srv/api",
+                    "labels": {"herdr.space": "sp-vps"}
+                }
+            },
+            "doc": {
+                "spaces": [{
+                    "id": "sp-vps",
+                    "name": "api",
+                    "folder": "/srv/api",
+                    "tabs": [{
+                        "id": "tb-1",
+                        "name": "",
+                        "root": {
+                            "id": "tb-1",
+                            "type": "row",
+                            "children": [{"id": "p-1", "type": "block", "content": {"terminal": "vps/t7"}}]
+                        }
+                    }]
+                }]
+            },
+            "doc_version": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mock_hc = write_mock_hc(dir.path(), &state, &hc_log);
+
+    let mock_space = dir.path().join("mock-space");
+    write_exec(
+        &mock_space,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys, time
+args = sys.argv[1:]
+if args == ["events"]:
+    print(json.dumps({{"version": 2, "seq": 0, "type": "snapshot", "restoring": False, "spaces": []}}), flush=True)
+    while True:
+        time.sleep(0.2)
+else:
+    with open({log:?}, "a") as f:
+        f.write(json.dumps(args) + "\n")
+    if args[:1] == ["new"]:
+        print(json.dumps({{"id": "s1", "tab": "s1:1", "window": "0x1"}}))
+"#,
+            log = space_log.to_string_lossy(),
+        ),
+    );
+
+    let hypr_sig = "test-sig-remote";
+    let hypr_dir = dir.path().join("hypr").join(hypr_sig);
+    fs::create_dir_all(&hypr_dir).unwrap();
+    let hypr_listener = UnixListener::bind(hypr_dir.join(".socket.sock")).unwrap();
+    thread::spawn(move || {
+        for stream in hypr_listener.incoming().flatten() {
+            let mut s = stream;
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"{\"id\":1}\n");
+        }
+    });
+
+    let mut daemon: Child = Command::new(space_herdr_bin())
+        .arg("daemon")
+        .env("SPACES_HC_BIN", &mock_hc)
+        .env("SPACES_BIN", &mock_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("HYPRLAND_INSTANCE_SIGNATURE", hypr_sig)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let provider_path = dir
+        .path()
+        .join("omarchy-spaces")
+        .join("providers")
+        .join("herdr.json");
+    let group_path = dir
+        .path()
+        .join("omarchy-spaces")
+        .join("groups")
+        .join("herdr.vps.json");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut adopted_remote = false;
+    while Instant::now() < deadline {
+        if provider_path.exists() && group_path.exists() {
+            let calls = read_jsonl(&space_log);
+            adopted_remote =
+                calls.contains(&json!(["meta", "set", "-s", "s1", "herdr.machine", "vps"]))
+                    && calls.contains(&json!(["meta", "set", "-s", "s1", "group", "herdr.vps"]));
+            if adopted_remote {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(provider_path.exists(), "providers/herdr.json should exist");
+    let prov: Value = serde_json::from_str(&fs::read_to_string(&provider_path).unwrap()).unwrap();
+    assert_eq!(prov["id"], "herdr");
+    assert_eq!(prov["label"], "Herdr");
+
+    assert!(group_path.exists(), "groups/herdr.vps.json should exist");
+    let grp: Value = serde_json::from_str(&fs::read_to_string(&group_path).unwrap()).unwrap();
+    assert_eq!(grp["id"], "herdr.vps");
+    assert_eq!(grp["online"], true);
+    assert!(
+        adopted_remote,
+        "expected remote space adoption with herdr.machine and group meta, got: {:?}",
+        read_jsonl(&space_log)
+    );
+
+    // Clean SIGTERM removes both provider and group reports.
+    unsafe {
+        libc::kill(daemon.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = daemon.wait();
+    assert!(
+        !provider_path.exists(),
+        "providers/herdr.json should be removed on shutdown"
+    );
+    assert!(
+        !group_path.exists(),
+        "groups/herdr.vps.json should be removed on shutdown"
+    );
+}
+
+#[test]
+fn machine_add_new_space_and_rm_work_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.json");
+    let hc_log = dir.path().join("hc.log");
+    let space_log = dir.path().join("space.log");
+    fs::write(
+        &state,
+        serde_json::to_string(&json!({
+            "next_id": 0,
+            "machines": {},
+            "terminals": {},
+            "doc": {"spaces": []},
+            "doc_version": 0
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mock_hc = write_mock_hc(dir.path(), &state, &hc_log);
+
+    let mock_space = dir.path().join("mock-space");
+    write_exec(
+        &mock_space,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open({log:?}, "a") as f:
+    f.write(json.dumps(args) + "\n")
+if args[:1] == ["new"]:
+    print(json.dumps({{"id": "s2", "tab": "s2:1", "window": "0x2"}}))
+"#,
+            log = space_log.to_string_lossy(),
+        ),
+    );
+
+    // 1. `space-herdr machine add --check root@vps` prints `vps` on stdout.
+    let add = Command::new(space_herdr_bin())
+        .args(["machine", "add", "--check", "root@vps"])
+        .env("SPACES_HC_BIN", &mock_hc)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(add.status.success(), "{add:?}");
+    assert_eq!(String::from_utf8_lossy(&add.stdout).trim(), "vps");
+
+    // 2. `space-herdr new vps --name srv --silent` creates remote terminal + space with group meta.
+    let new = Command::new(space_herdr_bin())
+        .args(["new", "vps", "--name", "srv", "--silent"])
+        .env("SPACES_HC_BIN", &mock_hc)
+        .env("SPACES_BIN", &mock_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(new.status.success(), "{new:?}");
+    let space_calls = read_jsonl(&space_log);
+    assert!(space_calls.contains(&json!(["meta", "set", "-s", "s2", "herdr.machine", "vps"])));
+    assert!(space_calls.contains(&json!(["meta", "set", "-s", "s2", "group", "herdr.vps"])));
+
+    // 3. `space-herdr machine rm vps` removes machine and clears group file.
+    let group_path = dir
+        .path()
+        .join("omarchy-spaces")
+        .join("groups")
+        .join("herdr.vps.json");
+    fs::create_dir_all(group_path.parent().unwrap()).unwrap();
+    fs::write(&group_path, "{}\n").unwrap();
+    let rm = Command::new(space_herdr_bin())
+        .args(["machine", "rm", "vps"])
+        .env("SPACES_HC_BIN", &mock_hc)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(rm.status.success(), "{rm:?}");
+    assert!(!group_path.exists());
 }

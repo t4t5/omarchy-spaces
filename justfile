@@ -81,15 +81,15 @@ uninstall:
     ./uninstall.sh
     cargo uninstall omarchy-spaces
 
-# Give the plugin that `omarchy plugin add` put there its `space` and `space-rex`, built here, while its version has no release to download
+# Give the plugin that `omarchy plugin add` put there its `space`, `space-rex`, and `space-herdr`, built here, while its version has no release to download
 install-unreleased:
     #!/usr/bin/env bash
     set -euo pipefail
     plugin=~/.config/omarchy/plugins/com.t4t5.spaces
     [[ -d $plugin && ! -L $plugin ]] || { echo "Add it first: omarchy plugin add https://github.com/t4t5/omarchy-spaces.git --enable" >&2; exit 1; }
     releases={{quote(justfile_directory())}}/target/releases
-    cargo build --release --locked -p omarchy-spaces -p space-rex
-    scripts/package.sh target/release/space target/release/space-rex "$(uname -m)" "$releases/v$(jq -r .version manifest.json)"
+    cargo build --release --locked -p omarchy-spaces -p space-rex -p space-herdr
+    scripts/package.sh target/release/space target/release/space-rex target/release/space-herdr "$(uname -m)" "$releases/v$(jq -r .version manifest.json)"
     SPACES_RELEASES="file://$releases" "$plugin/install.sh"
     # It carries on with its setup as it starts.
     omarchy restart shell

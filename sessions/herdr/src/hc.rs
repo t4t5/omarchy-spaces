@@ -60,9 +60,10 @@ impl ForegroundInfo {
     /// Returns the running foreground program name, or `None` when the shell
     /// itself is at its prompt.
     pub fn program(&self, shell_pid: Option<u32>, known_shells: &[String]) -> Option<String> {
-        let argv0_is_shell = self.argv.first().is_some_and(|p| {
-            is_known_shell_path(p.trim_start_matches('-'), known_shells)
-        });
+        let argv0_is_shell = self
+            .argv
+            .first()
+            .is_some_and(|p| is_known_shell_path(p.trim_start_matches('-'), known_shells));
         let is_prompt = (self.pid.is_some() && self.pid == shell_pid) || argv0_is_shell;
         if is_prompt {
             return None;
@@ -123,6 +124,51 @@ impl TerminalInfo {
         self.foreground
             .as_ref()
             .and_then(|fg| fg.program(self.pid, known_shells))
+    }
+}
+
+/// Remote machine entry returned by `machine.list` and `machine.connect`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct MachineView {
+    pub name: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub version: String,
+    /// `connecting`, `connected`, `needs_login`, or `unreachable`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub temporary: bool,
+    #[serde(default)]
+    pub via: bool,
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+impl MachineView {
+    pub fn is_connected(&self) -> bool {
+        self.state == "connected"
+    }
+
+    pub fn needs_login(&self) -> bool {
+        self.state == "needs_login"
+    }
+
+    /// Short status string for Spaces' sidebar group header when offline.
+    pub fn sidebar_status(&self) -> Option<&'static str> {
+        match self.state.as_str() {
+            "connected" => None,
+            "connecting" => Some("connecting"),
+            "needs_login" => Some("can't log in"),
+            _ => Some("offline"),
+        }
     }
 }
 
@@ -333,10 +379,7 @@ impl HcClient {
         let res = self
             .call_typed("terminal.list", json!({ "all": all }), true)
             .map_err(RpcError::into_anyhow)?;
-        let list = res
-            .get("terminals")
-            .cloned()
-            .unwrap_or_else(|| json!([]));
+        let list = res.get("terminals").cloned().unwrap_or_else(|| json!([]));
         let terms: Vec<TerminalInfo> =
             serde_json::from_value(list).context("parsing hc terminal.list")?;
         Ok(terms)
@@ -442,6 +485,30 @@ impl HcClient {
         }
         bail!("hc doc.set conflict persisted after {DOC_CAS_RETRIES} retries")
     }
+
+    pub fn list_machines(&mut self) -> Result<Vec<MachineView>> {
+        let res = self
+            .call_typed("machine.list", json!({}), true)
+            .map_err(RpcError::into_anyhow)?;
+        let list = res.get("machines").cloned().unwrap_or_else(|| json!([]));
+        let machines: Vec<MachineView> =
+            serde_json::from_value(list).context("parsing hc machine.list")?;
+        Ok(machines)
+    }
+
+    pub fn connect_machine(&mut self, machine: &str) -> Result<MachineView> {
+        let res = self
+            .call_typed("machine.connect", json!({ "machine": machine }), false)
+            .map_err(RpcError::into_anyhow)?;
+        serde_json::from_value(res).context("parsing hc machine.connect")
+    }
+
+    pub fn remove_machine(&mut self, machine: &str) -> Result<()> {
+        match self.call_typed("machine.rm", json!({ "machine": machine }), false) {
+            Ok(_) | Err(RpcError::NotFound) => Ok(()),
+            Err(err) => Err(err.into_anyhow()),
+        }
+    }
 }
 
 fn parse_rpc_reply(method: &str, line: &str) -> std::result::Result<Value, RpcError> {
@@ -457,9 +524,7 @@ fn parse_rpc_reply(method: &str, line: &str) -> std::result::Result<Value, RpcEr
         if kind == Some("conflict") || msg == "conflict" {
             return Err(RpcError::Conflict);
         }
-        if kind == Some("not_found")
-            || msg.starts_with("no terminal ")
-            || msg.contains("not found")
+        if kind == Some("not_found") || msg.starts_with("no terminal ") || msg.contains("not found")
         {
             return Err(RpcError::NotFound);
         }
@@ -497,6 +562,7 @@ pub enum HcEvent {
     TerminalDown {
         address: String,
     },
+    MachinesChanged,
     Other,
 }
 
@@ -586,6 +652,7 @@ impl HcEvent {
                             address: addr.to_string(),
                         })
                     }
+                    "machine" | "machines" => Ok(Self::MachinesChanged),
                     _ => Ok(Self::Other),
                 }
             }
@@ -646,7 +713,9 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"event","params":{"seq":2,"terminal":"t2","type":"created","data":{"address":"t2","state":"live","pid":200,"cwd":"/tmp"}}}"#,
         )
         .unwrap();
-        assert!(matches!(created, HcEvent::TerminalUp(t) if t.address == "t2" && t.pid == Some(200)));
+        assert!(
+            matches!(created, HcEvent::TerminalUp(t) if t.address == "t2" && t.pid == Some(200))
+        );
 
         let doc = HcEvent::parse_line(
             r#"{"jsonrpc":"2.0","method":"event","params":{"seq":3,"type":"doc","data":{"name":"herdr-app","version":7}}}"#,

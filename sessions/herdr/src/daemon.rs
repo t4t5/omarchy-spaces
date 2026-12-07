@@ -28,16 +28,26 @@ use serde_json::{Value, json};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use space_session::{
-    Handle, WindowReport, hyprland_alive, list_live_reports, shutting_down, windows_dir,
+    GROUP_META_KEY, GroupAction, GroupReport, Handle, ProviderHosts, ProviderReport, WindowReport,
+    groups_dir, hyprland_alive, list_live_reports, process_started, providers_dir,
+    remove_group_report, remove_provider_report, shutting_down, windows_dir, write_group_report,
+    write_provider_report,
 };
 
-use crate::attach::restore_argv;
+use crate::attach::{current_exe_string, restore_argv};
 use crate::doc::{
     self, DocTerminal, HERDR_APP_DOC, LABEL_HERDR_SPACE, LABEL_HERDR_TAB, LABEL_NAME, LABEL_SPACE,
     LABEL_WHERE, LABEL_WINDOW, PlaceInDoc,
 };
-use crate::hc::{self, HcClient, HcEvent, TerminalInfo};
-use crate::spaces::{self, HERDR_SPACE_META_KEY, PROVIDER_ID, SpaceEvent, SpaceInfo};
+use crate::hc::{self, HcClient, HcEvent, MachineView, TerminalInfo};
+use crate::spaces::{
+    self, HERDR_MACHINE_META_KEY, HERDR_SPACE_META_KEY, PROVIDER_ID, SpaceEvent, SpaceInfo,
+};
+
+/// Default Nerd Font server icon (`nf-md-server_outline`) for remote groups.
+const DEFAULT_REMOTE_ICON: &str = "\u{f048b}";
+/// How often the daemon refreshes `machine.list` for sidebar group status.
+const MACHINE_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 const CLOSE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// How long a newly announced Herdr terminal is left alone before adoption.
@@ -145,6 +155,7 @@ enum Action {
     AdoptNewSpace {
         address: String,
         herdr_space_id: String,
+        machine: Option<String>,
         space_label: Option<String>,
         dir: Option<PathBuf>,
     },
@@ -447,7 +458,7 @@ impl Reconciler {
                 }
                 false
             }
-            HcEvent::Other => false,
+            HcEvent::MachinesChanged | HcEvent::Other => false,
         }
     }
 
@@ -574,8 +585,7 @@ impl Reconciler {
         if let Some(hid) = spaces::herdr_space(&space) {
             self.adopted_spaces
                 .insert(hid.to_string(), space.id.clone());
-            self.meta_pushed
-                .insert(space.id.clone(), hid.to_string());
+            self.meta_pushed.insert(space.id.clone(), hid.to_string());
         }
         self.spaces.insert(space.id.clone(), space);
         self.rebuild_attached();
@@ -704,10 +714,9 @@ impl Reconciler {
         self.closing.values().any(|&d| d <= now)
             || self.ending_spaces.values().any(|&d| d <= now)
             || (self.adopt_enabled
-                && self
-                    .hc_terms
-                    .keys()
-                    .any(|addr| !self.attached.contains_key(addr) && !self.adopting.contains_key(addr)))
+                && self.hc_terms.keys().any(|addr| {
+                    !self.attached.contains_key(addr) && !self.adopting.contains_key(addr)
+                }))
     }
 
     /// Computes all actions ready to execute at `now`.
@@ -749,6 +758,13 @@ impl Reconciler {
         let mut to_link: Vec<(String, String)> = Vec::new();
         for (addr, att) in &self.attached {
             if !self.hc_terms.contains_key(addr) {
+                continue;
+            }
+            let Some(space) = self.spaces.get(&att.space_id) else {
+                continue;
+            };
+            // Don't hijack `home` or a local space when a remote terminal is parked there.
+            if spaces::herdr_machine(space) != spaces::terminal_machine(addr) {
                 continue;
             }
             if self.space_herdr_id(&att.space_id).is_some() {
@@ -933,6 +949,10 @@ impl Reconciler {
                 self.mismatch_since.remove(&addr);
                 continue;
             };
+            if spaces::herdr_machine(dest_space) != spaces::terminal_machine(&addr) {
+                self.mismatch_since.remove(&addr);
+                continue;
+            }
 
             let linked_hid = self.space_herdr_id(&att.space_id).map(String::from);
             let dest_hid = linked_hid
@@ -1205,7 +1225,8 @@ impl Reconciler {
         if self.sibling_adopting(address, herdr_space_id, herdr_tab_id) {
             return false;
         }
-        self.adopt_new_spaces || self.space_for_herdr_space(herdr_space_id).is_some()
+        let is_remote = spaces::terminal_machine(address).is_some();
+        self.adopt_new_spaces || is_remote || self.space_for_herdr_space(herdr_space_id).is_some()
     }
 
     fn sibling_adopting(
@@ -1243,21 +1264,25 @@ impl Reconciler {
             }
         }
 
+        let machine = spaces::terminal_machine(&cand.address).map(String::from);
+        let dir = if machine.is_some() { None } else { cand.dir };
+
         if let Some(space_id) = self.space_for_herdr_space(&cand.herdr_space_id) {
             return Action::AdoptNewTab {
                 space_id,
                 address: cand.address,
                 herdr_space_id: cand.herdr_space_id,
                 tab_label: cand.tab_label,
-                dir: cand.dir,
+                dir,
             };
         }
 
         Action::AdoptNewSpace {
             address: cand.address,
             herdr_space_id: cand.herdr_space_id,
+            machine,
             space_label: cand.space_label,
-            dir: cand.dir,
+            dir,
         }
     }
 
@@ -1372,6 +1397,115 @@ fn live_herdr_reports(reports: &[WindowReport]) -> HashSet<String> {
         .collect()
 }
 
+fn exe_with_session(session: Option<&str>) -> Vec<String> {
+    let mut argv = vec![current_exe_string()];
+    if let Some(s) = session.filter(|s| !s.is_empty()) {
+        argv.push("--session".into());
+        argv.push(s.to_string());
+    }
+    argv
+}
+
+/// Offers discovering and adding `hc` machines from Spaces' sidebar while the
+/// daemon runs; Spaces stops offering it once the daemon exits.
+fn publish_provider(session: Option<&str>, pid: u32, started: Option<&str>) {
+    let base = exe_with_session(session);
+    let mut add = base.clone();
+    add.extend(["machine".into(), "add".into(), "--check".into()]);
+    let mut discover = base;
+    discover.extend(["machine".into(), "discover".into()]);
+
+    let mut report = ProviderReport::new(PROVIDER_ID);
+    report.label = Some("Herdr".into());
+    report.hosts = Some(ProviderHosts {
+        add,
+        discover: Some(discover),
+    });
+    report.pid = Some(pid);
+    report.started = started.map(String::from);
+    if let Err(err) = write_provider_report(&providers_dir(), &report) {
+        eprintln!("space-herdr: failed to write provider report: {err:#}");
+    }
+}
+
+fn build_machine_group(
+    machine: &MachineView,
+    session: Option<&str>,
+    pid: u32,
+    started: Option<&str>,
+) -> GroupReport {
+    let base = exe_with_session(session);
+    let mut new_cmd = base.clone();
+    new_cmd.extend(["new".into(), machine.name.clone()]);
+
+    let mut actions = Vec::new();
+    if machine.needs_login() {
+        let mut login_cmd = base.clone();
+        login_cmd.extend(["machine".into(), "login".into(), machine.name.clone()]);
+        actions.push(GroupAction {
+            label: "Log in".into(),
+            command: login_cmd,
+            // nf-md-key.
+            icon: Some("\u{f0306}".into()),
+        });
+    }
+    let mut rm_cmd = base;
+    rm_cmd.extend(["machine".into(), "rm".into(), machine.name.clone()]);
+    actions.push(GroupAction {
+        label: "Remove host".into(),
+        command: rm_cmd,
+        // nf-md-delete.
+        icon: Some("\u{f01b4}".into()),
+    });
+
+    let mut report = GroupReport::new(PROVIDER_ID, &machine.name);
+    report.label = Some(machine.name.clone());
+    report.icon = Some(DEFAULT_REMOTE_ICON.into());
+    report.online = Some(machine.is_connected());
+    report.status = machine.sidebar_status().map(String::from);
+    report.new_command = Some(new_cmd);
+    report.actions = actions;
+    report.pid = Some(pid);
+    report.started = started.map(String::from);
+    report
+}
+
+fn sync_machine_groups(
+    hc_client: &mut HcClient,
+    published: &mut BTreeMap<String, GroupReport>,
+    session: Option<&str>,
+    pid: u32,
+    started: Option<&str>,
+) {
+    let Ok(machines) = hc_client.list_machines() else {
+        return;
+    };
+    let dir = groups_dir();
+    let live_names: HashSet<String> = machines.iter().map(|m| m.name.clone()).collect();
+    let removed: Vec<String> = published
+        .keys()
+        .filter(|name| !live_names.contains(*name))
+        .cloned()
+        .collect();
+    for name in removed {
+        published.remove(&name);
+        remove_group_report(&dir, &spaces::machine_group(&name));
+    }
+    for machine in machines {
+        let report = build_machine_group(&machine, session, pid, started);
+        if published.get(&machine.name) != Some(&report) {
+            if let Err(err) = write_group_report(&dir, &report) {
+                eprintln!(
+                    "space-herdr: failed to write group report for {}: {err:#}",
+                    machine.name
+                );
+            } else {
+                published.insert(machine.name, report);
+            }
+        }
+    }
+}
+
 pub fn run(opts: DaemonOptions) -> Result<()> {
     let (tx, rx) = mpsc::channel::<DaemonMsg>();
     let stop = Arc::new(AtomicBool::new(false));
@@ -1427,7 +1561,18 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     spawn_hc_watcher(tx.clone(), opts.session.clone(), Arc::clone(&stop));
 
     let reports_dir = windows_dir();
+    let group_dir = groups_dir();
+    let daemon_pid = std::process::id();
+    let daemon_started = process_started(daemon_pid);
+    publish_provider(
+        opts.session.as_deref(),
+        daemon_pid,
+        daemon_started.as_deref(),
+    );
+
     let mut hc_client = HcClient::new(opts.session.clone());
+    let mut published_groups: BTreeMap<String, GroupReport> = BTreeMap::new();
+    let mut last_machine_sync = Instant::now() - MACHINE_POLL_INTERVAL;
     let mut reconciler = Reconciler::new(
         opts.adopt,
         opts.adopt_new_spaces,
@@ -1444,16 +1589,24 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
 
         let mut shutdown = false;
         let mut need_doc = false;
+        let mut need_machines = false;
 
         let apply_one = |msg: DaemonMsg,
                          reconciler: &mut Reconciler,
                          need_doc: &mut bool,
+                         need_machines: &mut bool,
                          shutdown: &mut bool,
                          hc_client: &mut HcClient| {
             let now = Instant::now();
             match msg {
                 DaemonMsg::Space(ev) => reconciler.on_space_event(ev, now),
                 DaemonMsg::Hc(ev) => {
+                    if matches!(
+                        ev,
+                        HcEvent::Snapshot(_) | HcEvent::Missed(_) | HcEvent::MachinesChanged
+                    ) {
+                        *need_machines = true;
+                    }
                     if reconciler.on_hc_event(ev, now) {
                         *need_doc = true;
                     }
@@ -1468,12 +1621,20 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
 
         match rx.recv_timeout(timeout) {
             Ok(msg) => {
-                apply_one(msg, &mut reconciler, &mut need_doc, &mut shutdown, &mut hc_client);
+                apply_one(
+                    msg,
+                    &mut reconciler,
+                    &mut need_doc,
+                    &mut need_machines,
+                    &mut shutdown,
+                    &mut hc_client,
+                );
                 while let Ok(more) = rx.try_recv() {
                     apply_one(
                         more,
                         &mut reconciler,
                         &mut need_doc,
+                        &mut need_machines,
                         &mut shutdown,
                         &mut hc_client,
                     );
@@ -1485,11 +1646,26 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
 
         if shutdown {
             stop.store(true, Ordering::Relaxed);
+            for name in published_groups.keys() {
+                remove_group_report(&group_dir, &spaces::machine_group(name));
+            }
+            remove_provider_report(&providers_dir(), PROVIDER_ID);
             return Ok(());
         }
 
         if need_doc && let Ok(doc) = doc::fetch_herdr_doc(&mut hc_client) {
             reconciler.on_hc_doc(doc, Instant::now());
+        }
+
+        if need_machines || last_machine_sync.elapsed() >= MACHINE_POLL_INTERVAL {
+            sync_machine_groups(
+                &mut hc_client,
+                &mut published_groups,
+                opts.session.as_deref(),
+                daemon_pid,
+                daemon_started.as_deref(),
+            );
+            last_machine_sync = Instant::now();
         }
 
         let now = Instant::now();
@@ -1620,15 +1796,16 @@ fn execute_actions(
                         }
                     }
                     Err(err) => {
-                        eprintln!("space-herdr: placing {address} in {herdr_space_id} failed: {err:#}");
+                        eprintln!(
+                            "space-herdr: placing {address} in {herdr_space_id} failed: {err:#}"
+                        );
                     }
                 }
             }
             Action::CloseSpace { herdr_space_id } => {
-                let doc_addrs = doc::update_herdr_doc(hc_client, |d| {
-                    doc::remove_space(d, &herdr_space_id)
-                })
-                .unwrap_or_default();
+                let doc_addrs =
+                    doc::update_herdr_doc(hc_client, |d| doc::remove_space(d, &herdr_space_id))
+                        .unwrap_or_default();
                 refresh_doc = true;
                 let mut to_kill: BTreeSet<String> = doc_addrs.into_iter().collect();
                 if let Ok(live) = hc_client.list_terminals(false) {
@@ -1644,17 +1821,17 @@ fn execute_actions(
             }
             Action::CloseTerminal { address } => {
                 let _ = hc_client.kill_terminal(&address);
-                if let Ok(shifted) = doc::update_herdr_doc(hc_client, |d| {
-                    doc::remove_terminal(d, &address, false)
-                }) {
+                if let Ok(shifted) =
+                    doc::update_herdr_doc(hc_client, |d| doc::remove_terminal(d, &address, false))
+                {
                     refresh_doc = true;
                     doc::apply_where_updates(hc_client, &shifted);
                 }
             }
             Action::PruneDocTerminal { address } => {
-                if let Ok(shifted) = doc::update_herdr_doc(hc_client, |d| {
-                    doc::remove_terminal(d, &address, false)
-                }) {
+                if let Ok(shifted) =
+                    doc::update_herdr_doc(hc_client, |d| doc::remove_terminal(d, &address, false))
+                {
                     refresh_doc = true;
                     doc::apply_where_updates(hc_client, &shifted);
                 }
@@ -1667,7 +1844,9 @@ fn execute_actions(
             } => {
                 let attach = restore_argv(&address, session);
                 if let Err(err) = spaces::open_terminal(None, Some(&beside_window), true, &attach) {
-                    eprintln!("space-herdr: adopt --beside {beside_window} for {address} failed: {err:#}");
+                    eprintln!(
+                        "space-herdr: adopt --beside {beside_window} for {address} failed: {err:#}"
+                    );
                     reconciler.adopting.remove(&address);
                 }
             }
@@ -1686,24 +1865,32 @@ fn execute_actions(
                     true,
                     &attach,
                 ) {
-                    eprintln!("space-herdr: adopt new tab in {space_id} for {address} failed: {err:#}");
+                    eprintln!(
+                        "space-herdr: adopt new tab in {space_id} for {address} failed: {err:#}"
+                    );
                     reconciler.adopting.remove(&address);
                 }
             }
             Action::AdoptNewSpace {
                 address,
                 herdr_space_id,
+                machine,
                 space_label,
                 dir,
             } => {
                 let attach = restore_argv(&address, session);
                 match spaces::new_space(dir.as_deref(), space_label.as_deref(), true, &attach) {
                     Ok(created) => {
-                        let _ = spaces::set_meta(
-                            &created.id,
-                            HERDR_SPACE_META_KEY,
-                            &herdr_space_id,
-                        );
+                        let _ =
+                            spaces::set_meta(&created.id, HERDR_SPACE_META_KEY, &herdr_space_id);
+                        if let Some(ref m) = machine {
+                            let _ = spaces::set_meta(&created.id, HERDR_MACHINE_META_KEY, m);
+                            let _ = spaces::set_meta(
+                                &created.id,
+                                GROUP_META_KEY,
+                                &spaces::machine_group(m),
+                            );
+                        }
                         reconciler.note_adopted(&herdr_space_id, &created.id);
                     }
                     Err(err) => {
@@ -1883,10 +2070,17 @@ mod tests {
 
         // Echo of our own write arrives in `hc_doc` -> must NOT trigger inbound RenameSpace/RenameTab!
         r.on_hc_doc(
-            doc_with_one_space("sp-mobile", "web", json!([tab_node("tb1", "editor", &["t1"])])),
+            doc_with_one_space(
+                "sp-mobile",
+                "web",
+                json!([tab_node("tb1", "editor", &["t1"])]),
+            ),
             t0 + Duration::from_secs(2),
         );
-        assert!(r.plan(t0 + Duration::from_secs(2), &HashSet::new(), true).is_empty());
+        assert!(
+            r.plan(t0 + Duration::from_secs(2), &HashSet::new(), true)
+                .is_empty()
+        );
 
         // Real inbound rename from `herdr-app` -> must trigger RenameSpace + RenameTab.
         r.on_hc_doc(
@@ -1983,7 +2177,10 @@ mod tests {
             },
             t0,
         );
-        r.on_hc_event(HcEvent::Snapshot(vec![make_hc_term("t1", "/p/app", &[])]), t0);
+        r.on_hc_event(
+            HcEvent::Snapshot(vec![make_hc_term("t1", "/p/app", &[])]),
+            t0,
+        );
         r.on_hc_doc(
             doc_with_one_space("spaces-s1", "app", json!([tab_node("tb1", "", &["t1"])])),
             t0,
@@ -1992,7 +2189,14 @@ mod tests {
         // Window leaves `space events` (e.g. moved to scratchpad).
         r.on_space_event(
             SpaceEvent::SpaceChanged {
-                space: make_space("s1", "app", false, Some("spaces-s1"), Vec::new(), Vec::new()),
+                space: make_space(
+                    "s1",
+                    "app",
+                    false,
+                    Some("spaces-s1"),
+                    Vec::new(),
+                    Vec::new(),
+                ),
                 changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(10),
@@ -2023,7 +2227,14 @@ mod tests {
         );
         r.on_space_event(
             SpaceEvent::SpaceChanged {
-                space: make_space("s1", "app", false, Some("spaces-s1"), Vec::new(), Vec::new()),
+                space: make_space(
+                    "s1",
+                    "app",
+                    false,
+                    Some("spaces-s1"),
+                    Vec::new(),
+                    Vec::new(),
+                ),
                 changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(410),
@@ -2050,7 +2261,14 @@ mod tests {
         );
         r.on_space_event(
             SpaceEvent::SpaceChanged {
-                space: make_space("s1", "app", false, Some("spaces-s1"), Vec::new(), Vec::new()),
+                space: make_space(
+                    "s1",
+                    "app",
+                    false,
+                    Some("spaces-s1"),
+                    Vec::new(),
+                    Vec::new(),
+                ),
                 changed: vec!["windows".into()],
             },
             t0 + Duration::from_millis(810),
@@ -2162,7 +2380,11 @@ mod tests {
             t0,
         );
         r.on_hc_doc(
-            doc_with_one_space("sp-mobile", "api", json!([tab_node("tb1", "", &["t1", "t2"])])),
+            doc_with_one_space(
+                "sp-mobile",
+                "api",
+                json!([tab_node("tb1", "", &["t1", "t2"])]),
+            ),
             t0,
         );
 
@@ -2172,6 +2394,7 @@ mod tests {
             vec![Action::AdoptNewSpace {
                 address: "t1".into(),
                 herdr_space_id: "sp-mobile".into(),
+                machine: None,
                 space_label: Some("api".into()),
                 dir: Some(PathBuf::from("/p/api")),
             }]
@@ -2227,7 +2450,10 @@ mod tests {
             },
             t0,
         );
-        r.on_hc_event(HcEvent::Snapshot(vec![make_hc_term("t1", "/p/app", &[])]), t0);
+        r.on_hc_event(
+            HcEvent::Snapshot(vec![make_hc_term("t1", "/p/app", &[])]),
+            t0,
+        );
         r.on_hc_doc(
             doc_with_one_space("spaces-s1", "app", json!([tab_node("tb1", "", &["t1"])])),
             t0,
@@ -2246,5 +2472,57 @@ mod tests {
                 address: "t1".into()
             }]
         );
+    }
+
+    #[test]
+    fn adopts_remote_machine_space_without_local_dir_and_builds_group_report() {
+        let t0 = Instant::now();
+        // Even with adopt_new_spaces = false, remote machine spaces in herdr-app adopt under their group.
+        let mut r = Reconciler::new(true, false, true, Duration::from_millis(150));
+        r.on_space_event(
+            SpaceEvent::Snapshot {
+                restoring: false,
+                spaces: Vec::new(),
+            },
+            t0,
+        );
+        r.on_hc_event(
+            HcEvent::Snapshot(vec![make_hc_term("vps/t7", "/srv/app", &[])]),
+            t0,
+        );
+        r.on_hc_doc(
+            doc_with_one_space("sp-vps", "srv", json!([tab_node("tb1", "", &["vps/t7"])])),
+            t0,
+        );
+
+        let actions = r.plan(t0 + NEW_TERMINAL_GRACE, &HashSet::new(), true);
+        assert_eq!(
+            actions,
+            vec![Action::AdoptNewSpace {
+                address: "vps/t7".into(),
+                herdr_space_id: "sp-vps".into(),
+                machine: Some("vps".into()),
+                space_label: Some("srv".into()),
+                dir: None,
+            }]
+        );
+
+        let group = build_machine_group(
+            &MachineView {
+                name: "vps".into(),
+                target: "root@vps".into(),
+                state: "needs_login".into(),
+                ..MachineView::default()
+            },
+            None,
+            42,
+            Some("100"),
+        );
+        assert_eq!(group.id, "herdr.vps");
+        assert_eq!(group.online, Some(false));
+        assert_eq!(group.status.as_deref(), Some("can't log in"));
+        assert_eq!(group.actions.len(), 2);
+        assert_eq!(group.actions[0].label, "Log in");
+        assert_eq!(group.actions[1].label, "Remove host");
     }
 }

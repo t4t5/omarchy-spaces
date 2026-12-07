@@ -34,7 +34,7 @@ omarchy plugin enable omarchy.workspaces --after omarchy.menu
 omarchy plugin update com.t4t5.spaces
 ```
 
-If the plugin installed `space`, it sees the new version in `manifest.json`, runs `install.sh --update` to download the matching release binary and switches to it. If the plugin's UI changed, it notifies you to run `omarchy restart shell` (otherwise the new UI loads on your next login). `space-rex` comes along, and its daemon restarts if you turned it on. Builds installed from source are left alone — update those with `cargo install` below.
+If the plugin installed `space`, it sees the new version in `manifest.json`, runs `install.sh --update` to download the matching release binary and switches to it. If the plugin's UI changed, it notifies you to run `omarchy restart shell` (otherwise the new UI loads on your next login). `space-rex` and `space-herdr` come along, and any daemon you turned on restarts automatically. Builds installed from source are left alone — update those with `cargo install` below.
 
 ## Build from source
 
@@ -44,7 +44,7 @@ With Rust (`sudo pacman -S rust` if `cargo --version` fails), run this once the 
 cargo install --locked --force --root ~/.local --target-dir ~/.cache/omarchy-spaces --path ~/.config/omarchy/plugins/com.t4t5.spaces
 ```
 
-It builds outside the plugin's folder, as the shell watches that for changes. For `space-rex` too, run the same with `/sessions/rex` added to the end of the `--path`, and copy `sessions/rex/systemd/space-rex.service` from the plugin's folder into `~/.local/share/systemd/user/`.
+It builds outside the plugin's folder, as the shell watches that for changes. For `space-rex` or `space-herdr` too, run the same with `/sessions/rex` or `/sessions/herdr` added to the end of the `--path`, and copy `sessions/<name>/systemd/space-<name>.service` from the plugin's folder into `~/.local/share/systemd/user/`.
 
 ## Uninstall
 
@@ -52,7 +52,7 @@ It builds outside the plugin's folder, as the shell watches that for changes. Fo
 omarchy plugin remove com.t4t5.spaces
 ```
 
-The plugin undoes what it set up, with `uninstall.sh`, `space-rex` and its daemon included. A few things stay:
+The plugin undoes what it set up, with `uninstall.sh`, `space-rex`, `space-herdr`, and their daemons included. A few things stay:
 
 - Your own settings, in `~/.config/omarchy-spaces`.
 - Your keys in `~/.config/hypr/bindings.lua`. The `if` around them skips them once Spaces is gone. Without it, take them out before you remove the plugin, or Hyprland reports an error.

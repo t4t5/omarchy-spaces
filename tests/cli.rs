@@ -4050,9 +4050,10 @@ fn the_plugin_has_the_same_version_as_space() {
     }
 }
 
-/// A stand-in `space-rex` to pack into a release beside `space`.
-fn fake_space_rex(dir: &Path, says: &str) -> PathBuf {
-    let path = dir.join("rex/space-rex");
+/// A stand-in provider binary (`space-rex` or `space-herdr`) to pack into a
+/// release beside `space`.
+fn fake_provider(dir: &Path, name: &str, says: &str) -> PathBuf {
+    let path = dir.join(format!("{name}/space-{name}"));
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
     fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -4085,6 +4086,8 @@ fn install_takes_the_release_of_the_plugins_version() {
     let installed = home.join(".local/bin/space");
     let rex = home.join(".local/bin/space-rex");
     let unit = home.join(".local/share/systemd/user/space-rex.service");
+    let herdr = home.join(".local/bin/space-herdr");
+    let herdr_unit = home.join(".local/share/systemd/user/space-herdr.service");
     let release = tmp.path().join(format!("v{version}"));
     let arch = std::env::consts::ARCH;
     let stubs = tmp.path().join("stubs");
@@ -4143,7 +4146,8 @@ fn install_takes_the_release_of_the_plugins_version() {
 
     let package = Command::new(root.join("scripts/package.sh"))
         .arg(env!("CARGO_BIN_EXE_space"))
-        .arg(fake_space_rex(tmp.path(), "space-rex"))
+        .arg(fake_provider(tmp.path(), "rex", "space-rex"))
+        .arg(fake_provider(tmp.path(), "herdr", "space-herdr"))
         .arg(arch)
         .arg(&release)
         .output()
@@ -4158,12 +4162,18 @@ fn install_takes_the_release_of_the_plugins_version() {
             format!("space {version}\n")
         );
     }
-    // `space-rex` comes with it, and its unit, which nothing turns on.
+    // `space-rex` and `space-herdr` come with it, and their units, which nothing turns on.
     assert!(fs::read_to_string(&rex).unwrap().contains("space-rex"));
     let service = fs::read_to_string(&unit).unwrap();
     assert!(
         service.contains("ExecStart=%h/.local/bin/space-rex daemon"),
         "{service}"
+    );
+    assert!(fs::read_to_string(&herdr).unwrap().contains("space-herdr"));
+    let hservice = fs::read_to_string(&herdr_unit).unwrap();
+    assert!(
+        hservice.contains("ExecStart=%h/.local/bin/space-herdr daemon"),
+        "{hservice}"
     );
     assert_eq!(fs::read_to_string(&log).unwrap_or_default(), "");
 
@@ -4196,9 +4206,15 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         fs::write(plugin.join("manifest.json"), text).unwrap();
     };
     let pack = |ver: &str, bin: &Path| {
-        let rex = fake_space_rex(
+        let rex = fake_provider(
             &tmp.path().join(format!("rex-{ver}")),
+            "rex",
             &format!("space-rex {ver}"),
+        );
+        let herdr = fake_provider(
+            &tmp.path().join(format!("herdr-{ver}")),
+            "herdr",
+            &format!("space-herdr {ver}"),
         );
         let release = tmp.path().join(format!("v{ver}"));
         let stage = tmp.path().join(format!("stage-{ver}"));
@@ -4222,6 +4238,12 @@ fn install_update_replaces_only_its_own_outdated_binary() {
             stage.join("sessions/rex/systemd/space-rex.service"),
         )
         .unwrap();
+        fs::create_dir_all(stage.join("sessions/herdr/systemd")).unwrap();
+        fs::copy(
+            root.join("sessions/herdr/systemd/space-herdr.service"),
+            stage.join("sessions/herdr/systemd/space-herdr.service"),
+        )
+        .unwrap();
         fs::write(
             stage.join("manifest.json"),
             format!("{{\n  \"version\": \"{ver}\",\n  \"id\": \"com.t4t5.spaces\"\n}}\n"),
@@ -4231,6 +4253,7 @@ fn install_update_replaces_only_its_own_outdated_binary() {
             .arg(stage.join("scripts/package.sh"))
             .arg(bin)
             .arg(&rex)
+            .arg(&herdr)
             .arg(arch)
             .arg(&release)
             .output()
@@ -4238,6 +4261,7 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         assert!(out.status.success(), "{out:?}");
     };
     let rex = home.join(".local/bin/space-rex");
+    let herdr = home.join(".local/bin/space-herdr");
     let stubs = tmp.path().join("stubs");
     let log = tmp.path().join("log");
     // As if you had turned the daemon on.
@@ -4305,25 +4329,28 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         String::from_utf8_lossy(&space.stdout),
         format!("space {version}\n")
     );
-    // `space-rex` with it, and the daemon you turned on runs the new one.
+    // `space-rex` and `space-herdr` with it, and any daemon you turned on runs the new one.
     let said = fs::read_to_string(&rex).unwrap();
     assert!(said.contains(&format!("space-rex {version}")), "{said}");
+    let hsaid = fs::read_to_string(&herdr).unwrap();
+    assert!(hsaid.contains(&format!("space-herdr {version}")), "{hsaid}");
     let did = fs::read_to_string(&log).unwrap();
     assert!(
-        did.ends_with(
-            "systemctl --user daemon-reload\nsystemctl --user restart space-rex.service\n"
-        ),
+        did.contains("systemctl --user restart space-rex.service\n")
+            && did.contains("systemctl --user restart space-herdr.service\n"),
         "{did}"
     );
 
-    // A `space-rex` of your own stays, while `space` still updates.
+    // A `space-rex` or `space-herdr` of your own stays, while `space` still updates.
     fs::write(&rex, "#!/bin/sh\necho 'space-rex mine'\n").unwrap();
+    fs::write(&herdr, "#!/bin/sh\necho 'space-herdr mine'\n").unwrap();
     fs::write(&log, "").unwrap();
     set_manifest("0.0.1");
     let updated = run_install(&["--update"]);
     assert!(updated.status.success(), "{updated:?}");
     assert!(String::from_utf8_lossy(&updated.stdout).contains("Installed space 0.0.1"));
     assert!(fs::read_to_string(&rex).unwrap().contains("mine"));
+    assert!(fs::read_to_string(&herdr).unwrap().contains("mine"));
     assert_eq!(fs::read_to_string(&log).unwrap(), "");
 
     // User replaces `~/.local/bin/space` with a local/source build: `--update` leaves it alone.
@@ -4445,7 +4472,8 @@ fn install_setup_replaces_omarchys_menu_and_workspaces_once() {
 
     let package = Command::new(root.join("scripts/package.sh"))
         .arg(env!("CARGO_BIN_EXE_space"))
-        .arg(fake_space_rex(tmp.path(), "space-rex"))
+        .arg(fake_provider(tmp.path(), "rex", "space-rex"))
+        .arg(fake_provider(tmp.path(), "herdr", "space-herdr"))
         .arg(std::env::consts::ARCH)
         .arg(tmp.path().join(format!("v{version}")))
         .output()
@@ -4511,8 +4539,18 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
     let space = home.join(".local/bin/space");
     let rex = home.join(".local/bin/space-rex");
     let unit = home.join(".local/share/systemd/user/space-rex.service");
+    let herdr = home.join(".local/bin/space-herdr");
+    let herdr_unit = home.join(".local/share/systemd/user/space-herdr.service");
     let mine = home.join(".config/omarchy-spaces/config.toml");
-    for dir in [&link, &skill_link, &config, &space, &unit, &mine] {
+    for dir in [
+        &link,
+        &skill_link,
+        &config,
+        &space,
+        &unit,
+        &herdr_unit,
+        &mine,
+    ] {
         fs::create_dir_all(dir.parent().unwrap()).unwrap();
     }
     fs::create_dir_all(&state).unwrap();
@@ -4528,10 +4566,14 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     };
     stub("omarchy", "");
-    // The daemon runs from the unit install.sh put there.
+    // The daemons run from the units install.sh put there.
     stub(
         "systemctl",
-        &format!("[[ $2 == show ]] && echo '{}'", unit.display()),
+        &format!(
+            "if [[ $2 == show ]]; then case $5 in space-rex.service) echo '{}' ;; space-herdr.service) echo '{}' ;; esac; fi",
+            unit.display(),
+            herdr_unit.display(),
+        ),
     );
     let clients = json!([
         { "address": "0x1", "workspace": { "name": "s1:2" } },
@@ -4567,6 +4609,12 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         let sum = sum.split_whitespace().next().unwrap();
         fs::write(state.join("installed-rex"), format!("{sum}\n")).unwrap();
         fs::write(&unit, "[Service]\n").unwrap();
+        fs::write(&herdr, "#!/bin/sh\necho space-herdr\n").unwrap();
+        let sum = Command::new("sha256sum").arg(&herdr).output().unwrap();
+        let sum = String::from_utf8(sum.stdout).unwrap();
+        let sum = sum.split_whitespace().next().unwrap();
+        fs::write(state.join("installed-herdr"), format!("{sum}\n")).unwrap();
+        fs::write(&herdr_unit, "[Service]\n").unwrap();
         fs::write(state.join("bar"), "replace\n").unwrap();
     };
     let run = || {
@@ -4625,7 +4673,11 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         did.contains("systemctl --user disable --now space-rex.service"),
         "{did}"
     );
-    assert!(!rex.exists() && !unit.exists());
+    assert!(
+        did.contains("systemctl --user disable --now space-herdr.service"),
+        "{did}"
+    );
+    assert!(!rex.exists() && !unit.exists() && !herdr.exists() && !herdr_unit.exists());
 
     // But not what it didn't make, nor a bar that kept Omarchy's.
     set_up();
@@ -4634,10 +4686,11 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
     fs::write(&link, "-- mine\n").unwrap();
     fs::write(&space, "#!/bin/sh\n# omarchy-spaces, built here\n").unwrap();
     fs::write(&rex, "#!/bin/sh\n# built here\n").unwrap();
+    fs::write(&herdr, "#!/bin/sh\n# built here\n").unwrap();
     fs::remove_file(state.join("bar")).unwrap();
     let did = run();
     assert!(!did.contains("omarchy bar"), "{did}");
-    assert!(link.exists() && space.exists() && rex.exists() && !state.exists());
+    assert!(link.exists() && space.exists() && rex.exists() && herdr.exists() && !state.exists());
 }
 
 #[test]

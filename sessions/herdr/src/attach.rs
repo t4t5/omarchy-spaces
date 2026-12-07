@@ -428,7 +428,8 @@ pub fn run(opts: AttachOptions) -> Result<()> {
             break;
         }
 
-        if status.code() == Some(HC_EXIT_NOT_FOUND) || watcher.terminal_ended.load(Ordering::Relaxed)
+        if status.code() == Some(HC_EXIT_NOT_FOUND)
+            || watcher.terminal_ended.load(Ordering::Relaxed)
         {
             watcher.stop();
             clear_osc7577 = true;
@@ -667,13 +668,7 @@ mod tests {
 
     #[test]
     fn tracker_builds_local_and_remote_window_reports() {
-        let mut local = Tracker::new(
-            42,
-            "999".into(),
-            "t7".into(),
-            None,
-            "/bin/zsh\n/bin/bash\n",
-        );
+        let mut local = Tracker::new(42, "999".into(), "t7".into(), None, "/bin/zsh\n/bin/bash\n");
         let (changed, ended) = local.apply_event(&HcEvent::Snapshot(vec![TerminalInfo {
             address: "t7".into(),
             state: "live".into(),

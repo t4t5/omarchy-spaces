@@ -26,9 +26,23 @@ enum Cmd {
     /// Run inside `space shell` (via `[terminal] wrapper = ["space", "herdr", "shell"]`):
     /// starts a Herdr terminal in the current space/tab and attaches in-place.
     Shell {
+        /// Optional remote `hc` machine name to start the terminal on.
+        #[arg(long, value_name = "MACHINE")]
+        machine: Option<String>,
         /// Optional command to run inside the new terminal before handing back to the shell.
         #[arg(last = true, value_name = "CMD")]
         command: Vec<String>,
+    },
+    /// Open a new Space backed by a new Herdr terminal (locally or on a remote `hc` machine).
+    New {
+        /// Remote `hc` machine name (omit for this computer).
+        machine: Option<String>,
+        /// Optional space name.
+        #[arg(long, short = 'n')]
+        name: Option<String>,
+        /// Create the space without switching focus to it.
+        #[arg(long)]
+        silent: bool,
     },
     /// Attach interactively to a Herdr terminal (run inside `space ... --exec`).
     Attach {
@@ -47,9 +61,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Manage remote `hc` machines (shown as collapsible sidebar groups).
+    #[command(visible_alias = "host")]
+    Machine {
+        #[command(subcommand)]
+        command: MachineCmd,
+    },
     /// Run the background provider daemon (sync spaces, tabs, renames, moves, closes, adoption).
     Daemon {
-        /// Also adopt unlinked Herdr spaces (e.g. created on mobile) as new Spaces.
+        /// Also adopt unlinked local Herdr spaces (e.g. created on mobile) as new Spaces.
         #[arg(long)]
         adopt_new_spaces: bool,
         /// Don't auto-adopt unattached Herdr terminals into Spaces.
@@ -61,13 +81,66 @@ enum Cmd {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum MachineCmd {
+    /// Add a remote `hc` machine reached over SSH (or `--via`).
+    Add {
+        /// SSH target (`vps`, `user@10.0.0.7`, `user@10.0.0.7:2222`, or `~/.ssh/config` Host).
+        target: Option<String>,
+        /// Short name for the machine in `hc` and Spaces' sidebar.
+        #[arg(long)]
+        name: Option<String>,
+        /// Command used to reach the machine instead of SSH.
+        #[arg(long)]
+        via: Option<String>,
+        /// `hc` session name on the remote machine.
+        #[arg(long = "remote-session")]
+        remote_session: Option<String>,
+        /// Copy this `hc` binary to the remote machine if missing or older.
+        #[arg(long)]
+        install: bool,
+        /// Mark the machine short-lived.
+        #[arg(long)]
+        temp: bool,
+        /// Non-interactive check mode used by Spaces' sidebar "Add a host" dialog.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Log in to a remote `hc` machine again after `needs_login`.
+    Login {
+        /// Machine name.
+        name: String,
+    },
+    /// Remove a remote `hc` machine (its remote terminals keep running).
+    Rm {
+        /// Machine name.
+        name: String,
+    },
+    /// List configured remote `hc` machines and their connection state.
+    Ls {
+        /// Print machines as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print discoverable hosts from `~/.ssh/config` as JSON for the sidebar's
+    /// "Add a host" dialog.
+    #[command(hide = true)]
+    Discover,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Cmd::Shell { command } => commands::shell(commands::ShellArgs {
+        Cmd::Shell { machine, command } => commands::shell(commands::ShellArgs {
             session: cli.session,
+            machine,
             command,
         }),
+        Cmd::New {
+            machine,
+            name,
+            silent,
+        } => commands::new_space(cli.session, machine.as_deref(), name.as_deref(), silent),
         Cmd::Attach {
             target,
             close_on_hangup,
@@ -80,6 +153,30 @@ fn main() -> ExitCode {
             reconnect: !no_reconnect,
         }),
         Cmd::Ls { json } => commands::ls(cli.session, json),
+        Cmd::Machine { command } => match command {
+            MachineCmd::Add {
+                target,
+                name,
+                via,
+                remote_session,
+                install,
+                temp,
+                check,
+            } => commands::machine_add(commands::MachineAddArgs {
+                session: cli.session,
+                target,
+                name,
+                via,
+                remote_session,
+                install,
+                temp,
+                check,
+            }),
+            MachineCmd::Login { name } => commands::machine_login(cli.session, &name),
+            MachineCmd::Rm { name } => commands::machine_rm(cli.session, &name),
+            MachineCmd::Ls { json } => commands::machine_ls(cli.session, json),
+            MachineCmd::Discover => commands::machine_discover(),
+        },
         Cmd::Daemon {
             adopt_new_spaces,
             no_adopt,

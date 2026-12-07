@@ -189,7 +189,8 @@ pub fn place_terminal(doc: &mut Value, req: PlaceInDoc<'_>) -> PlaceResult {
         .and_then(|tok| find_tab_id_for_terminal(doc, req.herdr_space_id, tok));
 
     if let Some(tid) = target_tab_id.as_deref()
-        && let Some(where_label) = doc_terminal_already_at(doc, req.herdr_space_id, tid, req.address)
+        && let Some(where_label) =
+            doc_terminal_already_at(doc, req.herdr_space_id, tid, req.address)
     {
         return PlaceResult {
             changed: false,
@@ -577,7 +578,12 @@ fn doc_terminal_sole_in_space(
         .and_then(Value::as_array)?
         .iter()
         .find(|s| s.get("id").and_then(Value::as_str) == Some(herdr_space_id))?;
-    for (idx, tab) in space.get("tabs").and_then(Value::as_array)?.iter().enumerate() {
+    for (idx, tab) in space
+        .get("tabs")
+        .and_then(Value::as_array)?
+        .iter()
+        .enumerate()
+    {
         let mut addrs = Vec::new();
         if let Some(root) = tab.get("root") {
             collect_node_terminals(root, &mut addrs);
