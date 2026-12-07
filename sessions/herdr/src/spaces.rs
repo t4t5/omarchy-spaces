@@ -36,3 +36,13 @@ pub fn terminal_machine(address: &str) -> Option<&str> {
         .map(|(machine, _)| machine)
         .filter(|m| !m.is_empty())
 }
+
+/// Links a Spaces space to `herdr_space_id` (and to its remote `hc` machine
+/// and sidebar group when `machine` is `Some`).
+pub fn tag_space(space_id: &str, herdr_space_id: &str, machine: Option<&str>) {
+    let _ = set_meta(space_id, HERDR_SPACE_META_KEY, herdr_space_id);
+    if let Some(m) = machine {
+        let _ = set_meta(space_id, HERDR_MACHINE_META_KEY, m);
+        let _ = set_meta(space_id, GROUP_META_KEY, &machine_group(m));
+    }
+}

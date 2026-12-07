@@ -4,7 +4,7 @@
 //! All document mutations operate directly on `serde_json::Value` so unknown
 //! fields added by `herdr-app` desktop or mobile clients are preserved intact.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::Result;
@@ -15,7 +15,7 @@ use crate::hc::HcClient;
 /// Name of the shared layout document read by `herdr-app`.
 pub const HERDR_APP_DOC: &str = "herdr-app";
 /// Prefix for `herdr-app` space IDs originated by Omarchy Spaces.
-pub const HERDR_SPACE_PREFIX: &str = "spaces-";
+const HERDR_SPACE_PREFIX: &str = "spaces-";
 
 pub const LABEL_SPACE: &str = "spaces.space";
 pub const LABEL_NAME: &str = "spaces.name";
@@ -46,8 +46,14 @@ pub struct DocTerminal {
     pub space_folder: Option<String>,
     pub tab_id: String,
     pub tab_name: Option<String>,
-    pub tab_index_1based: usize,
-    pub where_label: String,
+}
+
+/// Single-pass view of `herdr-app` terminals and space/tab names.
+#[derive(Debug, Default)]
+pub struct DocSnapshot {
+    pub terminals: Vec<DocTerminal>,
+    pub space_names: HashMap<String, Option<String>>,
+    pub tab_names: HashMap<String, Option<String>>,
 }
 
 /// Parameters for placing a terminal into a space/tab inside `herdr-app`.
@@ -60,8 +66,6 @@ pub struct PlaceInDoc<'a> {
     /// (for splits on the same Spaces tab).
     pub join_terminal: Option<&'a str>,
     pub tab_label: &'a str,
-    /// Whether to leave a source space in the doc if its last tab became empty.
-    pub keep_empty_space: bool,
 }
 
 /// Result of [`place_terminal`].
@@ -75,105 +79,56 @@ pub struct PlaceResult {
     pub shifted_where: BTreeMap<String, String>,
 }
 
-/// Lists every terminal referenced in `doc` in document order (spaces → tabs →
-/// split blocks), preserving layout grouping and custom names.
-pub fn read_doc_terminals(doc: &Value) -> Vec<DocTerminal> {
-    let mut out = Vec::new();
+/// Walks `doc` once in document order (spaces → tabs → split blocks), returning
+/// all referenced terminals along with space and tab name maps.
+pub fn parse_doc(doc: &Value) -> DocSnapshot {
+    let mut snap = DocSnapshot::default();
     for space in doc
         .get("spaces")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        let Some(herdr_space_id) = space
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
+        let Some(herdr_space_id) = non_empty_str(space, "id") else {
             continue;
         };
-        let space_name = space
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let space_folder = space
-            .get("folder")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        let display = space_display_name(space);
+        let space_name = non_empty_str(space, "name").map(String::from);
+        let space_folder = non_empty_str(space, "folder").map(String::from);
+        snap.space_names
+            .insert(herdr_space_id.to_string(), space_name.clone());
 
-        for (idx, tab) in space
+        for tab in space
             .get("tabs")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .enumerate()
         {
             let tab_id = tab
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let tab_name = tab
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            let where_label = format_where(&display, tab_name.as_deref().unwrap_or(""), idx + 1);
+            let tab_name = non_empty_str(tab, "name").map(String::from);
+            if !tab_id.is_empty() {
+                snap.tab_names.insert(tab_id.clone(), tab_name.clone());
+            }
             let mut addrs = Vec::new();
             if let Some(root) = tab.get("root") {
                 collect_node_terminals(root, &mut addrs);
             }
             for address in addrs {
-                out.push(DocTerminal {
+                snap.terminals.push(DocTerminal {
                     address,
                     herdr_space_id: herdr_space_id.to_string(),
                     space_name: space_name.clone(),
                     space_folder: space_folder.clone(),
                     tab_id: tab_id.clone(),
                     tab_name: tab_name.clone(),
-                    tab_index_1based: idx + 1,
-                    where_label: where_label.clone(),
                 });
             }
         }
     }
-    out
-}
-
-/// Finds the Herdr tab ID holding `address` inside `herdr_space_id`.
-pub fn find_tab_id_for_terminal(
-    doc: &Value,
-    herdr_space_id: &str,
-    address: &str,
-) -> Option<String> {
-    let space = doc
-        .get("spaces")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|s| s.get("id").and_then(Value::as_str) == Some(herdr_space_id))?;
-    for tab in space.get("tabs").and_then(Value::as_array)? {
-        if tab
-            .get("root")
-            .is_some_and(|root| node_has_terminal(root, address))
-        {
-            return tab
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-        }
-    }
-    None
-}
-
-/// Finds `address`'s current location in `doc`, if present.
-pub fn terminal_location(doc: &Value, address: &str) -> Option<DocTerminal> {
-    read_doc_terminals(doc)
-        .into_iter()
-        .find(|t| t.address == address)
+    snap
 }
 
 /// Ensures `address` sits in `req.herdr_space_id` (joining `req.join_terminal`'s
@@ -184,38 +139,58 @@ pub fn terminal_location(doc: &Value, address: &str) -> Option<DocTerminal> {
 pub fn place_terminal(doc: &mut Value, req: PlaceInDoc<'_>) -> PlaceResult {
     ensure_spaces_array(doc);
 
-    let target_tab_id = req
-        .join_terminal
-        .and_then(|tok| find_tab_id_for_terminal(doc, req.herdr_space_id, tok));
-
-    if let Some(tid) = target_tab_id.as_deref()
-        && let Some(where_label) =
-            doc_terminal_already_at(doc, req.herdr_space_id, tid, req.address)
+    let mut target_tab_id: Option<String> = None;
+    if let Some(space) = doc
+        .get("spaces")
+        .and_then(Value::as_array)
+        .and_then(|spaces| {
+            spaces
+                .iter()
+                .find(|s| s.get("id").and_then(Value::as_str) == Some(req.herdr_space_id))
+        })
+        && let Some(tabs) = space.get("tabs").and_then(Value::as_array)
     {
-        return PlaceResult {
-            changed: false,
-            tab_id: tid.to_string(),
-            where_label,
-            shifted_where: BTreeMap::new(),
-        };
+        let display = space_display_name(space);
+        for (idx, tab) in tabs.iter().enumerate() {
+            let Some(root) = tab.get("root") else {
+                continue;
+            };
+            let Some(tid) = non_empty_str(tab, "id") else {
+                continue;
+            };
+            let tab_name = tab.get("name").and_then(Value::as_str).unwrap_or("");
+            if let Some(tok) = req.join_terminal {
+                if node_has_terminal(root, tok) {
+                    if node_has_terminal(root, req.address) {
+                        return PlaceResult {
+                            changed: false,
+                            tab_id: tid.to_string(),
+                            where_label: format_where(&display, tab_name, idx + 1),
+                            shifted_where: BTreeMap::new(),
+                        };
+                    }
+                    target_tab_id = Some(tid.to_string());
+                    break;
+                }
+            } else {
+                // If no sibling tab was requested, keep `address` in place when
+                // it's already the sole terminal in a tab of `req.herdr_space_id`
+                // so repeated syncs don't churn tab IDs.
+                let mut addrs = Vec::new();
+                collect_node_terminals(root, &mut addrs);
+                if addrs.len() == 1 && addrs[0] == req.address {
+                    return PlaceResult {
+                        changed: false,
+                        tab_id: tid.to_string(),
+                        where_label: format_where(&display, tab_name, idx + 1),
+                        shifted_where: BTreeMap::new(),
+                    };
+                }
+            }
+        }
     }
 
-    // If no sibling tab was requested, check whether `address` is already the
-    // sole terminal in a tab of `req.herdr_space_id` so repeated syncs don't
-    // churn tab IDs.
-    if req.join_terminal.is_none()
-        && let Some((tid, where_label)) =
-            doc_terminal_sole_in_space(doc, req.herdr_space_id, req.address)
-    {
-        return PlaceResult {
-            changed: false,
-            tab_id: tid,
-            where_label,
-            shifted_where: BTreeMap::new(),
-        };
-    }
-
-    let (_, shifted_where) = remove_terminal(doc, req.address, req.keep_empty_space);
+    let (_, shifted_where) = remove_terminal(doc, req.address);
     let space = ensure_doc_space(doc, req.herdr_space_id, req.space_label, req.folder);
     let (tab_id, tab_idx, actual_tab_name) =
         add_terminal_to_space(space, req.address, target_tab_id.as_deref(), req.tab_label);
@@ -229,14 +204,9 @@ pub fn place_terminal(doc: &mut Value, req: PlaceInDoc<'_>) -> PlaceResult {
     }
 }
 
-/// Removes `address` from all spaces/tabs in `doc`, dropping emptied tabs (and
-/// emptied spaces unless `keep_empty_space` is true). Returns `(changed,
-/// shifted_where_updates)`.
-pub fn remove_terminal(
-    doc: &mut Value,
-    address: &str,
-    keep_empty_space: bool,
-) -> (bool, BTreeMap<String, String>) {
+/// Removes `address` from all spaces/tabs in `doc`, dropping emptied tabs and
+/// emptied spaces. Returns `(changed, shifted_where_updates)`.
+pub fn remove_terminal(doc: &mut Value, address: &str) -> (bool, BTreeMap<String, String>) {
     let Some(spaces) = doc.get_mut("spaces").and_then(Value::as_array_mut) else {
         return (false, BTreeMap::new());
     };
@@ -275,7 +245,7 @@ pub fn remove_terminal(
         }
     }
 
-    if changed && !keep_empty_space {
+    if changed {
         spaces.retain(|space| {
             space
                 .get("tabs")
@@ -403,6 +373,16 @@ pub fn apply_where_updates(client: &mut HcClient, updates: &BTreeMap<String, Str
     }
 }
 
+/// Removes `address` from `herdr-app` and updates shifted `where` labels.
+/// Returns `true` if the document RPC succeeded.
+pub fn remove_terminal_and_sync_where(client: &mut HcClient, address: &str) -> bool {
+    if let Ok(shifted) = update_herdr_doc(client, |d| remove_terminal(d, address)) {
+        apply_where_updates(client, &shifted);
+        return true;
+    }
+    false
+}
+
 /// Reads the `herdr-app` document from `client`, returning `{ "spaces": [] }`
 /// when absent or malformed.
 pub fn fetch_herdr_doc(client: &mut HcClient) -> Result<Value> {
@@ -512,18 +492,26 @@ fn add_terminal_to_space(
         "id": new_tid,
         "name": tab_name,
         "root": {
-            "children": [
-                {
-                    "content": { "terminal": address },
-                    "id": format!("p-spaces-{address}"),
-                    "type": "block",
-                }
-            ],
+            "children": [terminal_block(address)],
             "id": new_tid,
             "type": "row",
         },
     }));
     (new_tid, tabs.len(), tab_name.to_string())
+}
+
+fn terminal_block(address: &str) -> Value {
+    json!({
+        "content": { "terminal": address },
+        "id": format!("p-spaces-{address}"),
+        "type": "block",
+    })
+}
+
+fn non_empty_str<'a>(obj: &'a Value, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
 }
 
 fn unique_tab_id(tabs: &[Value], address: &str) -> String {
@@ -544,77 +532,18 @@ fn unique_tab_id(tabs: &[Value], address: &str) -> String {
     base
 }
 
-fn doc_terminal_already_at(
-    doc: &Value,
-    herdr_space_id: &str,
-    tab_id: &str,
-    address: &str,
-) -> Option<String> {
-    let space = doc
-        .get("spaces")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|s| s.get("id").and_then(Value::as_str) == Some(herdr_space_id))?;
-    let (idx, tab) = space
-        .get("tabs")
-        .and_then(Value::as_array)?
-        .iter()
-        .enumerate()
-        .find(|(_, t)| t.get("id").and_then(Value::as_str) == Some(tab_id))?;
-    if !node_has_terminal(tab.get("root")?, address) {
-        return None;
-    }
-    let tab_name = tab.get("name").and_then(Value::as_str).unwrap_or("");
-    Some(format_where(&space_display_name(space), tab_name, idx + 1))
-}
-
-fn doc_terminal_sole_in_space(
-    doc: &Value,
-    herdr_space_id: &str,
-    address: &str,
-) -> Option<(String, String)> {
-    let space = doc
-        .get("spaces")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|s| s.get("id").and_then(Value::as_str) == Some(herdr_space_id))?;
-    for (idx, tab) in space
-        .get("tabs")
-        .and_then(Value::as_array)?
-        .iter()
-        .enumerate()
-    {
-        let mut addrs = Vec::new();
-        if let Some(root) = tab.get("root") {
-            collect_node_terminals(root, &mut addrs);
-        }
-        if addrs.len() == 1 && addrs[0] == address {
-            let tid = tab.get("id").and_then(Value::as_str)?.to_string();
-            let tab_name = tab.get("name").and_then(Value::as_str).unwrap_or("");
-            let w = format_where(&space_display_name(space), tab_name, idx + 1);
-            return Some((tid, w));
-        }
-    }
-    None
-}
-
-fn append_terminal_to_tab(tab: &mut Value, tab_id: &str, address: &str) -> bool {
+fn append_terminal_to_tab(tab: &mut Value, tab_id: &str, address: &str) {
     let Some(obj) = tab.as_object_mut() else {
-        return false;
+        return;
     };
-    let block = json!({
-        "content": { "terminal": address },
-        "id": format!("p-spaces-{address}"),
-        "type": "block",
-    });
+    let block = terminal_block(address);
     match obj.get_mut("root") {
-        Some(root) if node_has_terminal(root, address) => false,
+        Some(root) if node_has_terminal(root, address) => {}
         Some(root) if root.get("children").is_some_and(Value::is_array) => {
             root.get_mut("children")
                 .and_then(Value::as_array_mut)
                 .expect("children array")
                 .push(block);
-            true
         }
         Some(root) => {
             let existing = root.take();
@@ -623,7 +552,6 @@ fn append_terminal_to_tab(tab: &mut Value, tab_id: &str, address: &str) -> bool 
                 "id": tab_id,
                 "type": "row",
             });
-            true
         }
         None => {
             obj.insert(
@@ -634,7 +562,6 @@ fn append_terminal_to_tab(tab: &mut Value, tab_id: &str, address: &str) -> bool 
                     "type": "row",
                 }),
             );
-            true
         }
     }
 }
@@ -662,16 +589,20 @@ fn collect_space_where_updates(space: &Value) -> BTreeMap<String, String> {
     out
 }
 
+fn block_terminal(node: &Value) -> Option<&str> {
+    (node.get("type").and_then(Value::as_str) == Some("block"))
+        .then(|| {
+            node.get("content")
+                .and_then(|c| c.get("terminal"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten()
+}
+
 fn collect_node_terminals(node: &Value, out: &mut Vec<String>) {
-    if node.get("type").and_then(Value::as_str) == Some("block") {
-        if let Some(addr) = node
-            .get("content")
-            .and_then(|c| c.get("terminal"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(addr.to_string());
-        }
+    if let Some(addr) = block_terminal(node) {
+        out.push(addr.to_string());
         return;
     }
     if let Some(children) = node.get("children").and_then(Value::as_array) {
@@ -682,16 +613,11 @@ fn collect_node_terminals(node: &Value, out: &mut Vec<String>) {
 }
 
 fn is_terminal_block(node: &Value, address: &str) -> bool {
-    node.get("type").and_then(Value::as_str) == Some("block")
-        && node
-            .get("content")
-            .and_then(|c| c.get("terminal"))
-            .and_then(Value::as_str)
-            == Some(address)
+    block_terminal(node) == Some(address)
 }
 
 fn node_has_terminal(node: &Value, address: &str) -> bool {
-    if node.get("type").and_then(Value::as_str) == Some("block") {
+    if block_terminal(node).is_some() {
         return is_terminal_block(node, address);
     }
     node.get("children")
@@ -750,6 +676,13 @@ fn space_display_name(space: &Value) -> String {
 mod tests {
     use super::*;
 
+    fn terminal_location(doc: &Value, address: &str) -> Option<DocTerminal> {
+        parse_doc(doc)
+            .terminals
+            .into_iter()
+            .find(|t| t.address == address)
+    }
+
     #[test]
     fn places_splits_moves_renames_and_removes_terminals() {
         let mut doc = json!({
@@ -784,7 +717,6 @@ mod tests {
                 folder: "/p/app",
                 join_terminal: None,
                 tab_label: "",
-                keep_empty_space: false,
             },
         );
         assert!(r1.changed);
@@ -800,7 +732,6 @@ mod tests {
                 folder: "/p/app",
                 join_terminal: None,
                 tab_label: "",
-                keep_empty_space: false,
             },
         );
         assert!(!r1_again.changed);
@@ -816,7 +747,6 @@ mod tests {
                 folder: "/p/app",
                 join_terminal: Some("t1"),
                 tab_label: "",
-                keep_empty_space: false,
             },
         );
         assert!(r2.changed);
@@ -833,7 +763,6 @@ mod tests {
                 folder: "/p/app",
                 join_terminal: None,
                 tab_label: "tests",
-                keep_empty_space: false,
             },
         );
         assert!(r3.changed);
@@ -862,7 +791,6 @@ mod tests {
                 folder: "/p/other",
                 join_terminal: None,
                 tab_label: "",
-                keep_empty_space: false,
             },
         );
         assert!(mv.changed);
@@ -872,14 +800,14 @@ mod tests {
             "spaces-s2"
         );
 
-        // 6. Remove t1 -> tab 1 drops, t3 shifts to tab index 1.
-        let (changed, shifted) = remove_terminal(&mut doc, "t1", false);
+        // 6. Remove t1 -> tab 1 drops, t3 becomes the sole remaining tab.
+        let (changed, shifted) = remove_terminal(&mut doc, "t1");
         assert!(changed);
         assert_eq!(shifted["t3"], "renCal / tests");
-        assert_eq!(terminal_location(&doc, "t3").unwrap().tab_index_1based, 1);
+        assert_eq!(doc["spaces"][1]["tabs"].as_array().unwrap().len(), 1);
 
         // 7. Remove a single-block root terminal (t9 in sp-existing).
-        let (changed, _) = remove_terminal(&mut doc, "t9", false);
+        let (changed, _) = remove_terminal(&mut doc, "t9");
         assert!(changed);
         assert!(terminal_location(&doc, "t9").is_none());
 
@@ -887,7 +815,8 @@ mod tests {
         let (changed, removed_addrs) = remove_space(&mut doc, "spaces-s1");
         assert!(changed);
         assert_eq!(removed_addrs, vec!["t3"]);
-        let remaining: Vec<String> = read_doc_terminals(&doc)
+        let remaining: Vec<String> = parse_doc(&doc)
+            .terminals
             .into_iter()
             .map(|t| t.address)
             .collect();
@@ -924,13 +853,13 @@ mod tests {
                 folder: "/tmp",
                 join_terminal: Some("t1"),
                 tab_label: "",
-                keep_empty_space: false,
             },
         );
         assert!(res.changed);
         assert_eq!(res.tab_id, "tb-1");
         assert_eq!(doc["spaces"][0]["pinned"], true);
-        let terms: Vec<String> = read_doc_terminals(&doc)
+        let terms: Vec<String> = parse_doc(&doc)
+            .terminals
             .into_iter()
             .map(|t| t.address)
             .collect();

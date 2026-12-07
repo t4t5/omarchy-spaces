@@ -8,31 +8,27 @@ install:
 
 # Build space-rex from this checkout and enable its background daemon (leaves your keybindings untouched)
 rex-install:
-    scripts/rex-install.sh
+    scripts/provider-install.sh rex
 
 # Stop and remove space-rex and its user service
-rex-uninstall:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    systemctl --user disable --now space-rex.service 2>/dev/null || true
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
-    systemctl --user daemon-reload 2>/dev/null || true
-    cargo uninstall space-rex 2>/dev/null || true
-    echo 'Removed space-rex and space-rex.service. Remove any [terminal] wrapper = ["space", "rex", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
+rex-uninstall: (_provider-uninstall "rex")
 
 # Build space-herdr from this checkout and enable its background daemon (leaves your keybindings untouched)
 herdr-install:
-    scripts/herdr-install.sh
+    scripts/provider-install.sh herdr
 
 # Stop and remove space-herdr and its user service
-herdr-uninstall:
+herdr-uninstall: (_provider-uninstall "herdr")
+
+_provider-uninstall provider:
     #!/usr/bin/env bash
     set -euo pipefail
-    systemctl --user disable --now space-herdr.service 2>/dev/null || true
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-herdr.service"
+    prog="space-{{provider}}"
+    systemctl --user disable --now "$prog.service" 2>/dev/null || true
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$prog.service"
     systemctl --user daemon-reload 2>/dev/null || true
-    cargo uninstall space-herdr 2>/dev/null || true
-    echo 'Removed space-herdr and space-herdr.service. Remove any [terminal] wrapper = ["space", "herdr", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
+    cargo uninstall "$prog" 2>/dev/null || true
+    echo "Removed $prog and $prog.service. Remove any [terminal] wrapper = [\"space\", \"{{provider}}\", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one."
 
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:

@@ -17,8 +17,8 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::Value;
 use space_session::{
-    GROUP_META_KEY, build_interactive_argv, exec_local_shell, get_winsize, groups_dir,
-    parse_etc_shells, remove_group_report, user_shell, windows_dir,
+    build_interactive_argv, build_remote_interactive_argv, exec_local_shell, get_winsize,
+    groups_dir, parse_etc_shells, remove_group_report, user_shell, windows_dir,
 };
 
 use crate::attach::{self, AttachOptions, restore_argv};
@@ -27,9 +27,7 @@ use crate::doc::{
     PlaceInDoc,
 };
 use crate::hc::{self, HcClient, RunOptions, TerminalInfo};
-use crate::spaces::{
-    self, CurrentPlace, HERDR_MACHINE_META_KEY, HERDR_SPACE_META_KEY, PROVIDER_ID, SpaceInfo,
-};
+use crate::spaces::{self, CurrentPlace, PROVIDER_ID, SpaceInfo};
 
 const SPACE_ID_ENV: &str = "SPACE_ID";
 
@@ -136,7 +134,6 @@ pub fn shell(args: ShellArgs) -> Result<()> {
         env: hc_env,
         labels,
         size: is_tty.then(get_winsize),
-        keep: false,
         on: target_machine.clone(),
     };
 
@@ -167,53 +164,24 @@ pub fn shell(args: ShellArgs) -> Result<()> {
         .as_deref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let (herdr_tab_id, where_label, shifted_where) = match doc::update_herdr_doc(&mut client, |d| {
-        let res = doc::place_terminal(
-            d,
-            PlaceInDoc {
-                address: &address,
-                herdr_space_id: &herdr_space_id,
-                space_label,
-                folder: &folder,
-                join_terminal: split_anchor,
-                tab_label,
-                keep_empty_space: false,
-            },
-        );
-        (
-            res.changed,
-            (res.tab_id, res.where_label, res.shifted_where),
-        )
-    }) {
-        Ok(triple) => triple,
-        Err(_) => {
-            let fallback_tab = format!("tb-spaces-{address}");
-            let display = if space_label.is_empty() {
-                doc::folder_basename(&folder)
-            } else {
-                space_label
-            };
-            let where_label = doc::format_where(display, tab_label, 1);
-            (fallback_tab, where_label, BTreeMap::new())
-        }
-    };
-
-    let mut post_labels = BTreeMap::new();
-    post_labels.insert(LABEL_HERDR_SPACE.into(), herdr_space_id.clone());
-    post_labels.insert(LABEL_HERDR_TAB.into(), herdr_tab_id);
-    post_labels.insert(LABEL_WHERE.into(), where_label);
-    let _ = client.label_terminal(&address, &post_labels);
-    doc::apply_where_updates(&mut client, &shifted_where);
+    place_and_label_terminal(
+        &mut client,
+        PlaceInDoc {
+            address: &address,
+            herdr_space_id: &herdr_space_id,
+            space_label,
+            folder: &folder,
+            join_terminal: split_anchor,
+            tab_label,
+        },
+        BTreeMap::new(),
+    );
 
     if existing_meta.is_none()
         && space_belongs
         && let Some(ref sid) = space_id
     {
-        let _ = spaces::set_meta(sid, HERDR_SPACE_META_KEY, &herdr_space_id);
-        if let Some(ref machine) = target_machine {
-            let _ = spaces::set_meta(sid, HERDR_MACHINE_META_KEY, machine);
-            let _ = spaces::set_meta(sid, GROUP_META_KEY, &spaces::machine_group(machine));
-        }
+        spaces::tag_space(sid, &herdr_space_id, target_machine.as_deref());
     }
 
     drop(client);
@@ -246,12 +214,8 @@ pub fn new_space(
     let address = client
         .run_terminal(&RunOptions {
             cwd: local_dir.clone(),
-            argv: Vec::new(),
-            env: BTreeMap::new(),
-            labels: BTreeMap::new(),
-            size: None,
-            keep: false,
             on: machine.map(String::from),
+            ..RunOptions::default()
         })
         .with_context(|| match machine {
             Some(m) => format!("creating Herdr terminal on '{m}'"),
@@ -271,23 +235,53 @@ pub fn new_space(
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let _ = spaces::set_meta(&created.id, HERDR_SPACE_META_KEY, &herdr_space_id);
-    if let Some(m) = machine {
-        let _ = spaces::set_meta(&created.id, HERDR_MACHINE_META_KEY, m);
-        let _ = spaces::set_meta(&created.id, GROUP_META_KEY, &spaces::machine_group(m));
-    }
+    spaces::tag_space(&created.id, &herdr_space_id, machine);
 
-    let (herdr_tab_id, where_label, shifted_where) = match doc::update_herdr_doc(&mut client, |d| {
+    let mut extra_labels = BTreeMap::new();
+    extra_labels.insert(LABEL_SPACE.into(), created.id);
+    if !space_label.is_empty() {
+        extra_labels.insert(LABEL_NAME.into(), space_label.to_string());
+    }
+    place_and_label_terminal(
+        &mut client,
+        PlaceInDoc {
+            address: &address,
+            herdr_space_id: &herdr_space_id,
+            space_label,
+            folder: &folder,
+            join_terminal: None,
+            tab_label: "",
+        },
+        extra_labels,
+    );
+
+    Ok(())
+}
+
+/// Places `req.address` in `herdr-app`, labels it with `herdr.space`,
+/// `herdr.tab`, `where`, and `extra_labels`, and updates any shifted `where`
+/// labels. Falls back to synthetic `tab_id`/`where` labels if `doc.set` fails.
+fn place_and_label_terminal(
+    client: &mut HcClient,
+    req: PlaceInDoc<'_>,
+    mut labels: BTreeMap<String, String>,
+) {
+    let address = req.address;
+    let herdr_space_id = req.herdr_space_id;
+    let space_label = req.space_label;
+    let folder = req.folder;
+    let tab_label = req.tab_label;
+
+    let (herdr_tab_id, where_label, shifted_where) = match doc::update_herdr_doc(client, |d| {
         let res = doc::place_terminal(
             d,
             PlaceInDoc {
-                address: &address,
-                herdr_space_id: &herdr_space_id,
+                address,
+                herdr_space_id,
                 space_label,
-                folder: &folder,
-                join_terminal: None,
-                tab_label: "",
-                keep_empty_space: false,
+                folder,
+                join_terminal: req.join_terminal,
+                tab_label,
             },
         );
         (
@@ -296,47 +290,25 @@ pub fn new_space(
         )
     }) {
         Ok(triple) => triple,
-        Err(_) => (
-            format!("tb-spaces-{address}"),
-            doc::format_where(
-                if space_label.is_empty() {
-                    doc::folder_basename(&folder)
-                } else {
-                    space_label
-                },
-                "",
-                1,
-            ),
-            BTreeMap::new(),
-        ),
+        Err(_) => {
+            let display = if space_label.is_empty() {
+                doc::folder_basename(folder)
+            } else {
+                space_label
+            };
+            (
+                format!("tb-spaces-{address}"),
+                doc::format_where(display, tab_label, 1),
+                BTreeMap::new(),
+            )
+        }
     };
 
-    let mut labels = BTreeMap::new();
-    labels.insert(LABEL_SPACE.into(), created.id);
-    labels.insert(LABEL_HERDR_SPACE.into(), herdr_space_id);
+    labels.insert(LABEL_HERDR_SPACE.into(), herdr_space_id.to_string());
     labels.insert(LABEL_HERDR_TAB.into(), herdr_tab_id);
     labels.insert(LABEL_WHERE.into(), where_label);
-    if !space_label.is_empty() {
-        labels.insert(LABEL_NAME.into(), space_label.to_string());
-    }
-    let _ = client.label_terminal(&address, &labels);
-    doc::apply_where_updates(&mut client, &shifted_where);
-
-    Ok(())
-}
-
-/// Runs `command` on a remote machine using that machine's `$SHELL`, then
-/// leaves an interactive shell behind.
-fn build_remote_interactive_argv(command: &[String]) -> Vec<String> {
-    let mut argv = Vec::with_capacity(command.len() + 4);
-    argv.extend([
-        "sh".into(),
-        "-c".into(),
-        "\"$@\"; exec \"${SHELL:-/bin/sh}\" -i".into(),
-        "sh".into(),
-    ]);
-    argv.extend(command.iter().cloned());
-    argv
+    let _ = client.label_terminal(address, &labels);
+    doc::apply_where_updates(client, &shifted_where);
 }
 
 /// Picks the remote working directory from an existing Herdr terminal in the
@@ -404,7 +376,7 @@ struct ListedTerminal {
 
 pub fn ls(session: Option<String>, json_output: bool) -> Result<()> {
     let mut client = HcClient::connect(session)?;
-    let terminals = client.list_terminals(false)?;
+    let terminals = client.list_terminals()?;
     let known_shells =
         parse_etc_shells(&std::fs::read_to_string("/etc/shells").unwrap_or_default());
 
@@ -621,33 +593,9 @@ pub fn machine_rm(session: Option<String>, name: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
-struct ListedMachine {
-    name: String,
-    target: String,
-    state: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    host: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    version: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    why: Option<String>,
-}
-
 pub fn machine_ls(session: Option<String>, json_output: bool) -> Result<()> {
     let mut client = HcClient::connect(session)?;
-    let machines = client.list_machines()?;
-    let items: Vec<ListedMachine> = machines
-        .into_iter()
-        .map(|m| ListedMachine {
-            name: m.name,
-            target: m.target,
-            state: m.state,
-            host: m.host,
-            version: m.version,
-            why: m.why,
-        })
-        .collect();
+    let items = client.list_machines()?;
 
     let mut out = io::stdout().lock();
     if json_output {

@@ -20,13 +20,13 @@ use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::process::{Pid, Signal, kill_process};
 use space_session::osc7577;
 use space_session::{
-    Handle, HupPipe, ReportGuard, Restore, WINDOW_REPORT_VERSION, WindowReport,
+    Handle, HupPipe, ReportGuard, Restore, WindowReport,
     current_exe_string as sdk_current_exe_string, parse_etc_shells, process_started,
     should_close_on_hangup, write_all_fd, write_window_report,
 };
 
 use crate::doc;
-use crate::hc::{self, HcClient, HcEvent, TerminalInfo};
+use crate::hc::{self, ForegroundInfo, HcClient, HcEvent, TerminalInfo};
 use crate::spaces::PROVIDER_ID;
 
 const INITIAL_HISTORY: &str = "1000";
@@ -130,36 +130,40 @@ impl Tracker {
     }
 
     fn report(&self) -> WindowReport {
-        let remote = self.address.contains('/');
-        WindowReport {
-            version: WINDOW_REPORT_VERSION,
-            pid: self.pid,
-            started: self.started.clone(),
-            session: Some(Handle {
-                provider: PROVIDER_ID.into(),
-                token: self.address.clone(),
-            }),
-            // Remote PIDs don't belong to local `/proc` and must not be probed locally.
-            child_pid: (!remote).then_some(self.child_pid).flatten(),
-            foreground_pid: (!remote).then_some(self.foreground_pid).flatten(),
-            folder: self.folder.clone(),
-            checkout: None,
-            program: self.program.clone(),
-            remote,
-            restore: Some(Restore::new(restore_argv(
-                &self.address,
-                self.session.as_deref(),
-            ))),
+        let mut report = claim_report(
+            self.pid,
+            &self.started,
+            &self.address,
+            self.session.as_deref(),
+        );
+        // Remote PIDs don't belong to local `/proc` and must not be probed locally.
+        if !report.remote {
+            report.child_pid = self.child_pid;
+            report.foreground_pid = self.foreground_pid;
+        }
+        report.folder = self.folder.clone();
+        report.program = self.program.clone();
+        report
+    }
+
+    fn apply_foreground(&mut self, foreground: Option<&ForegroundInfo>) {
+        match foreground {
+            Some(fg) => {
+                self.foreground_pid = fg.pid;
+                if let Some(cwd) = fg.cwd.as_deref().filter(|s| !s.is_empty()) {
+                    self.folder = Some(cwd.to_string());
+                }
+                self.program = fg.program(self.child_pid, &self.known_shells);
+            }
+            None => {
+                self.foreground_pid = None;
+                self.program = None;
+            }
         }
     }
 
     fn apply_terminal(&mut self, term: &TerminalInfo) -> bool {
-        let before = (
-            self.child_pid,
-            self.foreground_pid,
-            self.folder.clone(),
-            self.program.clone(),
-        );
+        let before = self.report();
         if term.pid.is_some() {
             self.child_pid = term.pid;
         }
@@ -167,61 +171,29 @@ impl Tracker {
             self.folder = Some(cwd.to_string());
         }
         if let Some(ref fg) = term.foreground {
-            self.foreground_pid = fg.pid;
-            self.program = fg.program(self.child_pid, &self.known_shells);
+            self.apply_foreground(Some(fg));
         }
-        before
-            != (
-                self.child_pid,
-                self.foreground_pid,
-                self.folder.clone(),
-                self.program.clone(),
-            )
+        self.report() != before
     }
 
     fn apply_event(&mut self, event: &HcEvent) -> (bool, bool) {
         match event {
             HcEvent::Snapshot(terms) | HcEvent::Missed(terms) => {
                 if let Some(term) = terms.iter().find(|t| t.address == self.address) {
-                    let ended = !term.is_live();
-                    let changed = self.apply_terminal(term);
-                    return (changed, ended);
+                    return (self.apply_terminal(term), !term.is_live());
                 }
                 (false, false)
             }
             HcEvent::TerminalUp(term) if term.address == self.address => {
-                let ended = !term.is_live();
-                (self.apply_terminal(term), ended)
+                (self.apply_terminal(term), !term.is_live())
             }
             HcEvent::ForegroundChanged {
                 address,
                 foreground,
             } if address == &self.address => {
-                let before = (
-                    self.foreground_pid,
-                    self.folder.clone(),
-                    self.program.clone(),
-                );
-                match foreground {
-                    Some(fg) => {
-                        self.foreground_pid = fg.pid;
-                        if let Some(cwd) = fg.cwd.as_deref().filter(|s| !s.is_empty()) {
-                            self.folder = Some(cwd.to_string());
-                        }
-                        self.program = fg.program(self.child_pid, &self.known_shells);
-                    }
-                    None => {
-                        self.foreground_pid = None;
-                        self.program = None;
-                    }
-                }
-                let changed = before
-                    != (
-                        self.foreground_pid,
-                        self.folder.clone(),
-                        self.program.clone(),
-                    );
-                (changed, false)
+                let before = self.report();
+                self.apply_foreground(foreground.as_ref());
+                (self.report() != before, false)
             }
             HcEvent::TerminalDown { address } if address == &self.address => (false, true),
             _ => (false, false),
@@ -310,10 +282,6 @@ impl EventsWatcher {
         }
     }
 
-    fn stop(mut self) {
-        self.stop_inner();
-    }
-
     fn stop_inner(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(mut child) = self.child.lock().unwrap().take() {
@@ -361,16 +329,19 @@ pub fn run(opts: AttachOptions) -> Result<()> {
         }
     }
 
-    let Some((address, initial_term)) = resolve_initial_target(
+    let PollOutcome::Live(initial_term) = wait_for_live_terminal(
         opts.session.as_deref(),
         opts.target.as_deref(),
         opts.reconnect,
+        false,
+        b"\r\n[space-herdr] waiting for herdr-core...\r\n",
         is_tty,
         &hup,
     )?
     else {
         return Ok(());
     };
+    let address = initial_term.address.clone();
 
     if (!osc7577_reported || opts.target.as_deref() != Some(address.as_str()))
         && let Some(ref token) = osc7577_token
@@ -388,9 +359,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
         opts.session.clone(),
         &known_shells,
     );
-    if let Some(ref term) = initial_term {
-        initial_tracker.apply_terminal(term);
-    }
+    initial_tracker.apply_terminal(&initial_term);
     let _ = write_window_report(&state_path, &initial_tracker.report());
     let tracker = Arc::new(Mutex::new(initial_tracker));
 
@@ -421,7 +390,7 @@ pub fn run(opts: AttachOptions) -> Result<()> {
         let (status, hung_up) = wait_child_or_hup(child, &hup)?;
 
         if hung_up || hup_triggered(&hup) {
-            watcher.stop();
+            drop(watcher);
             if opts.close_on_hangup && should_close_on_hangup() {
                 close_and_clean_doc(opts.session.as_deref(), &address);
             }
@@ -431,13 +400,13 @@ pub fn run(opts: AttachOptions) -> Result<()> {
         if status.code() == Some(HC_EXIT_NOT_FOUND)
             || watcher.terminal_ended.load(Ordering::Relaxed)
         {
-            watcher.stop();
+            drop(watcher);
             clear_osc7577 = true;
             break;
         }
 
         if !opts.reconnect {
-            watcher.stop();
+            drop(watcher);
             clear_osc7577 = true;
             break;
         }
@@ -452,15 +421,23 @@ pub fn run(opts: AttachOptions) -> Result<()> {
         }
         let dropped = watcher.events_dropped.load(Ordering::Relaxed);
         let ended = watcher.terminal_ended.load(Ordering::Relaxed);
-        watcher.stop();
+        drop(watcher);
 
         if ended || !dropped {
             clear_osc7577 = true;
             break;
         }
 
-        match wait_for_reconnect(opts.session.as_deref(), &address, is_tty, &hup) {
-            ReconnectOutcome::Live(term) => {
+        match wait_for_live_terminal(
+            opts.session.as_deref(),
+            Some(&address),
+            true,
+            true,
+            b"\r\n[space-herdr] reconnecting to herdr-core...\r\n",
+            is_tty,
+            &hup,
+        )? {
+            PollOutcome::Live(term) => {
                 let report = {
                     let mut tr = tracker.lock().unwrap();
                     tr.apply_terminal(&term);
@@ -468,11 +445,11 @@ pub fn run(opts: AttachOptions) -> Result<()> {
                 };
                 let _ = write_window_report(&state_path, &report);
             }
-            ReconnectOutcome::Gone => {
+            PollOutcome::Gone => {
                 clear_osc7577 = true;
                 break;
             }
-            ReconnectOutcome::Hangup => {
+            PollOutcome::Hangup => {
                 if opts.close_on_hangup && should_close_on_hangup() {
                     close_and_clean_doc(opts.session.as_deref(), &address);
                 }
@@ -491,92 +468,59 @@ pub fn run(opts: AttachOptions) -> Result<()> {
     Ok(())
 }
 
-enum ReconnectOutcome {
+enum PollOutcome {
     Live(Box<TerminalInfo>),
     Gone,
     Hangup,
 }
 
-fn resolve_initial_target(
+fn wait_for_live_terminal(
     session: Option<&str>,
     target: Option<&str>,
     reconnect: bool,
+    delay_first: bool,
+    waiting_msg: &[u8],
     is_tty: bool,
     hup: &HupPipe,
-) -> Result<Option<(String, Option<TerminalInfo>)>> {
+) -> Result<PollOutcome> {
     let mut attempt = 0usize;
     let mut announced = false;
     loop {
         if hup_triggered(hup) {
-            return Ok(None);
+            return Ok(PollOutcome::Hangup);
+        }
+        if delay_first || attempt > 0 {
+            let idx = if delay_first { attempt } else { attempt - 1 };
+            let delay = RECONNECT_DELAYS[idx.min(RECONNECT_DELAYS.len() - 1)];
+            if wait_for_hup(hup, delay) {
+                return Ok(PollOutcome::Hangup);
+            }
         }
         let probe = HcClient::connect(session.map(String::from)).and_then(|mut client| {
             if let Some(target) = target {
                 match client.get_terminal(target)? {
-                    Some(term) if term.is_live() => Ok(Some((term.address.clone(), Some(term)))),
+                    Some(term) if term.is_live() => Ok(Some(term)),
                     Some(_) | None => Ok(None),
                 }
             } else {
-                let live = client.list_terminals(false)?;
+                let live = client.list_terminals()?;
                 let Some(first) = live.into_iter().find(TerminalInfo::is_live) else {
                     bail!("no live terminals in herdr-core");
                 };
-                Ok(Some((first.address.clone(), Some(first))))
+                Ok(Some(first))
             }
         });
         match probe {
-            Ok(Some(resolved)) => return Ok(Some(resolved)),
-            Ok(None) => return Ok(None),
+            Ok(Some(term)) => return Ok(PollOutcome::Live(Box::new(term))),
+            Ok(None) => return Ok(PollOutcome::Gone),
             Err(_) if reconnect && target.is_some() => {
                 if is_tty && !announced {
-                    let _ = write_all_fd(
-                        io::stdout(),
-                        b"\r\n[space-herdr] waiting for herdr-core...\r\n",
-                    );
+                    let _ = write_all_fd(io::stdout(), waiting_msg);
                     announced = true;
                 }
-                let delay = RECONNECT_DELAYS[attempt.min(RECONNECT_DELAYS.len() - 1)];
                 attempt = attempt.saturating_add(1);
-                if wait_for_hup(hup, delay) {
-                    return Ok(None);
-                }
             }
             Err(err) => return Err(err),
-        }
-    }
-}
-
-fn wait_for_reconnect(
-    session: Option<&str>,
-    address: &str,
-    is_tty: bool,
-    hup: &HupPipe,
-) -> ReconnectOutcome {
-    let mut attempt = 0usize;
-    let mut announced = false;
-    loop {
-        if hup_triggered(hup) {
-            return ReconnectOutcome::Hangup;
-        }
-        let delay = RECONNECT_DELAYS[attempt.min(RECONNECT_DELAYS.len() - 1)];
-        attempt = attempt.saturating_add(1);
-        if wait_for_hup(hup, delay) {
-            return ReconnectOutcome::Hangup;
-        }
-        match HcClient::connect(session.map(String::from))
-            .and_then(|mut client| client.get_terminal(address))
-        {
-            Ok(Some(term)) if term.is_live() => return ReconnectOutcome::Live(Box::new(term)),
-            Ok(Some(_)) | Ok(None) => return ReconnectOutcome::Gone,
-            Err(_) => {
-                if is_tty && !announced {
-                    let _ = write_all_fd(
-                        io::stdout(),
-                        b"\r\n[space-herdr] reconnecting to herdr-core...\r\n",
-                    );
-                    announced = true;
-                }
-            }
         }
     }
 }
@@ -584,11 +528,7 @@ fn wait_for_reconnect(
 fn close_and_clean_doc(session: Option<&str>, address: &str) {
     if let Ok(mut client) = HcClient::connect(session.map(String::from)) {
         let _ = client.kill_terminal(address);
-        if let Ok(shifted) =
-            doc::update_herdr_doc(&mut client, |d| doc::remove_terminal(d, address, false))
-        {
-            doc::apply_where_updates(&mut client, &shifted);
-        }
+        doc::remove_terminal_and_sync_where(&mut client, address);
     }
 }
 

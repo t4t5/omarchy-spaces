@@ -395,6 +395,21 @@ pub fn build_interactive_argv(shell: &str, command: &[String]) -> Vec<String> {
     argv
 }
 
+/// Runs `command` on a remote host using that host's `$SHELL`, then leaves an
+/// interactive shell behind (avoids assuming the local `$SHELL` path exists on
+/// the remote computer).
+pub fn build_remote_interactive_argv(command: &[String]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(command.len() + 4);
+    argv.extend([
+        "sh".into(),
+        "-c".into(),
+        "\"$@\"; exec \"${SHELL:-/bin/sh}\" -i".into(),
+        "sh".into(),
+    ]);
+    argv.extend(command.iter().cloned());
+    argv
+}
+
 /// Like [`build_interactive_argv`], but resolves `command[0]` through `env --`
 /// on the shell's `PATH` so shell functions, aliases, and builtins (such as
 /// `eval`) can never intercept a resumed OSC 7577 command.

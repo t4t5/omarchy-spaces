@@ -1,14 +1,16 @@
-//! Typed Rust structures, event cache, and thin CLI client for Spaces' public
-//! interfaces (`space ls --json`, `space current --json`,
+//! Typed Rust structures, label-sync helpers, and thin CLI client for Spaces'
+//! public interfaces (`space ls --json`, `space current --json`,
 //! `space new/tab/terminal --json`, `space meta`, `space rename`, and
 //! `space events`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
@@ -249,72 +251,75 @@ impl SpaceEvent {
     }
 }
 
-/// Cached live Spaces state updated from [`SpaceEvent`]s, so daemons can seed
-/// new workers or inspect the latest snapshot without reconnecting
-/// `space events`.
-#[derive(Debug, Default, Clone)]
-pub struct SpacesCache {
-    ready: bool,
-    restoring: bool,
-    spaces: BTreeMap<String, SpaceInfo>,
+/// How long a label a provider daemon set on a remote/external session or tab
+/// is expected back as an echo, rather than taken for a rename made externally.
+pub const LABEL_ECHO_TTL: Duration = Duration::from_secs(5);
+/// How long an inbound space or tab rename has to appear in `space events`
+/// before Spaces' name is synced back out.
+pub const RENAME_TTL: Duration = Duration::from_secs(5);
+
+/// Labels a provider daemon set on external spaces/sessions or tabs, awaiting
+/// their echo (`id -> [(label, until)]`).
+#[derive(Debug, Default)]
+pub struct LabelEchoes(HashMap<String, Vec<(String, Instant)>>);
+
+impl LabelEchoes {
+    /// Notes that the daemon set `label` on `id`, so its echo isn't mistaken
+    /// for an external rename.
+    pub fn expect(&mut self, id: &str, label: &str, now: Instant) {
+        self.0
+            .entry(id.to_string())
+            .or_default()
+            .push((label.to_string(), now + LABEL_ECHO_TTL));
+    }
+
+    /// Whether `label` on `id` is an echo of a label we set. Consumes that
+    /// echo and any older entries.
+    pub fn take(&mut self, id: &str, label: &str, now: Instant) -> bool {
+        let Some(pending) = self.0.get_mut(id) else {
+            return false;
+        };
+        pending.retain(|(_, until)| *until > now);
+        let found = pending.iter().position(|(l, _)| l == label);
+        if let Some(i) = found {
+            pending.drain(..=i);
+        }
+        if pending.is_empty() {
+            self.0.remove(id);
+        }
+        found.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
-impl SpacesCache {
-    pub fn ready(&self) -> bool {
-        self.ready
-    }
+/// An external space or tab rename waiting for Spaces to reflect it.
+#[derive(Debug)]
+pub struct PendingRename {
+    /// The new name, or `None` when the label was cleared.
+    pub label: Option<String>,
+    /// Whether the rename command has already been planned.
+    pub issued: bool,
+    pub until: Instant,
+}
 
-    pub fn restoring(&self) -> bool {
-        self.restoring
-    }
-
-    pub fn spaces(&self) -> &BTreeMap<String, SpaceInfo> {
-        &self.spaces
-    }
-
-    pub fn apply(&mut self, event: &SpaceEvent) {
-        match event {
-            SpaceEvent::Snapshot { restoring, spaces } => {
-                self.ready = true;
-                self.restoring = *restoring;
-                self.spaces.clear();
-                for space in spaces {
-                    self.spaces.insert(space.id.clone(), space.clone());
-                }
-            }
-            SpaceEvent::SpaceCreated(space) | SpaceEvent::SpaceChanged { space, .. } => {
-                self.spaces.insert(space.id.clone(), space.clone());
-            }
-            SpaceEvent::SpaceRemoved { id } => {
-                self.spaces.remove(id);
-            }
-            SpaceEvent::RestoreStarted => {
-                self.restoring = true;
-            }
-            SpaceEvent::RestoreFinished => {
-                self.restoring = false;
-            }
-            SpaceEvent::TabChanged { space, tab } => {
-                if let Some(s) = self.spaces.get_mut(space) {
-                    match s.tabs.iter_mut().find(|t| t.id == tab.id) {
-                        Some(existing) => *existing = tab.clone(),
-                        None => s.tabs.push(tab.clone()),
-                    }
-                }
-            }
-            SpaceEvent::TabRemoved { space, id } => {
-                if let Some(s) = self.spaces.get_mut(space) {
-                    s.tabs.retain(|t| t.id != *id);
-                }
-            }
-            SpaceEvent::Other => {}
+impl PendingRename {
+    pub fn new(label: Option<String>, now: Instant) -> Self {
+        Self {
+            label,
+            issued: false,
+            until: now + RENAME_TTL,
         }
     }
 
-    pub fn snapshot_event(&self) -> SpaceEvent {
-        SpaceEvent::Snapshot {
-            restoring: self.restoring,
-            spaces: self.spaces.values().cloned().collect(),
+    /// Whether a space or tab called `label` (`named` when explicitly named)
+    /// already shows this rename.
+    pub fn shown_by(&self, label: &str, named: bool) -> bool {
+        match self.label.as_deref() {
+            Some(l) => label == l,
+            None => !named,
         }
     }
 }
@@ -485,6 +490,49 @@ pub fn spawn_events() -> Result<(Child, impl Iterator<Item = Result<SpaceEvent>>
     Ok((child, lines))
 }
 
+/// Spawns a background thread that streams `space events` with exponential
+/// backoff, calling `on_event` for each parsed event until `on_event` returns
+/// `false`.
+pub fn watch_events(
+    log_prefix: &'static str,
+    mut on_event: impl FnMut(SpaceEvent) -> bool + Send + 'static,
+) {
+    const RECONNECT_MIN: Duration = Duration::from_secs(1);
+    const RECONNECT_MAX: Duration = Duration::from_secs(15);
+
+    thread::spawn(move || {
+        let mut backoff = RECONNECT_MIN;
+        loop {
+            match spawn_events() {
+                Ok((mut child, events)) => {
+                    backoff = RECONNECT_MIN;
+                    for item in events {
+                        match item {
+                            Ok(ev) => {
+                                if !on_event(ev) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("{log_prefix}: space events error: {err:#}");
+                                break;
+                            }
+                        }
+                    }
+                    let _ = child.wait();
+                }
+                Err(err) => {
+                    eprintln!("{log_prefix}: can't start `space events`: {err:#}");
+                }
+            }
+            thread::sleep(backoff);
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    });
+}
+
 fn run_space(args: &[&str]) -> Result<String> {
     let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     run_space_owned(&owned)
@@ -581,71 +629,6 @@ mod tests {
             )
             .unwrap(),
             SpaceEvent::SpaceRemoved { id: "s1".into() }
-        );
-    }
-
-    #[test]
-    fn spaces_cache_tracks_events_and_snapshots() {
-        let mut cache = SpacesCache::default();
-        assert!(!cache.ready());
-
-        let s1 = SpaceInfo {
-            id: "s1".into(),
-            label: "app".into(),
-            named: false,
-            meta: BTreeMap::new(),
-            windows: Vec::new(),
-            tabs: vec![TabInfo {
-                id: "s1:1".into(),
-                label: "zsh".into(),
-                named: false,
-            }],
-        };
-        cache.apply(&SpaceEvent::Snapshot {
-            restoring: true,
-            spaces: vec![s1.clone()],
-        });
-        assert!(cache.ready());
-        assert!(cache.restoring());
-        assert_eq!(cache.spaces().len(), 1);
-
-        cache.apply(&SpaceEvent::RestoreFinished);
-        assert!(!cache.restoring());
-
-        cache.apply(&SpaceEvent::TabChanged {
-            space: "s1".into(),
-            tab: TabInfo {
-                id: "s1:1".into(),
-                label: "editor".into(),
-                named: true,
-            },
-        });
-        assert_eq!(cache.spaces()["s1"].tab_name("s1:1"), Some("editor"));
-
-        cache.apply(&SpaceEvent::TabRemoved {
-            space: "s1".into(),
-            id: "s1:1".into(),
-        });
-        assert!(cache.spaces()["s1"].tabs.is_empty());
-
-        let s2 = SpaceInfo {
-            id: "s2".into(),
-            label: "api".into(),
-            named: true,
-            meta: BTreeMap::new(),
-            windows: Vec::new(),
-            tabs: Vec::new(),
-        };
-        cache.apply(&SpaceEvent::SpaceCreated(s2));
-        assert_eq!(cache.spaces().len(), 2);
-
-        cache.apply(&SpaceEvent::SpaceRemoved { id: "s1".into() });
-        assert_eq!(
-            cache.snapshot_event(),
-            SpaceEvent::Snapshot {
-                restoring: false,
-                spaces: vec![cache.spaces()["s2"].clone()],
-            }
         );
     }
 }

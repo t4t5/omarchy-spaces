@@ -1,9 +1,20 @@
 //! `space-herdr`: Herdr (`herdr-core` / `hc`) session provider for Omarchy Spaces.
+//!
+//! Composes purely on Spaces' public primitives (`space new/tab/terminal --exec`,
+//! `--beside`, `space meta`, `space events`, OSC 7501/7577 via `space shell`,
+//! and `windows/<pid>.json`) and reuses the `hc` CLI (`hc connect`, `hc events`,
+//! `hc attach`) instead of implementing `herdr-core`'s binary wire framing.
+
+mod attach;
+mod commands;
+mod daemon;
+mod doc;
+mod hc;
+mod spaces;
 
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use space_herdr::{attach, commands, daemon};
 use space_session::windows_dir;
 
 #[derive(Debug, Parser)]

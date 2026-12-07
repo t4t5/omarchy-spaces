@@ -11,12 +11,12 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use space_session::is_known_shell_path;
 
 /// Number of compare-and-swap retries on `doc.set` version conflicts.
-pub const DOC_CAS_RETRIES: usize = 6;
+const DOC_CAS_RETRIES: usize = 6;
 
 fn null_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -128,27 +128,19 @@ impl TerminalInfo {
 }
 
 /// Remote machine entry returned by `machine.list` and `machine.connect`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MachineView {
     pub name: String,
     #[serde(default)]
     pub target: String,
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub host: String,
-    #[serde(default)]
-    pub version: String,
     /// `connecting`, `connected`, `needs_login`, or `unreachable`.
     #[serde(default)]
     pub state: String,
-    #[serde(default)]
-    pub session: Option<String>,
-    #[serde(default)]
-    pub temporary: bool,
-    #[serde(default)]
-    pub via: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
 
@@ -180,7 +172,6 @@ pub struct RunOptions {
     pub env: BTreeMap<String, String>,
     pub labels: BTreeMap<String, String>,
     pub size: Option<(u16, u16)>,
-    pub keep: bool,
     pub on: Option<String>,
 }
 
@@ -320,7 +311,7 @@ impl HcClient {
 
     /// Sends one JSON-RPC request. When `retry_on_stale` is true and the call
     /// reused an older connection that had dropped, reconnects once and retries.
-    pub fn call_typed(
+    fn call_typed(
         &mut self,
         method: &str,
         params: Value,
@@ -340,9 +331,6 @@ impl HcClient {
         let mut params = Map::new();
         params.insert("no_parent".into(), json!(true));
         params.insert("rm".into(), json!(true));
-        if opts.keep {
-            params.insert("keep".into(), json!(true));
-        }
         if let Some(ref on) = opts.on {
             params.insert("on".into(), json!(on));
         }
@@ -375,9 +363,9 @@ impl HcClient {
             .context("hc terminal.run returned no address")
     }
 
-    pub fn list_terminals(&mut self, all: bool) -> Result<Vec<TerminalInfo>> {
+    pub fn list_terminals(&mut self) -> Result<Vec<TerminalInfo>> {
         let res = self
-            .call_typed("terminal.list", json!({ "all": all }), true)
+            .call_typed("terminal.list", json!({ "all": false }), true)
             .map_err(RpcError::into_anyhow)?;
         let list = res.get("terminals").cloned().unwrap_or_else(|| json!([]));
         let terms: Vec<TerminalInfo> =
@@ -437,7 +425,7 @@ impl HcClient {
         Ok((value, version))
     }
 
-    pub fn set_doc(
+    fn set_doc(
         &mut self,
         name: &str,
         value: &Value,
@@ -548,7 +536,6 @@ pub enum HcEvent {
     Missed(Vec<TerminalInfo>),
     DocChanged {
         name: String,
-        version: Option<u64>,
     },
     TerminalUp(TerminalInfo),
     LabelsChanged {
@@ -598,10 +585,8 @@ impl HcEvent {
                         let Some(name) = data.get("name").and_then(Value::as_str) else {
                             return Ok(Self::Other);
                         };
-                        let version = data.get("version").and_then(Value::as_u64);
                         Ok(Self::DocChanged {
                             name: name.to_string(),
-                            version,
                         })
                     }
                     "created" | "restarted" => {
@@ -725,7 +710,6 @@ mod tests {
             doc,
             HcEvent::DocChanged {
                 name: "herdr-app".into(),
-                version: Some(7),
             }
         );
 

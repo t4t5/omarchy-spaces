@@ -24,12 +24,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::Value;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use space_session::{
-    GROUP_META_KEY, GroupAction, GroupReport, Handle, ProviderHosts, ProviderReport, WindowReport,
-    groups_dir, hyprland_alive, list_live_reports, process_started, providers_dir,
+    GroupAction, GroupReport, Handle, LabelEchoes, PendingRename, ProviderHosts, ProviderReport,
+    WindowReport, groups_dir, hyprland_alive, list_live_reports, process_started, providers_dir,
     remove_group_report, remove_provider_report, shutting_down, windows_dir, write_group_report,
     write_provider_report,
 };
@@ -40,9 +40,7 @@ use crate::doc::{
     LABEL_WHERE, LABEL_WINDOW, PlaceInDoc,
 };
 use crate::hc::{self, HcClient, HcEvent, MachineView, TerminalInfo};
-use crate::spaces::{
-    self, HERDR_MACHINE_META_KEY, HERDR_SPACE_META_KEY, PROVIDER_ID, SpaceEvent, SpaceInfo,
-};
+use crate::spaces::{self, HERDR_SPACE_META_KEY, PROVIDER_ID, SpaceEvent, SpaceInfo};
 
 /// Default Nerd Font server icon (`nf-md-server_outline`) for remote groups.
 const DEFAULT_REMOTE_ICON: &str = "\u{f048b}";
@@ -57,8 +55,6 @@ const NEW_TERMINAL_GRACE: Duration = Duration::from_millis(300);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
 const MOVE_COOLDOWN: Duration = Duration::from_secs(5);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
-const LABEL_ECHO_TTL: Duration = Duration::from_secs(5);
-const RENAME_TTL: Duration = Duration::from_secs(5);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(15);
 const TICK_MAX: Duration = Duration::from_millis(500);
@@ -68,17 +64,6 @@ pub struct DaemonOptions {
     pub adopt: bool,
     pub adopt_new_spaces: bool,
     pub close_on_missing: bool,
-}
-
-impl Default for DaemonOptions {
-    fn default() -> Self {
-        Self {
-            session: None,
-            adopt: true,
-            adopt_new_spaces: false,
-            close_on_missing: true,
-        }
-    }
 }
 
 enum DaemonMsg {
@@ -116,7 +101,6 @@ enum Action {
     },
     SyncTabLabel {
         herdr_space_id: String,
-        herdr_tab_id: String,
         tokens: Vec<String>,
         label: String,
     },
@@ -140,15 +124,12 @@ enum Action {
         address: String,
     },
     AdoptBeside {
-        space_id: String,
         beside_window: String,
         address: String,
-        herdr_space_id: String,
     },
     AdoptNewTab {
         space_id: String,
         address: String,
-        herdr_space_id: String,
         tab_label: Option<String>,
         dir: Option<PathBuf>,
     },
@@ -161,50 +142,29 @@ enum Action {
     },
 }
 
-type LabelEchoes = HashMap<String, Vec<(String, Instant)>>;
-
-fn expect_echo(echoes: &mut LabelEchoes, id: &str, label: &str, now: Instant) {
-    echoes
-        .entry(id.to_string())
-        .or_default()
-        .push((label.to_string(), now + LABEL_ECHO_TTL));
-}
-
-fn take_echo(echoes: &mut LabelEchoes, id: &str, label: &str, now: Instant) -> bool {
-    let Some(pending) = echoes.get_mut(id) else {
-        return false;
-    };
-    pending.retain(|(_, until)| *until > now);
-    let found = pending.iter().position(|(l, _)| l == label);
-    if let Some(i) = found {
-        pending.drain(..=i);
-    }
-    if pending.is_empty() {
-        echoes.remove(id);
-    }
-    found.is_some()
-}
-
-#[derive(Debug)]
-struct PendingRename {
-    label: Option<String>,
-    issued: bool,
-    until: Instant,
-}
-
-impl PendingRename {
-    fn new(label: Option<String>, now: Instant) -> Self {
-        Self {
-            label,
-            issued: false,
-            until: now + RENAME_TTL,
-        }
-    }
-
-    fn shown_by(&self, label: &str, named: bool) -> bool {
-        match self.label.as_deref() {
-            Some(l) => label == l,
-            None => !named,
+/// Detects inbound space/tab renames between `prev` and `next`, ignoring echoes
+/// of our own writes and updating `synced`.
+fn diff_doc_names(
+    prev: &HashMap<String, Option<String>>,
+    next: &HashMap<String, Option<String>>,
+    echoes: &mut LabelEchoes,
+    renames: &mut HashMap<String, PendingRename>,
+    synced: &mut HashMap<String, String>,
+    now: Instant,
+) {
+    for (id, next_name) in next {
+        if let Some(prev_name) = prev.get(id)
+            && prev_name != next_name
+        {
+            let label_str = next_name.as_deref().unwrap_or("");
+            if !echoes.take(id, label_str, now) {
+                renames.insert(id.clone(), PendingRename::new(next_name.clone(), now));
+            }
+            if let Some(label) = next_name {
+                synced.insert(id.clone(), label.clone());
+            } else {
+                synced.remove(id);
+            }
         }
     }
 }
@@ -240,10 +200,8 @@ struct Reconciler {
     attached: HashMap<String, AttachedWindow>,
     /// Live `herdr-core` terminals by `address`.
     hc_terms: BTreeMap<String, TerminalInfo>,
-    /// Latest `herdr-app` document.
-    hc_doc: Value,
-    /// Document entries in document order.
-    doc_order: Vec<DocTerminal>,
+    /// Terminal addresses in `herdr-app` document order.
+    doc_order: Vec<String>,
     /// Document entries indexed by terminal `address`.
     doc_by_addr: HashMap<String, DocTerminal>,
     /// Last observed `herdr-app` space names (`herdr_space_id -> name`).
@@ -255,9 +213,7 @@ struct Reconciler {
     first_seen: HashMap<String, Instant>,
     /// Terminals currently being adopted (`address -> deadline`).
     adopting: HashMap<String, Instant>,
-    /// `herdr_space_id -> space_id` cached immediately after adopting a space.
-    adopted_spaces: HashMap<String, String>,
-    /// `space_id -> herdr_space_id` meta already pushed to Spaces.
+    /// `space_id -> herdr_space_id` meta already pushed to Spaces (or just adopted).
     meta_pushed: HashMap<String, String>,
 
     /// Disappeared desktop windows waiting out `close_debounce`.
@@ -304,14 +260,12 @@ impl Reconciler {
             spaces: BTreeMap::new(),
             attached: HashMap::new(),
             hc_terms: BTreeMap::new(),
-            hc_doc: json!({ "spaces": [] }),
             doc_order: Vec::new(),
             doc_by_addr: HashMap::new(),
             doc_space_names: HashMap::new(),
             doc_tab_names: HashMap::new(),
             first_seen: HashMap::new(),
             adopting: HashMap::new(),
-            adopted_spaces: HashMap::new(),
             meta_pushed: HashMap::new(),
             closing: HashMap::new(),
             ending_spaces: HashMap::new(),
@@ -321,8 +275,8 @@ impl Reconciler {
             move_cooldown: HashMap::new(),
             synced_space_labels: HashMap::new(),
             synced_tab_labels: HashMap::new(),
-            space_label_echoes: HashMap::new(),
-            tab_label_echoes: HashMap::new(),
+            space_label_echoes: LabelEchoes::default(),
+            tab_label_echoes: LabelEchoes::default(),
             space_renames: HashMap::new(),
             tab_renames: HashMap::new(),
         }
@@ -362,7 +316,6 @@ impl Reconciler {
                 }
                 self.spaces.remove(&id);
                 self.rebuild_attached();
-                self.adopted_spaces.retain(|_, sid| sid != &id);
                 self.meta_pushed.remove(&id);
                 if self.spaces_ready {
                     self.diff_attached(&prev_attached, now);
@@ -417,7 +370,7 @@ impl Reconciler {
                 self.hc_ready = true;
                 true
             }
-            HcEvent::DocChanged { name, .. } => name == HERDR_APP_DOC,
+            HcEvent::DocChanged { name } => name == HERDR_APP_DOC,
             HcEvent::TerminalUp(term) => {
                 if term.is_live() {
                     self.to_prune_from_doc.remove(&term.address);
@@ -465,98 +418,35 @@ impl Reconciler {
     /// Updates the cached `herdr-app` document and detects inbound space/tab
     /// renames made in `herdr-app` (ignoring echoes of our own writes).
     fn on_hc_doc(&mut self, doc: Value, now: Instant) {
-        let next_order = doc::read_doc_terminals(&doc);
-        let mut next_space_names: HashMap<String, Option<String>> = HashMap::new();
-        let mut next_tab_names: HashMap<String, Option<String>> = HashMap::new();
-
-        for space in doc
-            .get("spaces")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(hid) = space
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let name = space
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            next_space_names.insert(hid.to_string(), name);
-
-            for tab in space
-                .get("tabs")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let Some(tid) = tab
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let tname = tab
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(String::from);
-                next_tab_names.insert(tid.to_string(), tname);
-            }
-        }
+        let snap = doc::parse_doc(&doc);
 
         if self.doc_ready {
-            for (hid, next_name) in &next_space_names {
-                if let Some(prev_name) = self.doc_space_names.get(hid)
-                    && prev_name != next_name
-                {
-                    let label_str = next_name.as_deref().unwrap_or("");
-                    let echo = take_echo(&mut self.space_label_echoes, hid, label_str, now);
-                    if !echo {
-                        self.space_renames
-                            .insert(hid.clone(), PendingRename::new(next_name.clone(), now));
-                    }
-                    if let Some(label) = next_name {
-                        self.synced_space_labels.insert(hid.clone(), label.clone());
-                    } else {
-                        self.synced_space_labels.remove(hid);
-                    }
-                }
-            }
-
-            for (tid, next_name) in &next_tab_names {
-                if let Some(prev_name) = self.doc_tab_names.get(tid)
-                    && prev_name != next_name
-                {
-                    let label_str = next_name.as_deref().unwrap_or("");
-                    let echo = take_echo(&mut self.tab_label_echoes, tid, label_str, now);
-                    if !echo {
-                        self.tab_renames
-                            .insert(tid.clone(), PendingRename::new(next_name.clone(), now));
-                    }
-                    if let Some(label) = next_name {
-                        self.synced_tab_labels.insert(tid.clone(), label.clone());
-                    } else {
-                        self.synced_tab_labels.remove(tid);
-                    }
-                }
-            }
+            diff_doc_names(
+                &self.doc_space_names,
+                &snap.space_names,
+                &mut self.space_label_echoes,
+                &mut self.space_renames,
+                &mut self.synced_space_labels,
+                now,
+            );
+            diff_doc_names(
+                &self.doc_tab_names,
+                &snap.tab_names,
+                &mut self.tab_label_echoes,
+                &mut self.tab_renames,
+                &mut self.synced_tab_labels,
+                now,
+            );
         }
 
-        self.doc_by_addr = next_order
-            .iter()
-            .map(|t| (t.address.clone(), t.clone()))
+        self.doc_order = snap.terminals.iter().map(|t| t.address.clone()).collect();
+        self.doc_by_addr = snap
+            .terminals
+            .into_iter()
+            .map(|t| (t.address.clone(), t))
             .collect();
-        self.doc_order = next_order;
-        self.doc_space_names = next_space_names;
-        self.doc_tab_names = next_tab_names;
-        self.hc_doc = doc;
+        self.doc_space_names = snap.space_names;
+        self.doc_tab_names = snap.tab_names;
         self.doc_ready = true;
     }
 
@@ -583,8 +473,6 @@ impl Reconciler {
 
     fn index_space(&mut self, space: SpaceInfo) {
         if let Some(hid) = spaces::herdr_space(&space) {
-            self.adopted_spaces
-                .insert(hid.to_string(), space.id.clone());
             self.meta_pushed.insert(space.id.clone(), hid.to_string());
         }
         self.spaces.insert(space.id.clone(), space);
@@ -654,12 +542,10 @@ impl Reconciler {
         {
             return Some(sid.to_string());
         }
-        if let Some(sid) = self.adopted_spaces.get(herdr_space_id)
-            && self.spaces.contains_key(sid)
-        {
-            return Some(sid.clone());
-        }
-        None
+        self.meta_pushed
+            .iter()
+            .find(|(_, hid)| hid.as_str() == herdr_space_id)
+            .map(|(sid, _)| sid.clone())
     }
 
     fn herdr_space_of_terminal(&self, address: &str) -> Option<String> {
@@ -782,8 +668,6 @@ impl Reconciler {
         for (space_id, herdr_space_id) in to_link {
             self.meta_pushed
                 .insert(space_id.clone(), herdr_space_id.clone());
-            self.adopted_spaces
-                .insert(herdr_space_id.clone(), space_id.clone());
             actions.push(Action::SetMeta {
                 space_id,
                 herdr_space_id,
@@ -839,7 +723,7 @@ impl Reconciler {
             {
                 self.synced_space_labels
                     .insert(hid.clone(), space.label.clone());
-                expect_echo(&mut self.space_label_echoes, &hid, &space.label, now);
+                self.space_label_echoes.expect(&hid, &space.label, now);
                 actions.push(Action::SyncSpaceLabel {
                     space_id: space.id.clone(),
                     herdr_space_id: hid,
@@ -923,10 +807,9 @@ impl Reconciler {
             {
                 self.synced_tab_labels
                     .insert(herdr_tab_id.clone(), label.to_string());
-                expect_echo(&mut self.tab_label_echoes, &herdr_tab_id, label, now);
+                self.tab_label_echoes.expect(&herdr_tab_id, label, now);
                 actions.push(Action::SyncTabLabel {
                     herdr_space_id,
-                    herdr_tab_id,
                     tokens,
                     label: label.to_string(),
                 });
@@ -1134,8 +1017,11 @@ impl Reconciler {
         let mut seen: HashSet<&str> = HashSet::new();
 
         // 1. Terminals in `herdr-app` document order first.
-        for doc_term in &self.doc_order {
-            let Some(term) = self.hc_terms.get(&doc_term.address) else {
+        for addr in &self.doc_order {
+            let Some(doc_term) = self.doc_by_addr.get(addr) else {
+                continue;
+            };
+            let Some(term) = self.hc_terms.get(addr) else {
                 continue;
             };
             if !seen.insert(term.address.as_str()) {
@@ -1255,10 +1141,8 @@ impl Reconciler {
                     && let Some(att) = self.attached.get(other)
                 {
                     return Action::AdoptBeside {
-                        space_id: att.space_id.clone(),
                         beside_window: att.address.clone(),
                         address: cand.address,
-                        herdr_space_id: cand.herdr_space_id,
                     };
                 }
             }
@@ -1271,7 +1155,6 @@ impl Reconciler {
             return Action::AdoptNewTab {
                 space_id,
                 address: cand.address,
-                herdr_space_id: cand.herdr_space_id,
                 tab_label: cand.tab_label,
                 dir,
             };
@@ -1286,22 +1169,14 @@ impl Reconciler {
         }
     }
 
-    fn note_adopted(&mut self, herdr_space_id: &str, space_id: &str) {
-        self.adopted_spaces
-            .insert(herdr_space_id.to_string(), space_id.to_string());
-        self.meta_pushed
-            .insert(space_id.to_string(), herdr_space_id.to_string());
-    }
-
     fn note_meta_set(&mut self, space_id: &str, herdr_space_id: &str) {
         self.meta_pushed
             .insert(space_id.to_string(), herdr_space_id.to_string());
-        self.adopted_spaces
-            .insert(herdr_space_id.to_string(), space_id.to_string());
         if let Some(space) = self.spaces.get_mut(space_id) {
-            space
-                .meta
-                .insert(HERDR_SPACE_META_KEY.into(), json!(herdr_space_id));
+            space.meta.insert(
+                HERDR_SPACE_META_KEY.into(),
+                Value::String(herdr_space_id.to_string()),
+            );
         }
     }
 
@@ -1520,42 +1395,8 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     }
 
     let space_tx = tx.clone();
-    let space_stop = Arc::clone(&stop);
-    thread::spawn(move || {
-        let mut backoff = RECONNECT_MIN;
-        while !space_stop.load(Ordering::Relaxed) {
-            match spaces::spawn_events() {
-                Ok((mut child, events)) => {
-                    backoff = RECONNECT_MIN;
-                    for item in events {
-                        if space_stop.load(Ordering::Relaxed) {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return;
-                        }
-                        match item {
-                            Ok(ev) => {
-                                if space_tx.send(DaemonMsg::Space(ev)).is_err() {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("space-herdr: space events error: {err:#}");
-                                break;
-                            }
-                        }
-                    }
-                    let _ = child.wait();
-                }
-                Err(err) => {
-                    eprintln!("space-herdr: can't start `space events`: {err:#}");
-                }
-            }
-            thread::sleep(backoff);
-            backoff = (backoff * 2).min(RECONNECT_MAX);
-        }
+    spaces::watch_events("space-herdr", move |ev| {
+        space_tx.send(DaemonMsg::Space(ev)).is_ok()
     });
 
     spawn_hc_watcher(tx.clone(), opts.session.clone(), Arc::clone(&stop));
@@ -1572,7 +1413,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
 
     let mut hc_client = HcClient::new(opts.session.clone());
     let mut published_groups: BTreeMap<String, GroupReport> = BTreeMap::new();
-    let mut last_machine_sync = Instant::now() - MACHINE_POLL_INTERVAL;
+    let mut last_machine_sync: Option<Instant> = None;
     let mut reconciler = Reconciler::new(
         opts.adopt,
         opts.adopt_new_spaces,
@@ -1591,53 +1432,31 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
         let mut need_doc = false;
         let mut need_machines = false;
 
-        let apply_one = |msg: DaemonMsg,
-                         reconciler: &mut Reconciler,
-                         need_doc: &mut bool,
-                         need_machines: &mut bool,
-                         shutdown: &mut bool,
-                         hc_client: &mut HcClient| {
-            let now = Instant::now();
-            match msg {
-                DaemonMsg::Space(ev) => reconciler.on_space_event(ev, now),
-                DaemonMsg::Hc(ev) => {
-                    if matches!(
-                        ev,
-                        HcEvent::Snapshot(_) | HcEvent::Missed(_) | HcEvent::MachinesChanged
-                    ) {
-                        *need_machines = true;
-                    }
-                    if reconciler.on_hc_event(ev, now) {
-                        *need_doc = true;
-                    }
-                }
-                DaemonMsg::HcDisconnected => {
-                    reconciler.on_hc_disconnected();
-                    hc_client.disconnect();
-                }
-                DaemonMsg::Shutdown => *shutdown = true,
-            }
-        };
-
         match rx.recv_timeout(timeout) {
-            Ok(msg) => {
-                apply_one(
-                    msg,
-                    &mut reconciler,
-                    &mut need_doc,
-                    &mut need_machines,
-                    &mut shutdown,
-                    &mut hc_client,
-                );
-                while let Ok(more) = rx.try_recv() {
-                    apply_one(
-                        more,
-                        &mut reconciler,
-                        &mut need_doc,
-                        &mut need_machines,
-                        &mut shutdown,
-                        &mut hc_client,
-                    );
+            Ok(first) => {
+                for msg in std::iter::once(first).chain(rx.try_iter()) {
+                    let now = Instant::now();
+                    match msg {
+                        DaemonMsg::Space(ev) => reconciler.on_space_event(ev, now),
+                        DaemonMsg::Hc(ev) => {
+                            if matches!(
+                                ev,
+                                HcEvent::Snapshot(_)
+                                    | HcEvent::Missed(_)
+                                    | HcEvent::MachinesChanged
+                            ) {
+                                need_machines = true;
+                            }
+                            if reconciler.on_hc_event(ev, now) {
+                                need_doc = true;
+                            }
+                        }
+                        DaemonMsg::HcDisconnected => {
+                            reconciler.on_hc_disconnected();
+                            hc_client.disconnect();
+                        }
+                        DaemonMsg::Shutdown => shutdown = true,
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -1657,7 +1476,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
             reconciler.on_hc_doc(doc, Instant::now());
         }
 
-        if need_machines || last_machine_sync.elapsed() >= MACHINE_POLL_INTERVAL {
+        if need_machines || last_machine_sync.is_none_or(|t| t.elapsed() >= MACHINE_POLL_INTERVAL) {
             sync_machine_groups(
                 &mut hc_client,
                 &mut published_groups,
@@ -1665,7 +1484,7 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
                 daemon_pid,
                 daemon_started.as_deref(),
             );
-            last_machine_sync = Instant::now();
+            last_machine_sync = Some(Instant::now());
         }
 
         let now = Instant::now();
@@ -1737,7 +1556,6 @@ fn execute_actions(
             }
             Action::SyncTabLabel {
                 herdr_space_id,
-                herdr_tab_id: _,
                 tokens,
                 label,
             } => {
@@ -1773,7 +1591,6 @@ fn execute_actions(
                             folder: &folder,
                             join_terminal: join_terminal.as_deref(),
                             tab_label: &tab_label,
-                            keep_empty_space: false,
                         },
                     );
                     (res.changed, res)
@@ -1808,7 +1625,7 @@ fn execute_actions(
                         .unwrap_or_default();
                 refresh_doc = true;
                 let mut to_kill: BTreeSet<String> = doc_addrs.into_iter().collect();
-                if let Ok(live) = hc_client.list_terminals(false) {
+                if let Ok(live) = hc_client.list_terminals() {
                     for t in live {
                         if t.label(LABEL_HERDR_SPACE) == Some(herdr_space_id.as_str()) {
                             to_kill.insert(t.address);
@@ -1821,26 +1638,14 @@ fn execute_actions(
             }
             Action::CloseTerminal { address } => {
                 let _ = hc_client.kill_terminal(&address);
-                if let Ok(shifted) =
-                    doc::update_herdr_doc(hc_client, |d| doc::remove_terminal(d, &address, false))
-                {
-                    refresh_doc = true;
-                    doc::apply_where_updates(hc_client, &shifted);
-                }
+                refresh_doc |= doc::remove_terminal_and_sync_where(hc_client, &address);
             }
             Action::PruneDocTerminal { address } => {
-                if let Ok(shifted) =
-                    doc::update_herdr_doc(hc_client, |d| doc::remove_terminal(d, &address, false))
-                {
-                    refresh_doc = true;
-                    doc::apply_where_updates(hc_client, &shifted);
-                }
+                refresh_doc |= doc::remove_terminal_and_sync_where(hc_client, &address);
             }
             Action::AdoptBeside {
-                space_id: _,
                 beside_window,
                 address,
-                herdr_space_id: _,
             } => {
                 let attach = restore_argv(&address, session);
                 if let Err(err) = spaces::open_terminal(None, Some(&beside_window), true, &attach) {
@@ -1853,7 +1658,6 @@ fn execute_actions(
             Action::AdoptNewTab {
                 space_id,
                 address,
-                herdr_space_id: _,
                 tab_label,
                 dir,
             } => {
@@ -1881,17 +1685,8 @@ fn execute_actions(
                 let attach = restore_argv(&address, session);
                 match spaces::new_space(dir.as_deref(), space_label.as_deref(), true, &attach) {
                     Ok(created) => {
-                        let _ =
-                            spaces::set_meta(&created.id, HERDR_SPACE_META_KEY, &herdr_space_id);
-                        if let Some(ref m) = machine {
-                            let _ = spaces::set_meta(&created.id, HERDR_MACHINE_META_KEY, m);
-                            let _ = spaces::set_meta(
-                                &created.id,
-                                GROUP_META_KEY,
-                                &spaces::machine_group(m),
-                            );
-                        }
-                        reconciler.note_adopted(&herdr_space_id, &created.id);
+                        spaces::tag_space(&created.id, &herdr_space_id, machine.as_deref());
+                        reconciler.note_meta_set(&created.id, &herdr_space_id);
                     }
                     Err(err) => {
                         eprintln!("space-herdr: adopt new space for {address} failed: {err:#}");
@@ -1910,6 +1705,7 @@ fn execute_actions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use space_session::{TabInfo, WindowInfo};
 
     fn make_space(
@@ -2063,7 +1859,6 @@ mod tests {
         }));
         assert!(actions.contains(&Action::SyncTabLabel {
             herdr_space_id: "sp-mobile".into(),
-            herdr_tab_id: "tb1".into(),
             tokens: vec!["t1".into()],
             label: "editor".into(),
         }));
@@ -2334,10 +2129,8 @@ mod tests {
         assert_eq!(
             a1,
             vec![Action::AdoptBeside {
-                space_id: "s1".into(),
                 beside_window: "0x1".into(),
                 address: "t2".into(),
-                herdr_space_id: "spaces-s1".into(),
             }]
         );
 
@@ -2348,7 +2141,6 @@ mod tests {
             vec![Action::AdoptNewTab {
                 space_id: "s1".into(),
                 address: "t3".into(),
-                herdr_space_id: "spaces-s1".into(),
                 tab_label: Some("tests".into()),
                 dir: Some(PathBuf::from("/p/app")),
             }]
@@ -2399,7 +2191,7 @@ mod tests {
                 dir: Some(PathBuf::from("/p/api")),
             }]
         );
-        r.note_adopted("sp-mobile", "s1");
+        r.note_meta_set("s1", "sp-mobile");
 
         // While `t1` is still adopting on `tb1`, sibling `t2` waits so it tiles
         // beside `t1`'s window rather than opening a second tab!
@@ -2424,10 +2216,8 @@ mod tests {
         assert_eq!(
             a2,
             vec![Action::AdoptBeside {
-                space_id: "s1".into(),
                 beside_window: "0x10".into(),
                 address: "t2".into(),
-                herdr_space_id: "sp-mobile".into(),
             }]
         );
     }
