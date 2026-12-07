@@ -3,6 +3,8 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use space_herdr::{attach, commands};
+use space_session::windows_dir;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,13 +63,34 @@ enum Cmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let _ = cli.session;
-    let name = match cli.command {
-        Cmd::Shell { .. } => "shell",
-        Cmd::Attach { .. } => "attach",
-        Cmd::Ls { .. } => "ls",
-        Cmd::Daemon { .. } => "daemon",
+    let result = match cli.command {
+        Cmd::Shell { command } => commands::shell(commands::ShellArgs {
+            session: cli.session,
+            command,
+        }),
+        Cmd::Attach {
+            target,
+            close_on_hangup,
+            no_reconnect,
+        } => attach::run(attach::AttachOptions {
+            session: cli.session,
+            state_dir: windows_dir(),
+            target,
+            close_on_hangup,
+            reconnect: !no_reconnect,
+        }),
+        Cmd::Ls { json } => commands::ls(cli.session, json),
+        Cmd::Daemon { .. } => {
+            eprintln!("space-herdr: `daemon` is not implemented yet");
+            return ExitCode::FAILURE;
+        }
     };
-    eprintln!("space-herdr: `{name}` is not implemented yet");
-    ExitCode::FAILURE
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("space-herdr: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
 }

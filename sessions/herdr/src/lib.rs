@@ -5,6 +5,8 @@
 //! and `windows/<pid>.json`) and reuses the `hc` CLI (`hc connect`, `hc events`,
 //! `hc attach`) instead of implementing `herdr-core`'s binary wire framing.
 
+pub mod attach;
+pub mod commands;
 pub mod doc;
 pub mod hc;
 pub mod spaces;
