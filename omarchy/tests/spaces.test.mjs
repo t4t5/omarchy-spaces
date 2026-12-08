@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, tabCountLabel } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -30,7 +30,7 @@ test("parses a line of space watch", () => {
   assert.deepEqual(state.monitors.map((m) => [m.name, m.space, m.tab, m.refresh, m.tiled]), [["eDP-1", "s1", "s1:2", 120, true], ["DP-1", "s1", "s1:11", 60, false]])
   const rows = state.spaces
   assert.equal(rows.length, 4)
-  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, active: false, windows: 4, leftAt: 1000, status: "", terminals: [] })
+  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, active: false, windows: 4, tabs: 0, leftAt: 1000, status: "", terminals: [] })
   assert.equal(rows[3].windows, -1, "no count without Hyprland")
   assert.equal(rows[3].named, true)
   assert.deepEqual(rowsOf([{ label: "x" }]), [], "rows without an id are dropped")
@@ -793,4 +793,24 @@ test("adds hosts through the providers that offer it", () => {
   assert.equal(addFailure("", cmd), "Couldn't add it.")
   assert.equal(suggestedCommand("Run `ssh -p 2222 me@nas` in a terminal, then `x`."), "ssh -p 2222 me@nas")
   assert.equal(suggestedCommand("Couldn't reach vps."), "")
+})
+
+test("tabCountLabel shows the count only past one tab", () => {
+  assert.equal(tabCountLabel({ id: "s1", tabs: 3 }), "(3)")
+  assert.equal(tabCountLabel({ id: "s1", tabs: 2 }), "(2)")
+  assert.equal(tabCountLabel({ id: "s1", tabs: 1 }), "")
+  assert.equal(tabCountLabel({ id: "s1", tabs: 0 }), "")
+  assert.equal(tabCountLabel({ id: "s1" }), "")
+  assert.equal(tabCountLabel({ id: "s1", tabs: "3" }), "")
+  assert.equal(tabCountLabel({ id: "s1", tabs: 1.5 }), "")
+  assert.equal(tabCountLabel({ id: "s1", tabs: Infinity }), "")
+  assert.equal(tabCountLabel(null), "")
+})
+
+test("parseState reads a space's tab count, 0 when the line has none", () => {
+  const state = parseState(line([
+    { id: "s1", label: "a", named: true, active: true, windows: 3, tabs: 4 },
+    { id: "s2", label: "b", named: true, active: false, windows: 0 },
+  ]))
+  assert.deepEqual(state.spaces.map((r) => r.tabs), [4, 0])
 })
