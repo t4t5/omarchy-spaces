@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 
 import QtQuick
+import QtQuick.Effects
 import Quickshell
 import qs.Commons
 import qs.Commons as Commons
@@ -9,11 +10,15 @@ import "Spaces.mjs" as Spaces
 // The active space's tabs, Spaces' own in the `tabs` slot: clicks switch
 // tabs, double-clicks rename them inline, right-clicks open the tab menu,
 // dragging reorders them along a horizontal bar, and the `+` opens a new one.
-// Tabs share the room left before the clock fairly.
+// Tabs share the room before the bar's next section progressively: tightening
+// padding, eliding long titles, collapsing inactive labels to numeral + icon,
+// and finally scrolling horizontally with edge fades when even compact tabs
+// exceed the available space.
 Item {
   id: root
 
   property var live: Spaces.monitorNamed(Spaces.EMPTY, "")
+  property var bar: null
   property var controller: null
   property string screenName: ""
   property bool vertical: false
@@ -58,28 +63,111 @@ Item {
   property real dragDx: 0
   property var dragWidths: []
   property var dragGaps: []
-  readonly property var dragShifts: Spaces.tabShifts(root.dragWidths, root.dragFrom, root.dragTo, stripRow.spacing, root.dragGaps)
+  readonly property var dragShifts: Spaces.tabShifts(root.dragWidths, root.dragFrom, root.dragTo, root.rowSpacing, root.dragGaps)
   readonly property real dragThreshold: Math.round(root.barSize * 0.4)
-  readonly property real tabPadding: Style.spacing.lg
+  readonly property real rowSpacing: Style.space(1)
+  readonly property real normalTabPadding: Style.spacing.lg
+  readonly property real compactTabPadding: Style.spacing.xs
+  readonly property real minLabelRoom: Math.round(root.fontSize * 1.4) + Style.spacing.sm
+  readonly property real fadeWidth: Style.space(20)
+  property int layoutRevision: 0
 
-  implicitWidth: root.vertical ? root.barSize : stripRow.implicitWidth
-  implicitHeight: root.vertical ? stripColumn.implicitHeight : root.barSize
+  readonly property real plusRoom: root.showNewTab ? newTabHost.width + (root.cells.length > 0 ? root.rowSpacing : 0) : 0
+  readonly property real viewportMaxWidth: root.maxWidth === Infinity ? Infinity : Math.max(0, root.maxWidth - root.plusRoom)
 
-  readonly property real tabCap: {
-    var count = root.model.tabs.length
-    if (count === 0 || root.maxWidth === Infinity) return Infinity
-    var plusRoom = root.showNewTab ? newTabHost.width + stripRow.spacing : 0
-    var room = root.maxWidth - plusRoom - stripRow.spacing * Math.max(0, count - 1)
-    // The empty numbers aren't cut short: what they take is the tabs' less.
-    var widths = []
+  readonly property var layout: {
+    var rev = root.layoutRevision
+    if (root.vertical) return { padding: root.normalTabPadding, widths: [], showLabels: [], overflow: false }
+    var items = []
+    var gapRoom = 0
     for (var i = 0; i < tabRepeater.count; i++) {
       var cell = tabRepeater.itemAt(i)
       if (!cell) continue
-      if (cell.gap) room -= cell.width + stripRow.spacing
-      else widths.push(cell.natural)
+      if (cell.gap) {
+        gapRoom += cell.gapWidth + root.rowSpacing
+      } else {
+        items.push({
+          natural: cell.naturalContent,
+          compact: cell.compactContent,
+          canDropLabel: cell.canDropLabel,
+          active: cell.current,
+          editing: cell.editing,
+        })
+      }
     }
-    return Math.max(root.tabPadding * 2 + root.fontSize * 2, Spaces.fairCap(widths, room))
+    var count = items.length
+    var room = root.viewportMaxWidth === Infinity
+      ? Infinity
+      : Math.max(0, root.viewportMaxWidth - gapRoom - root.rowSpacing * Math.max(0, count - 1))
+    return Spaces.tabLayout(items, room, {
+      normalPadding: root.normalTabPadding,
+      compactPadding: root.compactTabPadding,
+      minLabelRoom: root.minLabelRoom,
+    })
   }
+  readonly property real tabPadding: root.layout.padding
+  readonly property real contentWidth: stripRow.implicitWidth
+  readonly property real viewportWidth: root.vertical ? root.barSize
+    : (root.viewportMaxWidth === Infinity ? root.contentWidth : Math.min(root.contentWidth, root.viewportMaxWidth))
+  readonly property real scrollX: stripFlick.contentX
+  readonly property bool overflowing: !root.vertical && root.contentWidth > root.viewportWidth + 0.5
+  readonly property string activeTabId: {
+    var tabs = root.model.tabs
+    for (var i = 0; i < tabs.length; i++) if (tabs[i].active) return tabs[i].id
+    return ""
+  }
+  readonly property string editingTabId: root.controller ? root.controller.renaming : ""
+
+  implicitWidth: root.vertical ? root.barSize
+    : (root.cells.length > 0
+      ? root.viewportWidth + (root.showNewTab ? root.rowSpacing + newTabHost.width : 0)
+      : (root.showNewTab ? newTabHost.width : 0))
+  implicitHeight: root.vertical ? stripColumn.implicitHeight : root.barSize
+
+  function scrollTo(target, animate) {
+    var maxScroll = Math.max(0, root.contentWidth - root.viewportWidth)
+    var clamped = Math.max(0, Math.min(maxScroll, target))
+    scrollAnim.stop()
+    if (animate && Math.abs(stripFlick.contentX - clamped) > 0.5) {
+      scrollAnim.from = stripFlick.contentX
+      scrollAnim.to = clamped
+      scrollAnim.start()
+    } else {
+      stripFlick.contentX = clamped
+    }
+  }
+
+  function scrollBy(delta) {
+    if (!root.overflowing || root.dragFrom >= 0) return
+    root.scrollTo(stripFlick.contentX + delta, false)
+  }
+
+  function ensureActiveVisible(animate) {
+    if (root.vertical || root.dragFrom >= 0) return
+    var maxScroll = Math.max(0, root.contentWidth - root.viewportWidth)
+    if (maxScroll <= 0) {
+      if (stripFlick.contentX !== 0) root.scrollTo(0, false)
+      return
+    }
+    var targetCell = null
+    for (var i = 0; i < tabRepeater.count; i++) {
+      var cell = tabRepeater.itemAt(i)
+      if (!cell || cell.gap) continue
+      if (cell.editing) { targetCell = cell; break }
+      if (cell.current) targetCell = cell
+    }
+    if (!targetCell) {
+      if (stripFlick.contentX > maxScroll) root.scrollTo(maxScroll, false)
+      return
+    }
+    var next = Spaces.scrollIntoView(stripFlick.contentX, root.viewportWidth, root.contentWidth, targetCell.x, targetCell.width, root.fadeWidth)
+    root.scrollTo(next, animate)
+  }
+
+  onActiveTabIdChanged: Qt.callLater(function() { root.ensureActiveVisible(true) })
+  onEditingTabIdChanged: Qt.callLater(function() { root.ensureActiveVisible(true) })
+  onViewportWidthChanged: Qt.callLater(function() { root.ensureActiveVisible(false) })
+  onContentWidthChanged: Qt.callLater(function() { root.ensureActiveVisible(false) })
 
   function startDrag(index) {
     if (root.controller) {
@@ -95,15 +183,15 @@ Item {
       if (!cell.gap) widths.push(cell.width)
     }
     root.dragWidths = widths
-    root.dragGaps = Spaces.tabGaps(root.cells, all, stripRow.spacing)
+    root.dragGaps = Spaces.tabGaps(root.cells, all, root.rowSpacing)
     root.heldTabs = root.model
     root.dragTo = index
     root.dragFrom = index
   }
 
   function drag(dx) {
-    root.dragDx = Spaces.tabDragOffset(root.dragWidths, root.dragFrom, dx, stripRow.spacing, root.dragGaps)
-    root.dragTo = Spaces.tabDropIndex(root.dragWidths, root.dragFrom, root.dragDx, stripRow.spacing, root.dragGaps)
+    root.dragDx = Spaces.tabDragOffset(root.dragWidths, root.dragFrom, dx, root.rowSpacing, root.dragGaps)
+    root.dragTo = Spaces.tabDropIndex(root.dragWidths, root.dragFrom, root.dragDx, root.rowSpacing, root.dragGaps)
   }
 
   function endDrag() {
@@ -158,48 +246,133 @@ Item {
   Item {
     id: tabMouse
     parent: root.QsWindow.contentItem || root
-    visible: root.visible && stripRow.visible
+    visible: root.visible && stripBar.visible && root.cells.length > 0
     z: 1
     x: parent === root ? 0 : root.origin.x + root.tabsX
     y: parent === root ? 0 : root.origin.y
+    width: root.viewportWidth
+    height: root.barSize
+
+    WheelHandler {
+      enabled: root.overflowing
+      acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+      onWheel: function(event) {
+        var delta = Math.abs(event.pixelDelta.x) > Math.abs(event.pixelDelta.y)
+          ? -event.pixelDelta.x
+          : event.pixelDelta.y !== 0 ? -event.pixelDelta.y
+          : Math.abs(event.angleDelta.x) > Math.abs(event.angleDelta.y)
+            ? -event.angleDelta.x / 3
+            : -event.angleDelta.y / 3
+        if (delta !== 0) root.scrollBy(delta)
+        event.accepted = true
+      }
+    }
   }
 
   Row {
-    id: stripRow
+    id: stripBar
     visible: !root.vertical
     height: root.barSize
-    spacing: Style.space(1)
+    spacing: root.rowSpacing
 
-    Repeater {
-      id: tabRepeater
-      model: root.vertical ? [] : root.cells
+    Item {
+      id: stripViewport
+      visible: root.cells.length > 0
+      width: root.viewportWidth
+      height: root.barSize
+      readonly property bool fadeLeft: root.overflowing && stripFlick.contentX > 1
+      readonly property bool fadeRight: root.overflowing && stripFlick.contentX < root.contentWidth - root.viewportWidth - 1
 
-      TabCell {
-        id: cellHost
-        required property var modelData
-        cell: modelData
-        mouseLayer: tabMouse
-        cap: cellHost.tab ? root.tabCap : Infinity
-        dragged: cellHost.tab !== null && root.dragFrom === cellHost.tabIndex
-        shift: cellHost.tab ? root.dragShifts.tabs[cellHost.tabIndex] || 0
-          : root.dragShifts.gaps[modelData.before] || 0
-        onDragMoved: function(dx) {
-          if (!cellHost.tab) return
-          if (root.dragFrom < 0) {
-            if (root.model.tabs.length < 2 || Math.abs(dx) < root.dragThreshold) return
-            root.startDrag(cellHost.tabIndex)
-          }
-          if (cellHost.dragged) root.drag(dx)
+      layer.enabled: stripViewport.fadeLeft || stripViewport.fadeRight
+      layer.effect: MultiEffect {
+        maskEnabled: true
+        maskSource: fadeMask
+        maskThresholdMin: 0.0
+        maskSpreadAtMin: 1.0
+      }
+
+      Flickable {
+        id: stripFlick
+        anchors.fill: parent
+        clip: true
+        interactive: false
+        boundsBehavior: Flickable.StopAtBounds
+        contentWidth: stripRow.implicitWidth
+        contentHeight: root.barSize
+        flickableDirection: Flickable.HorizontalFlick
+
+        NumberAnimation {
+          id: scrollAnim
+          target: stripFlick
+          property: "contentX"
+          duration: Style.duration(150)
+          easing.type: Easing.OutCubic
         }
-        onDropped: Qt.callLater(root.drop)
-        onDragCanceled: root.endDrag()
+
+        Row {
+          id: stripRow
+          height: root.barSize
+          spacing: root.rowSpacing
+
+          Repeater {
+            id: tabRepeater
+            model: root.vertical ? [] : root.cells
+            onItemAdded: root.layoutRevision++
+            onItemRemoved: root.layoutRevision++
+
+            TabCell {
+              id: cellHost
+              required property var modelData
+              cell: modelData
+              mouseLayer: tabMouse
+              assignedWidth: cellHost.tab && cellHost.tabIndex >= 0 && cellHost.tabIndex < root.layout.widths.length
+                ? root.layout.widths[cellHost.tabIndex] : 0
+              showLabel: !cellHost.tab || cellHost.tabIndex < 0 || cellHost.tabIndex >= root.layout.showLabels.length
+                ? true : root.layout.showLabels[cellHost.tabIndex]
+              dragged: cellHost.tab !== null && root.dragFrom === cellHost.tabIndex
+              shift: cellHost.tab ? root.dragShifts.tabs[cellHost.tabIndex] || 0
+                : root.dragShifts.gaps[modelData.before] || 0
+              onDragMoved: function(dx) {
+                if (!cellHost.tab) return
+                if (root.dragFrom < 0) {
+                  if (root.model.tabs.length < 2 || Math.abs(dx) < root.dragThreshold) return
+                  root.startDrag(cellHost.tabIndex)
+                }
+                if (cellHost.dragged) root.drag(dx)
+              }
+              onDropped: Qt.callLater(root.drop)
+              onDragCanceled: root.endDrag()
+            }
+          }
+        }
+      }
+
+      // Soft alpha mask at clipped edges when the strip scrolls horizontally.
+      Item {
+        id: fadeMask
+        visible: false
+        width: stripViewport.width
+        height: stripViewport.height
+        layer.enabled: stripViewport.fadeLeft || stripViewport.fadeRight
+        readonly property real stopSize: Math.min(0.25, root.fadeWidth / Math.max(1, width))
+
+        Rectangle {
+          anchors.fill: parent
+          gradient: Gradient {
+            orientation: Gradient.Horizontal
+            GradientStop { position: 0.0; color: stripViewport.fadeLeft ? "transparent" : "white" }
+            GradientStop { position: fadeMask.stopSize; color: "white" }
+            GradientStop { position: 1.0 - fadeMask.stopSize; color: "white" }
+            GradientStop { position: 1.0; color: stripViewport.fadeRight ? "transparent" : "white" }
+          }
+        }
       }
     }
 
     Item {
       id: newTabHost
       visible: root.showNewTab
-      width: newTabLabel.implicitWidth + root.tabPadding * 2
+      width: newTabLabel.implicitWidth + root.normalTabPadding * 2
       height: root.barSize
 
       Rectangle {
@@ -212,8 +385,8 @@ Item {
       Text {
         id: newTabLabel
         anchors.fill: parent
-        anchors.leftMargin: root.tabPadding
-        anchors.rightMargin: root.tabPadding
+        anchors.leftMargin: root.normalTabPadding
+        anchors.rightMargin: root.normalTabPadding
         verticalAlignment: Text.AlignVCenter
         horizontalAlignment: Text.AlignHCenter
         textFormat: Text.PlainText
@@ -344,17 +517,24 @@ Item {
     readonly property var publicTab: button.hasWidgets ? Spaces.publicTab(button.tab) : null
     readonly property bool widgetsShown: button.hasWidgets && !button.editing && tabWidgets.totalWidth > 0
 
+    property real assignedWidth: 0
+    property bool showLabel: true
+
     readonly property string numberText: Spaces.numeralFor(button.slot, root.numerals)
     readonly property string fallbackSlot: button.slot > 0 ? String(button.slot) : "·"
     readonly property string labelText: root.labels && button.tab ? button.tab.label : ""
+    readonly property string visibleLabelText: button.showLabel ? button.labelText : ""
     readonly property string displayText: {
       if (button.gap) return button.gapRun ? "…" : (button.numberText || button.fallbackSlot)
       if (root.vertical) return button.numberText || button.fallbackSlot
       // The numeral is drawn before the widgets.
-      if (button.widgetsShown) return button.labelText
-      if (!button.numberText && !button.labelText) return button.fallbackSlot
-      return button.numberText + (button.numberText && button.labelText ? " " : "") + button.labelText
+      if (button.widgetsShown) return button.visibleLabelText
+      if (!button.numberText && !button.visibleLabelText) return button.fallbackSlot
+      return button.numberText + (button.numberText && button.visibleLabelText ? " " : "") + button.visibleLabelText
     }
+    readonly property string tooltipText: !root.vertical && !button.gap && button.labelText !== ""
+      && (!button.showLabel || label.truncated)
+      ? button.labelText : ""
 
     property Item mouseLayer: null
     property bool dragged: false
@@ -367,21 +547,67 @@ Item {
     z: button.dragged ? 1 : 0
     transform: Translate { x: button.dragged ? root.dragDx : button.shift }
 
+    // Metrics independent of `showLabel` and `width`, so `root.layout` can
+    // compute widths without binding loops.
+    TextMetrics {
+      id: numberMetrics
+      font: label.font
+      text: button.numberText || button.fallbackSlot
+    }
+    TextMetrics {
+      id: labelMetrics
+      font: label.font
+      text: button.labelText
+    }
+    TextMetrics {
+      id: fullTextMetrics
+      font: label.font
+      text: button.numberText + (button.numberText && button.labelText ? " " : "") + button.labelText
+    }
+    TextMetrics {
+      id: gapMetrics
+      font: label.font
+      text: button.gapRun ? "…" : (button.numberText || button.fallbackSlot)
+    }
+
     readonly property real dotRoom: button.status !== "" && !root.vertical ? dot.width + Style.spacing.sm : 0
     // How far the numeral and widgets push the label along.
     readonly property real widgetsRoom: button.widgetsShown
       ? (widgetNumber.visible ? widgetNumber.implicitWidth : 0) + tabWidgets.totalWidth + (button.displayText !== "" ? Style.spacing.sm : 0)
       : 0
 
-    property real cap: Infinity
-    readonly property real natural: Math.min(
-      (button.editing ? editor.implicitWidth
-        : button.widgetsShown ? button.widgetsRoom + (button.displayText !== "" ? label.implicitWidth : 0)
-        : label.implicitWidth)
-      + button.dotRoom + root.tabPadding * 2,
-      Style.space(220)
-    )
-    width: root.vertical ? root.barSize : (button.editing ? button.natural : Math.min(button.natural, button.cap))
+    readonly property real numberW: Math.ceil(Math.max(numberMetrics.width, numberMetrics.advanceWidth))
+    readonly property real labelW: Math.ceil(Math.max(labelMetrics.width, labelMetrics.advanceWidth))
+    readonly property real fullTextW: Math.ceil(Math.max(fullTextMetrics.width, fullTextMetrics.advanceWidth))
+    readonly property real gapWidth: Math.ceil(Math.max(gapMetrics.width, gapMetrics.advanceWidth)) + root.normalTabPadding * 2
+
+    readonly property bool canDropLabel: !button.editing && !button.gap && button.labelText !== ""
+      && (button.numberText !== "" || button.widgetsShown)
+    readonly property real coreWidth: {
+      if (button.widgetsShown) {
+        return (widgetNumber.visible ? widgetNumber.implicitWidth : 0) + tabWidgets.totalWidth + button.dotRoom
+      }
+      if (button.numberText !== "" || button.labelText === "") {
+        return button.numberW + button.dotRoom
+      }
+      // Numerals and icons are both off: keep enough room for a short prefix.
+      return Math.min(button.labelW, Math.round(root.fontSize * 3)) + button.dotRoom
+    }
+    readonly property real fullContentWidth: {
+      if (button.widgetsShown) {
+        return button.coreWidth + (button.labelText !== "" ? Style.spacing.sm + button.labelW : 0)
+      }
+      if (button.labelText === "") return button.numberW + button.dotRoom
+      return button.fullTextW + button.dotRoom
+    }
+    readonly property real naturalContent: button.editing
+      ? editor.implicitWidth + button.dotRoom
+      : Math.min(button.fullContentWidth, Math.max(button.coreWidth, Style.space(220) - root.normalTabPadding * 2))
+    readonly property real compactContent: button.editing ? button.naturalContent : button.coreWidth
+
+    width: root.vertical ? root.barSize
+      : button.gap ? button.gapWidth
+      : button.assignedWidth > 0 ? button.assignedWidth : (button.naturalContent + root.normalTabPadding * 2)
     height: root.vertical ? Style.space(26) : root.barSize
 
     Rectangle {
@@ -571,14 +797,29 @@ Item {
       id: mouse
       property real pressX: 0
       property bool wasDrag: false
+      readonly property real visibleLeft: Math.max(0, button.x - root.scrollX)
+      readonly property real visibleRight: Math.min(root.viewportWidth, button.x + button.width - root.scrollX)
+      readonly property bool tooltipHovered: containsMouse && !button.editing && root.dragFrom < 0
       parent: button.mouseLayer || button
-      x: button.mouseLayer ? button.x : 0
-      width: button.width
+      visible: !button.mouseLayer || visibleRight > visibleLeft
+      x: button.mouseLayer ? visibleLeft : 0
+      width: button.mouseLayer ? Math.max(0, visibleRight - visibleLeft) : button.width
       height: button.height
       hoverEnabled: true
       preventStealing: true
       cursorShape: button.editing ? Qt.IBeamCursor : button.dragged ? Qt.ClosedHandCursor : Qt.PointingHandCursor
       acceptedButtons: !root.vertical && !!button.tab ? Qt.LeftButton | Qt.RightButton : Qt.LeftButton
+      function syncTooltip() {
+        if (!root.bar) return
+        if (mouse.tooltipHovered && button.tooltipText !== "") root.bar.showTooltip(mouse, button.tooltipText)
+        else root.bar.hideTooltip(mouse)
+      }
+      onTooltipHoveredChanged: mouse.syncTooltip()
+      Connections {
+        target: button
+        function onTooltipTextChanged() { mouse.syncTooltip() }
+      }
+      Component.onDestruction: if (root.bar) root.bar.hideTooltip(mouse)
       onPressed: function(event) {
         mouse.wasDrag = false
         mouse.pressX = mouse.x + event.x

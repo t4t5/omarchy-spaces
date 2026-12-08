@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -205,6 +205,96 @@ test("shares the bar's room between tabs, short ones whole", () => {
   assert.equal(fairCap([40, 100, 100], 200), 80, "the short one keeps its width")
   assert.equal(fairCap([100, 100], 100), 50)
   assert.equal(fairCap([], 10), Infinity)
+})
+
+test("progressively compresses tabs before overflowing into scroll", () => {
+  const opts = { normalPadding: 12, compactPadding: 6, minLabelRoom: 30 }
+  const tabs = [
+    { natural: 70, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 110, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 110, compact: 30, canDropLabel: true, active: true, editing: false },
+  ]
+  // Stage 0: fits at normalPadding (290 + 3*24 = 362).
+  assert.deepEqual(tabLayout(tabs, 400, opts), {
+    padding: 12,
+    widths: [94, 134, 134],
+    showLabels: [true, true, true],
+    overflow: false,
+  })
+  assert.deepEqual(tabLayout(tabs, Infinity, opts), {
+    padding: 12,
+    widths: [94, 134, 134],
+    showLabels: [true, true, true],
+    overflow: false,
+  })
+
+  // Stage 1a: tighter padding alone keeps all titles whole (290 + 3*12 = 326 <= 344 < 362).
+  const tightPad = tabLayout(tabs, 344, opts)
+  assert.equal(tightPad.padding, 9)
+  assert.deepEqual(tightPad.widths, [88, 128, 128])
+  assert.deepEqual(tightPad.showLabels, [true, true, true])
+  assert.equal(tightPad.overflow, false)
+
+  // Stage 1b: fair eliding over label room while every label stays >= minLabelRoom.
+  // contentRoom = 276 - 36 = 240; compacts = 90; extraRoom = 150.
+  // extras = [40, 80, 80] -> fairCap([40, 80, 80], 150) = 55 (>= 30).
+  const elided = tabLayout(tabs, 276, opts)
+  assert.equal(elided.padding, 6)
+  assert.deepEqual(elided.widths, [82, 97, 97])
+  assert.deepEqual(elided.showLabels, [true, true, true])
+  assert.equal(elided.overflow, false)
+
+  // Stage 2 (active keeps title): contentRoom = 216 - 36 = 180; compacts = 90; extraRoom = 90.
+  // Stage 1b would give [30, 30, 30] — still >= 30! Push tighter: room = 200 -> contentRoom = 164 -> extraRoom = 74 -> extraCap = 24.67 < 30.
+  // Inactive tabs drop labels to compact (30), active gets 30 + 74 = 104 (full natural is 110).
+  const activeKept = tabLayout(tabs, 200, opts)
+  assert.equal(activeKept.padding, 6)
+  assert.deepEqual(activeKept.widths, [42, 42, 116])
+  assert.deepEqual(activeKept.showLabels, [false, false, true])
+  assert.equal(activeKept.overflow, false)
+
+  // Stage 2 (even active drops title): room = 140 -> contentRoom = 104 -> spare = 14 < 30.
+  const allCompact = tabLayout(tabs, 140, opts)
+  assert.equal(allCompact.padding, 6)
+  assert.deepEqual(allCompact.widths, [42, 42, 42])
+  assert.deepEqual(allCompact.showLabels, [false, false, false])
+  assert.equal(allCompact.overflow, false)
+
+  // Stage 3 (overflow): room = 100 < 3 * 42 = 126 -> keep compact widths, flag overflow.
+  const overflowed = tabLayout(tabs, 100, opts)
+  assert.equal(overflowed.padding, 6)
+  assert.deepEqual(overflowed.widths, [42, 42, 42])
+  assert.deepEqual(overflowed.showLabels, [false, false, false])
+  assert.equal(overflowed.overflow, true)
+
+  // Short labels below minLabelRoom that aren't truncated stay in Stage 1b.
+  const withShort = [
+    { natural: 45, compact: 30, canDropLabel: true, active: false, editing: false }, // 15px full label ("go")
+    { natural: 110, compact: 30, canDropLabel: true, active: true, editing: false },
+  ]
+  const shortKept = tabLayout(withShort, 150, opts)
+  // contentRoom = 126, compacts = 60, extraRoom = 66, extras = [15, 80] -> extraCap = 51 (>= 30).
+  assert.deepEqual(shortKept.showLabels, [true, true])
+  assert.equal(shortKept.widths[0], 57, "short full label stays intact")
+  assert.equal(shortKept.widths[1], 93, "long label elides cleanly")
+
+  // Editing tab always keeps its full width even under extreme crowding.
+  const withEdit = [
+    { natural: 90, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 140, compact: 30, canDropLabel: true, active: true, editing: true },
+  ]
+  const edited = tabLayout(withEdit, 120, opts)
+  assert.equal(edited.widths[1], 152, "editing tab keeps natural + 2*compactPadding")
+  assert.equal(edited.overflow, true)
+})
+
+test("scrolls the tab strip just enough to keep the active tab in view", () => {
+  assert.equal(scrollIntoView(40, 200, 180, 100, 40, 16), 0, "no scroll when content fits")
+  assert.equal(scrollIntoView(50, 200, 400, 100, 40, 16), 50, "already visible with margin")
+  assert.equal(scrollIntoView(0, 200, 400, 220, 40, 16), 76, "scrolls right to reveal tab plus fade margin")
+  assert.equal(scrollIntoView(150, 200, 400, 100, 40, 16), 84, "scrolls left to reveal tab plus fade margin")
+  assert.equal(scrollIntoView(0, 200, 400, 360, 40, 16), 200, "clamps at max scroll")
+  assert.equal(scrollIntoView(100, 200, 400, 0, 40, 16), 0, "clamps at zero")
 })
 
 test("eases along a cubic Bézier as Hyprland does", () => {

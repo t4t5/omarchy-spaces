@@ -676,6 +676,188 @@ export function fairCap(widths, room) {
   return Infinity
 }
 
+// Lays out a horizontal strip of tabs into `room` pixels (the room left for
+// the tabs themselves, after spacing, empty numbers and `+`), inspired by
+// browser tab strips:
+//   1. When all tabs fit at `normalPadding`, each keeps its full width.
+//   2. As room tightens, horizontal padding narrows down to `compactPadding`
+//      before any title is cut short.
+//   3. Next, the longest titles elide fairly (`fairCap` over label room),
+//      keeping short ones whole and avoiding jitter while all labels stay
+//      readable.
+//   4. Once `fairCap` would squeeze a labeled tab below `minLabelRoom`,
+//      inactive tabs drop their labels cleanly to their `compact` width
+//      (numeral + icons + dot) so the active tab can keep its title.
+//   5. If even the active tab's remaining room is below `minLabelRoom`, it
+//      drops its label too. Tabs never shrink past `compact`: when those still
+//      exceed `room`, `overflow` is true so the strip scrolls horizontally.
+//
+// Each item is `{ natural, compact, canDropLabel, active, editing }` where
+// `natural` and `compact` are inner content widths (excluding left/right
+// padding). Returns `{ padding, widths, showLabels, overflow }`.
+export function tabLayout(items, room, opts) {
+  const list = toArray(items)
+  const count = list.length
+  const normalPadding = Math.max(0, Number(opts && opts.normalPadding) || 0)
+  const compactPadding = Math.min(normalPadding, Math.max(0, Number(opts && opts.compactPadding) || 0))
+  const minLabelRoom = Math.max(0, Number(opts && opts.minLabelRoom) || 0)
+
+  if (count === 0) {
+    return { padding: normalPadding, widths: [], showLabels: [], overflow: false }
+  }
+
+  const naturals = list.map((t) => Math.max(0, Number(t && t.natural) || 0))
+  const compacts = list.map((t, i) => Math.min(naturals[i], Math.max(0, Number(t && t.compact) || 0)))
+  const editing = list.map((t) => !!(t && t.editing))
+  const active = list.map((t) => !!(t && t.active))
+  const canDrop = list.map((t, i) => !!(t && t.canDropLabel) && !editing[i] && naturals[i] > compacts[i])
+
+  const naturalSum = naturals.reduce((a, b) => a + b, 0)
+  const normalTotal = naturalSum + count * normalPadding * 2
+
+  // Stage 0: everything fits at normal padding.
+  if (!(room < normalTotal)) {
+    return {
+      padding: normalPadding,
+      widths: naturals.map((w) => w + normalPadding * 2),
+      showLabels: list.map(() => true),
+      overflow: false,
+    }
+  }
+
+  // Stage 1a: tightening padding alone is enough — keep every title whole.
+  const compactPadTotal = naturalSum + count * compactPadding * 2
+  if (room >= compactPadTotal) {
+    const pad = Math.max(compactPadding, Math.min(normalPadding, (room - naturalSum) / (count * 2)))
+    return {
+      padding: pad,
+      widths: naturals.map((w) => w + pad * 2),
+      showLabels: list.map(() => true),
+      overflow: false,
+    }
+  }
+
+  const pad = compactPadding
+  const contentRoom = Math.max(0, room - count * pad * 2)
+
+  // Editing tabs always keep their natural width so typing isn't cut short.
+  let editingRoom = 0
+  const flexIndices = []
+  for (let i = 0; i < count; i++) {
+    if (editing[i]) editingRoom += naturals[i]
+    else flexIndices.push(i)
+  }
+  const flexRoom = Math.max(0, contentRoom - editingRoom)
+  const flexCompactSum = flexIndices.reduce((sum, i) => sum + compacts[i], 0)
+
+  // Stage 1b: fair title eliding over label room while every labeled tab stays
+  // readable (`>= minLabelRoom` when truncated).
+  if (flexRoom >= flexCompactSum) {
+    const extras = flexIndices.map((i) => naturals[i] - compacts[i])
+    const extraCap = fairCap(extras, flexRoom - flexCompactSum)
+    const stage1Widths = naturals.slice()
+    let stage1Ok = true
+    for (let k = 0; k < flexIndices.length; k++) {
+      const i = flexIndices[k]
+      const extra = extras[k]
+      const given = Math.min(extra, extraCap)
+      stage1Widths[i] = compacts[i] + given
+      if (canDrop[i] && given < extra && given < minLabelRoom) {
+        stage1Ok = false
+        break
+      }
+    }
+    if (stage1Ok) {
+      const totalWidth = stage1Widths.reduce((a, b) => a + b, 0) + count * pad * 2
+      return {
+        padding: pad,
+        widths: stage1Widths.map((w) => w + pad * 2),
+        showLabels: list.map(() => true),
+        overflow: totalWidth > room + 0.5,
+      }
+    }
+  }
+
+  // Stage 2: drop labels on inactive droppable tabs, giving the active tab
+  // whatever room remains so it keeps its title while it stays readable.
+  const widths = new Array(count)
+  const showLabels = new Array(count).fill(true)
+  let activeIndex = -1
+  let baseTotal = 0
+  for (let i = 0; i < count; i++) {
+    if (editing[i]) {
+      widths[i] = naturals[i]
+      baseTotal += naturals[i]
+    } else if (active[i] && canDrop[i] && activeIndex < 0) {
+      activeIndex = i
+      widths[i] = compacts[i]
+      baseTotal += compacts[i]
+    } else if (canDrop[i]) {
+      widths[i] = compacts[i]
+      showLabels[i] = false
+      baseTotal += compacts[i]
+    } else {
+      widths[i] = compacts[i]
+      baseTotal += compacts[i]
+    }
+  }
+
+  if (activeIndex >= 0) {
+    const spare = contentRoom - baseTotal
+    const needed = naturals[activeIndex] - compacts[activeIndex]
+    if (spare >= needed) {
+      widths[activeIndex] = naturals[activeIndex]
+      showLabels[activeIndex] = true
+      baseTotal += needed
+    } else if (spare >= minLabelRoom) {
+      widths[activeIndex] = compacts[activeIndex] + spare
+      showLabels[activeIndex] = true
+      baseTotal += spare
+    } else {
+      showLabels[activeIndex] = false
+    }
+  }
+
+  // Non-droppable tabs (e.g. labels-only tabs with numerals and icons off)
+  // can expand into any room left over.
+  const nonDroppable = flexIndices.filter((i) => !canDrop[i] && naturals[i] > widths[i])
+  if (nonDroppable.length > 0 && contentRoom > baseTotal) {
+    const spareRoom = contentRoom - baseTotal + nonDroppable.reduce((s, i) => s + widths[i], 0)
+    const ndCap = fairCap(nonDroppable.map((i) => naturals[i]), spareRoom)
+    for (const i of nonDroppable) {
+      const next = Math.max(widths[i], Math.min(naturals[i], ndCap))
+      baseTotal += next - widths[i]
+      widths[i] = next
+    }
+  }
+
+  // Stage 3: if compact tabs (plus any editing tab) still exceed `room`, keep
+  // them at their compact widths and report `overflow: true` so the strip
+  // scrolls horizontally.
+  const totalWidth = baseTotal + count * pad * 2
+  return {
+    padding: pad,
+    widths: widths.map((w) => w + pad * 2),
+    showLabels,
+    overflow: totalWidth > room + 0.5,
+  }
+}
+
+// Horizontal scroll offset that keeps `[itemStart, itemStart + itemWidth]`
+// inside a `viewWidth` viewport of `contentWidth`, leaving `margin` pixels
+// clear on whichever side has more content (for edge fades).
+export function scrollIntoView(scrollX, viewWidth, contentWidth, itemStart, itemWidth, margin) {
+  const maxScroll = Math.max(0, contentWidth - viewWidth)
+  if (maxScroll <= 0) return 0
+  let x = Math.max(0, Math.min(maxScroll, Number(scrollX) || 0))
+  const pad = Math.min(Math.max(0, Number(margin) || 0), Math.max(0, (viewWidth - itemWidth) / 2))
+  const start = Number(itemStart) || 0
+  const end = start + Math.max(0, Number(itemWidth) || 0)
+  if (start - pad < x) x = start - pad
+  else if (end + pad > x + viewWidth) x = end + pad - viewWidth
+  return Math.max(0, Math.min(maxScroll, x))
+}
+
 // How far along a cubic Bézier easing is at `x` (0 to 1) of its time, as
 // Hyprland and CSS ease: `bezier` is [x1, y1, x2, y2], the curve running from
 // (0, 0) to (1, 1). It solves the curve's x for its parameter, by Newton's
