@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -919,4 +919,78 @@ test("adds hosts through the providers that offer it", () => {
   assert.equal(addFailure("", cmd), "Couldn't add it.")
   assert.equal(suggestedCommand("Run `ssh -p 2222 me@nas` in a terminal, then `x`."), "ssh -p 2222 me@nas")
   assert.equal(suggestedCommand("Couldn't reach vps."), "")
+})
+
+test("parses custom menu entries and inserts them before Close", () => {
+  const state = parseState(line([
+    { id: "home", label: "home", windows: 1 },
+    { id: "s1", label: "app", windows: 2 },
+    { id: "s2", label: "feat", windows: 1, meta: { worktree: true, group: "herdr.hal-1", "herdr.machine": "hal-1", git: { branch: "feat", dirty: false } } },
+  ], {
+    menu: {
+      space: [
+        { label: "Open folder", icon: "󰉋", when: "!meta.group" },
+        { label: "New worktree" },
+        { label: "Remove worktree", when: "meta.worktree" },
+        { label: "" },
+      ],
+      tab: [
+        { label: "Open terminal here", when: "!meta.group" },
+        { label: "Always" },
+      ],
+    },
+  }))
+  assert.deepEqual(state.menu, {
+    space: [
+      { label: "Open folder", icon: "󰉋", when: "!meta.group" },
+      { label: "New worktree", icon: "", when: "" },
+      { label: "Remove worktree", icon: "", when: "meta.worktree" },
+    ],
+    tab: [
+      { label: "Open terminal here", icon: "", when: "!meta.group" },
+      { label: "Always", icon: "", when: "" },
+    ],
+  })
+  assert.deepEqual(parseState(line([])).menu, { space: [], tab: [] })
+
+  assert.deepEqual(rowActions(state.spaces[0], state.menu.space), [], "home keeps having no menu")
+
+  // Local non-worktree space: sees Open folder (0) and New worktree (1), not Remove worktree (2).
+  const spaceMenu = rowActions(state.spaces[1], state.menu.space)
+  assert.deepEqual(spaceMenu.map((a) => a.id), ["rename", "icon", "custom:0", "custom:1", "close"])
+  assert.equal(spaceMenu[2].label, "Open folder")
+  assert.equal(spaceMenu[2].icon, "󰉋")
+  assert.equal(spaceMenu[2].separatorBefore, false)
+  assert.equal(spaceMenu[3].label, "New worktree")
+  assert.equal(spaceMenu[3].icon, "")
+  assert.equal(spaceMenu[4].separatorBefore, true)
+
+  // Remote worktree space: skips Open folder (0), keeps original indices 1 and 2 for New/Remove worktree.
+  const wtMenu = rowActions(state.spaces[2], state.menu.space)
+  assert.deepEqual(wtMenu.map((a) => a.id), ["rename", "icon", "custom:1", "custom:2", "close"])
+  assert.equal(wtMenu[3].label, "Remove worktree")
+
+  // matchesWhen: truthiness, negation, literal dotted keys, nested paths, and exact string match.
+  const meta = state.spaces[2].meta
+  assert.equal(matchesWhen("", meta), true)
+  assert.equal(matchesWhen("meta.worktree", meta), true)
+  assert.equal(matchesWhen("!meta.worktree", meta), false)
+  assert.equal(matchesWhen("meta.herdr.machine", meta), true)
+  assert.equal(matchesWhen("meta.herdr.machine=hal-1", meta), true)
+  assert.equal(matchesWhen("meta.herdr.machine=vps", meta), false)
+  assert.equal(matchesWhen("!meta.herdr.machine=vps", meta), true)
+  assert.equal(matchesWhen("meta.git", meta), true)
+  assert.equal(matchesWhen("meta.git.branch=feat", meta), true)
+  assert.equal(matchesWhen("meta.git.dirty", meta), false)
+  assert.equal(matchesWhen("invalid", meta), false)
+
+  const monitor = state.monitors[0]
+  const tabMenu = tabActions(monitor.tabs[0], monitor, true, state.menu.tab, state.spaces[1].meta)
+  assert.deepEqual(tabMenu.map((a) => a.id), ["rename-tab", "move-tab", "custom:0", "custom:1", "close-tab"])
+  assert.equal(tabMenu[2].label, "Open terminal here")
+  assert.equal(tabMenu[2].separatorBefore, false)
+  assert.equal(tabMenu[4].separatorBefore, true)
+
+  const remoteTabMenu = tabActions(monitor.tabs[0], monitor, true, state.menu.tab, state.spaces[2].meta)
+  assert.deepEqual(remoteTabMenu.map((a) => a.id), ["rename-tab", "move-tab", "custom:1", "close-tab"])
 })

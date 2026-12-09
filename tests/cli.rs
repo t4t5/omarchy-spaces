@@ -7383,3 +7383,107 @@ fn non_terminal_windows_appear_in_ls_events_and_window_ls_with_session() {
     drop(stream);
     drop(watch);
 }
+
+#[test]
+fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
+    let env = Env::new();
+    let app = env.dir("Projects/app");
+    env.add_terminal("s1:1", &app);
+    env.add_terminal("s1:2", &app);
+
+    // A remote space whose reported folder does not exist locally.
+    let remote_addr = env.add_terminal("s2:1", &env.home());
+    let remote_pid = 1000 + u32::from_str_radix(remote_addr.trim_start_matches("0x"), 16).unwrap();
+    fs::write(
+        env.cwds().join(format!("{remote_pid}.window")),
+        json!({
+            "folder": "/srv/remote-repo",
+            "checkout": "/srv/remote-repo",
+            "remote": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // A remote machine's space (in a group) whose remote folder also exists
+    // on this computer.
+    let shared_addr = env.add_terminal("s3:1", &env.home());
+    let shared_pid = 1000 + u32::from_str_radix(shared_addr.trim_start_matches("0x"), 16).unwrap();
+    fs::write(
+        env.cwds().join(format!("{shared_pid}.window")),
+        json!({ "folder": app, "checkout": app, "remote": true }).to_string(),
+    )
+    .unwrap();
+    env.ok(&["meta", "set", "-s", "s3", "group", "herdr.hal-1"]);
+
+    env.write_config(&format!(
+        "[[menu.space]]\nlabel = \"Note\"\nicon = \"󰉋\"\nwhen = \"meta.worktree\"\ncommand = '''{NOTE}'''\n\
+         [[menu.space]]\nlabel = \"Missing command\"\n\
+         [[menu.tab]]\nlabel = \"Note tab\"\ncommand = '''{NOTE}'''\n"
+    ));
+
+    // `space watch` includes the valid custom entries and reloads them live.
+    let watch = Watch::run(env.command(&["watch"]));
+    let first = watch.next_state(Duration::from_secs(3));
+    assert_eq!(
+        first["menu"],
+        json!({
+            "space": [{ "label": "Note", "icon": "󰉋", "when": "meta.worktree" }],
+            "tab": [{ "label": "Note tab" }],
+        })
+    );
+
+    // 1. Running a space menu entry on a local space sets SPACE_ID, SPACE_DIR, and cwd.
+    env.ok(&["menu", "run", "space", "0", "s1"]);
+    // 2. Running a tab menu entry also sets SPACE_TAB.
+    env.ok(&["menu", "run", "tab", "0", "s1:2"]);
+    // 3. Running a space menu entry on a remote space preserves the remote
+    //    SPACE_DIR while falling back to $HOME for the local cwd.
+    env.ok(&["menu", "run", "space", "0", "s2"]);
+    // 4. A remote machine's space runs in $HOME even when its folder's path
+    //    exists here too.
+    env.ok(&["menu", "run", "space", "0", "s3"]);
+
+    let app_str = app.display();
+    let home = env.home();
+    let home_str = home.display();
+    assert_eq!(
+        hook_lines(&env, 4),
+        [
+            format!("s1|{app_str}||{app_str}"),
+            format!("s1|{app_str}|s1:2|{app_str}"),
+            format!("s2|/srv/remote-repo||{home_str}"),
+            format!("s3|{app_str}||{home_str}"),
+        ]
+    );
+
+    // 5. Errors fail cleanly.
+    assert!(
+        env.fails(&["menu", "run", "space", "9", "s1"])
+            .contains("no custom space menu entry #9")
+    );
+    assert!(
+        env.fails(&["menu", "run", "space", "0", "home"])
+            .contains("home")
+    );
+    assert!(
+        env.fails(&["menu", "run", "tab", "0", "s1:9"])
+            .contains("there's no tab s1:9")
+    );
+
+    // 6. Editing config.toml updates `space watch` output live.
+    env.write_config("[[menu.space]]\nlabel = \"Updated\"\ncommand = \"true\"\n");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_updated = false;
+    while Instant::now() < deadline {
+        if let Ok(line) = watch.lines.recv_timeout(Duration::from_millis(200))
+            && let Ok(state) = serde_json::from_str::<Value>(&line)
+            && state["menu"] == json!({ "space": [{ "label": "Updated" }] })
+        {
+            saw_updated = true;
+            break;
+        }
+    }
+    assert!(saw_updated, "space watch should reload custom menus live");
+    drop(watch);
+}
