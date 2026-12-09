@@ -44,6 +44,11 @@ pub struct Entry {
     /// it started before that. New terminals in it open here.
     #[serde(flatten)]
     pub folder: Option<Folder>,
+    /// Whether `folder` came from a remote terminal (so even if the same path
+    /// exists locally, e.g. `/home/<user>`, it still follows that remote
+    /// terminal as it changes directories rather than freezing as a local dir).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder_remote: bool,
     /// The address of the terminal window it follows: its first one, kept
     /// while that window lives, so the name doesn't change with focus.
     #[serde(default, skip_serializing_if = "Option::is_none")]

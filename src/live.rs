@@ -573,6 +573,9 @@ pub struct Row {
     /// The checkout (or folder) its terminal is in. `None` for `home`, and
     /// for a space that never had a terminal.
     pub folder: Option<Folder>,
+    /// Whether `folder` came from a remote terminal (not a directory on this
+    /// computer).
+    pub folder_remote: bool,
     pub active: bool,
     /// `None` when Hyprland can't be reached.
     pub windows: Option<u32>,
@@ -591,6 +594,16 @@ pub struct Row {
     pub status: Option<Status>,
     /// The names you gave its tabs, by what their workspaces are numbered.
     pub tabs: BTreeMap<u8, String>,
+}
+
+impl Row {
+    /// The space's folder as a directory on this computer, or `None` when it
+    /// has none, came from a remote terminal, or no longer exists locally.
+    pub(crate) fn local_folder(&self) -> Option<&Path> {
+        (!self.folder_remote)
+            .then_some(self.folder.as_ref()?.path())
+            .filter(|dir| dir.is_dir())
+    }
 }
 
 /// A terminal window, as the bar names its tab.
@@ -638,7 +651,11 @@ impl TerminalRow {
 /// Its folder is where its new local terminals open, so a remote session's
 /// folder never replaces one on this computer: the followed terminal's folder
 /// counts when it's local, else the first local terminal's. A remote folder
-/// fills in only while the space has no local one, to keep its name.
+/// fills in only while the space has no local one, to keep its name, and
+/// once it has, keeps following the remote terminal (`folder_remote`), even
+/// to a path that also exists here, such as `/home/<user>`. A space in a
+/// group is a remote machine's, so it follows its remote terminal too, as do
+/// those saved before `folder_remote` was.
 fn describe(
     id: &str,
     entry: &mut spaces::Entry,
@@ -663,14 +680,26 @@ fn describe(
     let folder = match (local, remote) {
         (Some(local), _) => {
             entry.folder = Some(local.shell.folder.clone());
+            entry.folder_remote = false;
             Some(named_after(local))
         }
-        (None, Some(remote)) if !entry.folder.as_ref().is_some_and(|f| f.path().is_dir()) => {
+        (None, Some(remote))
+            if entry.folder_remote
+                || group_of(&entry.meta).is_some()
+                || !entry.folder.as_ref().is_some_and(|f| f.path().is_dir()) =>
+        {
             let named = named_after(remote);
             entry.folder = Some(named.clone());
+            entry.folder_remote = true;
             Some(named)
         }
-        _ => entry.folder.as_ref().map(Folder::checkout),
+        _ => entry.folder.as_ref().map(|f| {
+            if entry.folder_remote {
+                f.clone()
+            } else {
+                f.checkout()
+            }
+        }),
     };
     let label_folder = followed
         .filter(|t| t.shell.folder_source != terminal::FolderSource::Fallback)
@@ -696,13 +725,16 @@ fn is_local(terminal: &Terminal) -> bool {
 }
 
 /// The folder a terminal names its space after: the checkout it reports, else
-/// the checkout its folder is in.
+/// the checkout its folder is in (without probing local `.git` for remote
+/// folders).
 fn named_after(terminal: &Terminal) -> Folder {
-    terminal
-        .shell
-        .checkout
-        .clone()
-        .unwrap_or_else(|| terminal.shell.folder.checkout())
+    if let Some(checkout) = &terminal.shell.checkout {
+        return checkout.clone();
+    }
+    if terminal.shell.folder_source == terminal::FolderSource::Remote {
+        return terminal.shell.folder.clone();
+    }
+    terminal.shell.folder.checkout()
 }
 
 /// Every space: `home` first, then the rest by group (see [`group_rank`])
@@ -760,6 +792,7 @@ pub(crate) fn rows(
                icon: Option<String>,
                meta: BTreeMap<String, serde_json::Value>,
                folder: Option<Folder>,
+               folder_remote: bool,
                tabs| {
         let visit = last.get(id);
         Row {
@@ -769,6 +802,7 @@ pub(crate) fn rows(
             icon,
             meta,
             folder,
+            folder_remote,
             active: live.is_some_and(|l| l.active.as_deref() == Some(id)),
             windows: live.map(|l| l.windows.get(id).copied().unwrap_or(0)),
             workspaces: live.map(|l| {
@@ -806,6 +840,7 @@ pub(crate) fn rows(
         None,
         home_meta,
         None,
+        false,
         home_tabs,
     )];
     for id in ids {
@@ -820,10 +855,20 @@ pub(crate) fn rows(
             // Without Hyprland, as last seen, changing nothing.
             None => describe(&id, &mut entry.clone(), &[]),
         };
+        let folder_remote = entry.folder_remote;
         let icon = entry.icon.clone();
         let meta = entry.meta.clone();
         let tabs = entry.tabs.clone();
-        out.push(row(&id, label, named, icon, meta, folder, tabs));
+        out.push(row(
+            &id,
+            label,
+            named,
+            icon,
+            meta,
+            folder,
+            folder_remote,
+            tabs,
+        ));
     }
     out
 }
@@ -941,6 +986,7 @@ pub(crate) fn here_folder(hypr: &Hypr) -> Result<PathBuf> {
         .iter()
         .find(|r| r.active)
         .and_then(|r| store.get(&r.id))
+        .filter(|entry| !entry.folder_remote)
         .and_then(|entry| Some(entry.folder.as_ref()?.path()))
         .filter(|dir| dir.is_dir())
         .map_or_else(paths::home, Path::to_path_buf))
@@ -975,8 +1021,7 @@ pub(crate) fn space_folder(hypr: &Hypr, space: &str) -> Result<PathBuf> {
     match rows
         .iter()
         .find(|r| r.id == space)
-        .and_then(|r| Some(r.folder.as_ref()?.path()))
-        .filter(|dir| dir.is_dir())
+        .and_then(Row::local_folder)
     {
         Some(dir) => Ok(dir.to_path_buf()),
         None => here_folder(hypr),
@@ -1124,6 +1169,32 @@ mod tests {
         assert_eq!(label, "remote-api");
         assert_eq!(folder, Some(Folder::here(notes_s)));
         assert_eq!(remote_entry.folder, Some(Folder::here(notes_s)));
+
+        // A remote-only space whose initial remote path happens to exist on
+        // this computer too (e.g. `/home/<user>`) still follows its remote
+        // terminal when it changes directories.
+        let mut same_home_remote = spaces::Entry::default();
+        let mut r_home = terminal("0xh", 1, 50, notes_s);
+        r_home.shell.session = Some(space_session::Handle {
+            provider: "herdr".into(),
+            token: "hal-1/t2".into(),
+        });
+        r_home.shell.folder_source = terminal::FolderSource::Remote;
+        let (label, folder) = describe("s4", &mut same_home_remote, &[r_home]);
+        assert_eq!(label, "notes");
+        assert_eq!(folder, Some(Folder::here(notes_s)));
+        assert!(same_home_remote.folder_remote);
+
+        let mut r_repo = terminal("0xh", 1, 50, "/srv/api");
+        r_repo.shell.session = Some(space_session::Handle {
+            provider: "herdr".into(),
+            token: "hal-1/t2".into(),
+        });
+        r_repo.shell.folder_source = terminal::FolderSource::Remote;
+        let (label, folder) = describe("s4", &mut same_home_remote, &[r_repo]);
+        assert_eq!(label, "api");
+        assert_eq!(folder, Some(Folder::here("/srv/api")));
+        assert_eq!(same_home_remote.folder, Some(Folder::here("/srv/api")));
     }
 
     #[test]
@@ -1172,6 +1243,7 @@ mod tests {
             icon: None,
             meta: BTreeMap::new(),
             folder: None,
+            folder_remote: false,
             active: false,
             windows: None,
             workspaces: None,
@@ -1203,5 +1275,19 @@ mod tests {
         );
         let err = resolve(&rows, "rne").unwrap_err().to_string();
         assert!(err.contains("Did you mean ren?"), "{err}");
+    }
+
+    #[test]
+    fn local_folder_skips_remote_folders_even_when_path_exists_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("shared");
+        std::fs::create_dir_all(&existing).unwrap();
+
+        let mut r = row("s1", "shared");
+        r.folder = Some(Folder::here(&existing));
+        assert_eq!(r.local_folder(), Some(existing.as_path()));
+
+        r.folder_remote = true;
+        assert_eq!(r.local_folder(), None);
     }
 }
