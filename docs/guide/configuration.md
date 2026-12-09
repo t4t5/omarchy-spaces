@@ -26,6 +26,7 @@ enabled = false   # play a sound when an agent starts waiting for you, or finish
 # [[menu.space]]
 # label = "Open folder"
 # icon = "󰉋"        # optional, a glyph or emoji
+# when = "!meta.group" # optional, show only when a space metadata condition holds
 # command = "xdg-open \"$SPACE_DIR\""
 
 # [[menu.tab]]
@@ -70,6 +71,7 @@ To add your own entries to a space's right-click menu in the sidebar or a tab's 
 [[menu.space]]
 label = "Open folder"
 icon = "󰉋" # optional, a glyph or emoji
+when = "!meta.group" # optional, show only on local spaces
 command = "xdg-open \"$SPACE_DIR\""
 
 [[menu.tab]]
@@ -77,7 +79,9 @@ label = "Open terminal here"
 command = "space terminal -s \"$SPACE_ID\""
 ```
 
-Entries show after the built-in ones, above the separator before **Close**, in the order given. `home` keeps having no menu. Changes count at once, and an entry missing `label` or `command` gets a warning and is skipped.
+Entries show after the built-in ones, above the separator before **Close**, in the order given. `home` keeps having no menu. Changes count at once, and an entry missing `label` or `command` (or with an invalid `when`) gets a warning and is skipped.
+
+Set `when` to show an entry only on spaces whose [metadata](cli.md#data-of-your-own) matches: `meta.<key>` (key is present and truthy), `!meta.<key>` (absent or falsy), or `meta.<key>=<value>` / `!meta.<key>=<value>` (exact string match). Dotted keys check literal metadata keys first (such as `meta.herdr.machine` or `meta.rex.host`), then nested objects (such as `meta.git.dirty`).
 
 Picking an entry closes the menu and runs its command with `sh -c`, on its own, with these set:
 

@@ -84,6 +84,7 @@ function parseMenu(menu) {
       .map((item) => ({
         label: item.label,
         icon: typeof item.icon === "string" ? item.icon : "",
+        when: typeof item.when === "string" ? item.when : "",
       }))
   }
   if (!menu || typeof menu !== "object") return { space: [], tab: [] }
@@ -340,6 +341,45 @@ export function filterRows(rows, query) {
     .map((entry) => entry.row)
 }
 
+// Looks up `key` in a space's `meta` object: literal key first (for flat
+// dotted keys such as `herdr.machine` or `rex.host`), then dot-separated path
+// across nested plain objects (such as `git.branch`).
+function metaValue(meta, key) {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta) || !key) return undefined
+  if (Object.prototype.hasOwnProperty.call(meta, key)) return meta[key]
+  let cur = meta
+  for (const part of key.split(".")) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, part)) {
+      return undefined
+    }
+    cur = cur[part]
+  }
+  return cur
+}
+
+// Whether a custom menu entry's `when` condition (`meta.<key>`, `!meta.<key>`,
+// or `meta.<key>=<value>`) holds for a space's `meta` object.
+export function matchesWhen(when, meta) {
+  const raw = String(when || "").trim()
+  if (!raw) return true
+  const negate = raw.startsWith("!")
+  const expr = negate ? raw.slice(1) : raw
+  if (!expr.startsWith("meta.")) return false
+  const rest = expr.slice(5)
+  const eq = rest.indexOf("=")
+  const key = eq >= 0 ? rest.slice(0, eq) : rest
+  if (!key) return false
+  const value = metaValue(meta, key)
+  let matched
+  if (eq >= 0) {
+    const expected = rest.slice(eq + 1)
+    matched = value !== undefined && value !== null && String(value) === expected
+  } else {
+    matched = value !== undefined && value !== null && value !== false && value !== "" && value !== 0
+  }
+  return negate ? !matched : matched
+}
+
 // A row's right-click menu: which actions apply, and why not when one
 // doesn't. `home` has none. Icons are Nerd Font glyphs: a pencil, a smiley,
 // a broom, a cross. `custom` holds the user's `[[menu.space]]` entries, shown
@@ -360,6 +400,7 @@ export function rowActions(row, custom) {
   for (let i = 0; i < extra.length; i++) {
     const item = extra[i]
     if (!item || typeof item.label !== "string" || !item.label) continue
+    if (item.when && !matchesWhen(item.when, row.meta)) continue
     actions.push({
       id: "custom:" + i,
       icon: typeof item.icon === "string" ? item.icon : "",
@@ -402,7 +443,7 @@ export function groupActions(group) {
 // you're on it, so closing it takes another tab to go to: closing a tab
 // never ends its space. `custom` holds the user's `[[menu.tab]]` entries,
 // shown after the built-in ones above the separator before Close.
-export function tabActions(tab, model, elsewhere, custom) {
+export function tabActions(tab, model, elsewhere, custom, meta) {
   if (!tab) return []
   const leavable = model.tabs.some((t) => t.id !== tab.id && t.windows > 0)
   const actions = [
@@ -420,6 +461,7 @@ export function tabActions(tab, model, elsewhere, custom) {
   for (let i = 0; i < extra.length; i++) {
     const item = extra[i]
     if (!item || typeof item.label !== "string" || !item.label) continue
+    if (item.when && !matchesWhen(item.when, meta)) continue
     actions.push({
       id: "custom:" + i,
       icon: typeof item.icon === "string" ? item.icon : "",

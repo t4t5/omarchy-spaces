@@ -54,8 +54,18 @@ pub struct MenuEntry {
     pub label: String,
     pub icon: Option<String>,
     pub command: String,
+    pub when: Option<String>,
     #[serde(flatten)]
     unknown: Unknown,
+}
+
+fn valid_when(raw: &str) -> bool {
+    let expr = raw.strip_prefix('!').unwrap_or(raw);
+    let Some(rest) = expr.strip_prefix("meta.") else {
+        return false;
+    };
+    let key = rest.split_once('=').map_or(rest, |(k, _)| k);
+    !key.is_empty() && !key.chars().any(char::is_whitespace)
 }
 
 impl Menu {
@@ -94,6 +104,20 @@ impl Menu {
                     .icon
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                entry.when = entry
+                    .when
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref when) = entry.when
+                    && !valid_when(when)
+                {
+                    warnings.push(format!(
+                        "{section} entry {} has invalid 'when' '{when}' (use 'meta.<key>', '!meta.<key>', or 'meta.<key>=<value>'), in {}",
+                        i + 1,
+                        paths::tilde(path)
+                    ));
+                    continue;
+                }
                 kept.push(entry);
             }
             *entries = kept;
@@ -378,7 +402,18 @@ mod tests {
             "[[menu.space]]\n\
              label = \"Open folder\"\n\
              icon = \"󰉋\"\n\
+             when = \"!meta.group\"\n\
              command = \"xdg-open \\\"$SPACE_DIR\\\"\"\n\
+             \n\
+             [[menu.space]]\n\
+             label = \"Remove worktree\"\n\
+             when = \"meta.worktree\"\n\
+             command = \"space-worktree rm\"\n\
+             \n\
+             [[menu.space]]\n\
+             label = \"Bad when\"\n\
+             when = \"worktree\"\n\
+             command = \"true\"\n\
              \n\
              [[menu.space]]\n\
              label = \"Missing command\"\n\
@@ -389,17 +424,30 @@ mod tests {
              [[menu.tab]]\n\
              label = \"Open terminal here\"\n\
              icon = \"  \"\n\
+             when = \"  \"\n\
              command = \"space terminal -s \\\"$SPACE_ID\\\"\"\n",
         )
         .unwrap();
-        assert_eq!(config.menu.space.len(), 1);
+        assert_eq!(config.menu.space.len(), 2);
         assert_eq!(config.menu.space[0].label, "Open folder");
         assert_eq!(config.menu.space[0].icon.as_deref(), Some("󰉋"));
+        assert_eq!(config.menu.space[0].when.as_deref(), Some("!meta.group"));
         assert_eq!(config.menu.space[0].command, "xdg-open \"$SPACE_DIR\"");
+        assert_eq!(config.menu.space[1].label, "Remove worktree");
+        assert_eq!(config.menu.space[1].when.as_deref(), Some("meta.worktree"));
 
         assert_eq!(config.menu.tab.len(), 1);
         assert_eq!(config.menu.tab[0].label, "Open terminal here");
         assert_eq!(config.menu.tab[0].icon, None);
+        assert_eq!(config.menu.tab[0].when, None);
+
+        assert!(valid_when("meta.worktree"));
+        assert!(valid_when("!meta.group"));
+        assert!(valid_when("meta.herdr.machine=hal-1"));
+        assert!(!valid_when("meta."));
+        assert!(!valid_when("meta.=x"));
+        assert!(!valid_when("worktree"));
+        assert!(!valid_when("meta.bad key"));
 
         let extra: Config = toml::from_str(
             "[menu]\nfoo = 1\n[[menu.space]]\nlabel = \"X\"\ncommand = \"true\"\nbar = 2\n",

@@ -92,11 +92,11 @@ PanelWindow {
       var at = root.controller ? root.controller.menuY : 0
       return at + height + root.edge <= root.height ? at : Math.max(root.edge, at - height)
     }
-    // A tab's (without custom entries) or a group's has only short labels, with
-    // nothing to say beside them.
+    // A tab's (without custom entries shown) or a group's has only short labels,
+    // with nothing to say beside them.
+    readonly property bool hasCustomAction: root.actions.some(function(a) { return String(a.id).indexOf("custom:") === 0 })
     readonly property bool narrow: !!root.controller
-      && ((!!root.controller.menuTabFor && !(root.controller.now && root.controller.now.menu && root.controller.now.menu.tab && root.controller.now.menu.tab.length > 0))
-          || !!root.controller.menuGroupFor)
+      && ((!!root.controller.menuTabFor && !hasCustomAction) || !!root.controller.menuGroupFor)
     width: Style.space(narrow ? 170 : 240)
     height: items.implicitHeight + contentTopInset + contentBottomInset
     color: Commons.Color.popups.background

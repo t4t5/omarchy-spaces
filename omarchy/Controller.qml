@@ -58,8 +58,12 @@ Item {
     : null
   // Its provider stopped reporting it: the menu goes.
   onMenuGroupChanged: if (!root.menuGroup && root.menuGroupFor) root.closeMenu()
+  readonly property var menuTabSpace: {
+    var id = root.menuTabAt && root.menuTabAt.monitor ? root.menuTabAt.monitor.space : ""
+    return id ? rows.find(function(row) { return row.id === id }) || null : null
+  }
   readonly property var menuActions: root.menuTabFor
-    ? Spaces.tabActions(root.menuTab, root.menuTabAt ? root.menuTabAt.monitor : root.here, root.moveTargets.length > 0, root.now.menu ? root.now.menu.tab : [])
+    ? Spaces.tabActions(root.menuTab, root.menuTabAt ? root.menuTabAt.monitor : root.here, root.moveTargets.length > 0, root.now.menu ? root.now.menu.tab : [], root.menuTabSpace ? root.menuTabSpace.meta : null)
     : root.menuGroupFor ? Spaces.groupActions(root.menuGroup)
     : Spaces.rowActions(root.menuRow, root.now.menu ? root.now.menu.space : [])
   // Whether the tab's menu has given way to asking whether to close it, and

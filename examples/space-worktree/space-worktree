@@ -201,5 +201,6 @@ esac
 new_id=$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)
 if [[ -n $new_id ]]; then
   space meta set -s "$new_id" parent "$parent_id" >/dev/null 2>&1 || true
+  space meta set -s "$new_id" worktree true --json >/dev/null 2>&1 || true
   space icon "$new_id" "󰘬" >/dev/null 2>&1 || true
 fi

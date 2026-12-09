@@ -66,6 +66,8 @@ struct MenuItem<'a> {
     label: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     icon: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    when: Option<&'a str>,
 }
 
 /// A running session provider, and what it offers.
@@ -225,6 +227,7 @@ fn menu_items(entries: &[config::MenuEntry]) -> Vec<MenuItem<'_>> {
         .map(|e| MenuItem {
             label: &e.label,
             icon: e.icon.as_deref(),
+            when: e.when.as_deref(),
         })
         .collect()
 }

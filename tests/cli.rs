@@ -7406,7 +7406,7 @@ fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
     .unwrap();
 
     env.write_config(&format!(
-        "[[menu.space]]\nlabel = \"Note\"\nicon = \"󰉋\"\ncommand = '''{NOTE}'''\n\
+        "[[menu.space]]\nlabel = \"Note\"\nicon = \"󰉋\"\nwhen = \"meta.worktree\"\ncommand = '''{NOTE}'''\n\
          [[menu.space]]\nlabel = \"Missing command\"\n\
          [[menu.tab]]\nlabel = \"Note tab\"\ncommand = '''{NOTE}'''\n"
     ));
@@ -7417,7 +7417,7 @@ fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
     assert_eq!(
         first["menu"],
         json!({
-            "space": [{ "label": "Note", "icon": "󰉋" }],
+            "space": [{ "label": "Note", "icon": "󰉋", "when": "meta.worktree" }],
             "tab": [{ "label": "Note tab" }],
         })
     );
