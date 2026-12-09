@@ -728,12 +728,15 @@ pub(crate) fn rows(
                 entry.order = state::now();
             }
         }
-        // A tab's name goes with its tab.
+        // A tab's name goes with its tab. A space other than `home` left empty
+        // keeps the name of the tab you left it on, where going back lands.
         for (id, entry) in store.spaces.iter_mut() {
             let open = live.workspaces.get(id);
-            entry
-                .tabs
-                .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
+            let visit = last.get(id).filter(|_| open.is_none() && id != HOME);
+            entry.tabs.retain(|tab, _| {
+                open.is_some_and(|open| open.contains(tab))
+                    || visit.is_some_and(|visit| visit.key == *tab)
+            });
         }
     }
     let mut ids: Vec<String> = store

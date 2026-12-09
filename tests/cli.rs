@@ -2438,6 +2438,153 @@ fn spaces_stay_until_closed_and_keep_the_order_they_were_made_in() {
     assert_eq!(env.active(), "s3:1");
 }
 
+/// A space `mail` of two named tabs, `ren` beside it, and mail's windows.
+fn two_named_tabs(env: &Env) -> (String, String) {
+    env.add_terminal("s1:1", &env.dir("ren"));
+    let first = env.add_terminal("s2:1", &env.dir("mail"));
+    let second = env.add_window("s2:2");
+    env.ok(&["go", "mail"]);
+    env.ok(&["tab", "rename", "s2:1", "Telegram"]);
+    env.ok(&["tab", "rename", "s2:2", "server"]);
+    (first, second)
+}
+
+fn stored(env: &Env) -> String {
+    fs::read_to_string(env.state().join("spaces.json")).unwrap()
+}
+
+#[test]
+fn an_empty_space_keeps_the_name_of_the_tab_it_was_left_on() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+
+    // Left on its first tab: its windows closing leaves it empty.
+    env.ok(&["tab", "go", "1"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    assert_eq!(env.ls_json()[2]["windows"], json!([]));
+    let store = stored(&env);
+    assert!(
+        store.contains("Telegram") && !store.contains("server"),
+        "{store}"
+    );
+
+    // Going back opens an empty first tab, with its name.
+    env.ok(&["go", "mail"]);
+    assert_eq!(env.active(), "s2:1");
+    assert_eq!(env.tab_names(2), json!({ "s2:1": "Telegram" }));
+}
+
+#[test]
+fn an_empty_space_left_on_another_tab_brings_back_that_tab_with_its_name() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+
+    env.ok(&["tab", "go", "2"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    env.ls_json();
+    let store = stored(&env);
+    assert!(
+        store.contains("server") && !store.contains("Telegram"),
+        "{store}"
+    );
+
+    // You land where you left it, which is the first tab now.
+    env.ok(&["go", "mail"]);
+    env.ok(&["renumber"]);
+    assert_eq!(env.active(), "s2:1");
+    assert_eq!(env.tab_names(2), json!({ "s2:1": "server" }));
+    let store = stored(&env);
+    assert!(!store.contains("Telegram"), "{store}");
+}
+
+#[test]
+fn a_tab_sent_into_an_empty_space_does_not_take_the_name_it_kept() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+    env.ok(&["tab", "go", "1"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    assert!(stored(&env).contains("Telegram"));
+
+    env.ok(&["tab", "send", "s1:1", "mail"]);
+    assert_eq!(env.active(), "s2:1");
+    assert_eq!(env.tab_names(2), json!({}));
+    assert!(!stored(&env).contains("Telegram"), "{}", stored(&env));
+}
+
+#[test]
+fn an_empty_space_whose_left_on_tab_ended_earlier_keeps_no_wrong_name() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+    env.ok(&["tab", "go", "2"]);
+    env.ok(&["go", "ren"]);
+
+    // Tab 2 ends while tab 1 is open, then tab 1 does.
+    env.close_window(&second);
+    env.ok(&["renumber"]);
+    env.ls_json();
+    env.close_window(&first);
+    env.ls_json();
+    // The visit is to a tab with no name now, so nothing is kept.
+    let store = stored(&env);
+    assert!(
+        !store.contains("server") && !store.contains("Telegram"),
+        "{store}"
+    );
+
+    env.ok(&["go", "mail"]);
+    env.ok(&["renumber"]);
+    assert_eq!(env.tab_names(2), json!({}));
+    assert!(!stored(&env).contains("Telegram"), "{}", stored(&env));
+}
+
+#[test]
+fn home_does_not_keep_a_tab_name_when_it_empties() {
+    let env = Env::new();
+    let mail = env.add_window("3");
+    env.add_terminal("s1:1", &env.dir("ren"));
+    env.set_active("3");
+    env.ok(&["tab", "rename", "home:3", "mail"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&mail);
+
+    env.ok(&["go", "home"]);
+    assert_eq!(env.tab_names(0), json!({}));
+    assert!(!stored(&env).contains("mail"), "{}", stored(&env));
+}
+
+#[test]
+fn a_new_tab_with_a_name_in_an_empty_space_gets_that_name() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+    env.ok(&["tab", "go", "1"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    env.ls_json();
+
+    env.ok(&["tab", "new", "--space", "mail", "--name", "fresh"]);
+    assert_eq!(env.tab_names(2), json!({ "s2:1": "fresh" }));
+}
+
+#[test]
+fn an_empty_space_with_no_visit_keeps_no_name() {
+    let env = Env::new();
+    let window = env.add_terminal("s1:1", &env.dir("ren"));
+    env.ok(&["tab", "rename", "s1:1", "Telegram"]);
+    assert_eq!(env.tab_names(1), json!({ "s1:1": "Telegram" }));
+
+    // Never gone to, so there's no telling which tab you'd go back to.
+    env.close_window(&window);
+    env.ls_json();
+    assert!(!stored(&env).contains("Telegram"), "{}", stored(&env));
+}
+
 #[test]
 fn close_closes_the_spaces_windows_and_leaves_it() {
     let env = Env::new();

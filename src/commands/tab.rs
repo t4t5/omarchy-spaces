@@ -756,15 +756,19 @@ pub fn send_tab(tab: Option<String>, to: SpaceTarget) -> Result<()> {
     }
     went?;
 
+    // The tab brings its name, or none: not one an empty space kept there.
     let row = rows.iter().find(|r| r.id == id);
-    if let Some(name) = row.and_then(|r| r.tabs.get(&key)) {
-        let mut store = Store::lock(&paths::state_dir())?;
-        if let Some(entry) = store.spaces.get_mut(&id) {
-            entry.tabs.remove(&key);
-        }
-        store.entry(&to).tabs.insert(to_key, name.clone());
-        store.save()?;
+    let name = row.and_then(|r| r.tabs.get(&key)).cloned();
+    let mut store = Store::lock(&paths::state_dir())?;
+    if let Some(entry) = store.spaces.get_mut(&id) {
+        entry.tabs.remove(&key);
     }
+    let tabs = &mut store.entry(&to).tabs;
+    match name {
+        Some(name) => tabs.insert(to_key, name),
+        None => tabs.remove(&to_key),
+    };
+    store.save()?;
 
     // Where you left the spaces you did: never on the tab that went.
     if let Some(next) = beside {
