@@ -663,14 +663,26 @@ fn describe(
     let folder = match (local, remote) {
         (Some(local), _) => {
             entry.folder = Some(local.shell.folder.clone());
+            entry.folder_remote = false;
             Some(named_after(local))
         }
-        (None, Some(remote)) if !entry.folder.as_ref().is_some_and(|f| f.path().is_dir()) => {
+        (None, Some(remote))
+            if entry.folder_remote
+                || group_of(&entry.meta).is_some()
+                || !entry.folder.as_ref().is_some_and(|f| f.path().is_dir()) =>
+        {
             let named = named_after(remote);
             entry.folder = Some(named.clone());
+            entry.folder_remote = true;
             Some(named)
         }
-        _ => entry.folder.as_ref().map(Folder::checkout),
+        _ => entry.folder.as_ref().map(|f| {
+            if entry.folder_remote {
+                f.clone()
+            } else {
+                f.checkout()
+            }
+        }),
     };
     let label_folder = followed
         .filter(|t| t.shell.folder_source != terminal::FolderSource::Fallback)
@@ -696,13 +708,16 @@ fn is_local(terminal: &Terminal) -> bool {
 }
 
 /// The folder a terminal names its space after: the checkout it reports, else
-/// the checkout its folder is in.
+/// the checkout its folder is in (without probing local `.git` for remote
+/// folders).
 fn named_after(terminal: &Terminal) -> Folder {
-    terminal
-        .shell
-        .checkout
-        .clone()
-        .unwrap_or_else(|| terminal.shell.folder.checkout())
+    if let Some(checkout) = &terminal.shell.checkout {
+        return checkout.clone();
+    }
+    if terminal.shell.folder_source == terminal::FolderSource::Remote {
+        return terminal.shell.folder.clone();
+    }
+    terminal.shell.folder.checkout()
 }
 
 /// Every space: `home` first, then the rest by group (see [`group_rank`])
@@ -1219,6 +1234,35 @@ mod tests {
         assert_eq!(label, "remote-api");
         assert_eq!(folder, Some(Folder::here(notes_s)));
         assert_eq!(remote_entry.folder, Some(Folder::here(notes_s)));
+
+        // A remote-only space whose initial remote path happens to exist on
+        // this computer too (e.g. `/home/<user>`) still follows its remote
+        // terminal when it changes directories.
+        let mut same_home_remote = spaces::Entry::default();
+        let mut r_home = terminal("0xh", 1, 50, notes_s);
+        r_home.shell.session = Some(space_session::Handle {
+            provider: "herdr".into(),
+            token: "hal-1/t2".into(),
+        });
+        r_home.shell.folder_source = terminal::FolderSource::Remote;
+        let (label, folder) = describe("s4", &mut same_home_remote, &[r_home]);
+        assert_eq!(label, "notes");
+        assert_eq!(folder, Some(Folder::here(notes_s)));
+        assert!(same_home_remote.folder_remote);
+
+        let mut r_repo = terminal("0xh", 1, 50, "/srv/caldir-provider-tuta");
+        r_repo.shell.session = Some(space_session::Handle {
+            provider: "herdr".into(),
+            token: "hal-1/t2".into(),
+        });
+        r_repo.shell.folder_source = terminal::FolderSource::Remote;
+        let (label, folder) = describe("s4", &mut same_home_remote, &[r_repo]);
+        assert_eq!(label, "caldir-provider-tuta");
+        assert_eq!(folder, Some(Folder::here("/srv/caldir-provider-tuta")));
+        assert_eq!(
+            same_home_remote.folder,
+            Some(Folder::here("/srv/caldir-provider-tuta"))
+        );
     }
 
     #[test]

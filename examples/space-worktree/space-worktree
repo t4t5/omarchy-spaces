@@ -193,10 +193,15 @@ fi
 parent_id=$(jq -r --arg fallback "$space_id" '.parent // $fallback' <<<"$meta")
 
 case "$provider" in
-  herdr) created=$(space herdr new "$remote_name" --dir "$wt_path" --json) ;;
-  rex)   created=$(space rex new "$remote_name" --dir "$wt_path" --json) ;;
-  local) created=$(space new "$wt_path" --json) ;;
+  herdr) new_cmd=(space herdr new "$remote_name" --dir "$wt_path" --json) ;;
+  rex)   new_cmd=(space rex new "$remote_name" --dir "$wt_path" --json) ;;
+  local) new_cmd=(space new "$wt_path" --json) ;;
 esac
+
+if ! created=$("${new_cmd[@]}" 2>"$err_file"); then
+  msg=$(awk 'NF { line = $0 } END { print line }' "$err_file")
+  die "${msg:-could not open new space}"
+fi
 
 new_id=$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)
 if [[ -n $new_id ]]; then
