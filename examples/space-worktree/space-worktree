@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# Creates (or removes) a git worktree for a space's repo and opens it in a new
+# space, locally or on a remote Herdr/Rex host. Meant for `[[menu.space]]` in
+# `~/.config/omarchy-spaces/config.toml`, and also works from a terminal.
+#
+# Usage:
+#   space-worktree [branch [base]]   create/open a worktree (prompts if omitted)
+#   space-worktree rm [-f|--force]   remove the current linked worktree and close its space
+#
+# Needs: git, jq, space (plus omarchy-menu-input for prompts and ssh for remote hosts).
+set -euo pipefail
+
+die() {
+  local msg=$1
+  printf 'space-worktree: %s\n' "$msg" >&2
+  if [[ ! -t 2 ]] && command -v notify-send >/dev/null 2>&1; then
+    notify-send --app-name=Spaces "Worktree" "$msg" >/dev/null 2>&1 || true
+  fi
+  exit 1
+}
+
+# Parse `[ssh://][user@]host[:port][/path]` into global `ssh_target` and `ssh_port`.
+parse_ssh_endpoint() {
+  local raw=$1
+  ssh_port=""
+  if [[ $raw == ssh://* ]]; then
+    raw=${raw#ssh://}
+    raw=${raw%%/*}
+  elif [[ $raw == *://* ]]; then
+    die "remote endpoint '$raw' isn't reachable over SSH"
+  fi
+  # Match a trailing `:port` when not an unbracketed IPv6 literal.
+  if [[ $raw =~ ^(.*):([0-9]+)$ ]] && [[ ${BASH_REMATCH[1]} != *:* || ${BASH_REMATCH[1]} == \[*\] ]]; then
+    ssh_target=${BASH_REMATCH[1]}
+    ssh_port=${BASH_REMATCH[2]}
+  else
+    ssh_target=$raw
+  fi
+  ssh_target=${ssh_target#\[}
+  ssh_target=${ssh_target%\]}
+}
+
+run_on_target() {
+  local script=$1
+  shift
+  if [[ -z $ssh_target ]]; then
+    bash -s -- "$@" <<<"$script"
+  else
+    local remote_cmd="bash -s --" arg
+    for arg in "$@"; do
+      remote_cmd+=" $(printf '%q' "$arg")"
+    done
+    local ssh_args=(-T -o BatchMode=yes)
+    [[ -n $ssh_port ]] && ssh_args+=(-p "$ssh_port")
+    ssh "${ssh_args[@]}" -- "$ssh_target" "$remote_cmd" <<<"$script"
+  fi
+}
+
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+action=add
+force=0
+branch=""
+base=""
+if [[ ${1:-} == "rm" ]]; then
+  action=rm
+  shift
+  while (($#)); do
+    case "$1" in
+      -f|--force) force=1 ;;
+      *) die "unknown option: $1" ;;
+    esac
+    shift
+  done
+else
+  branch=${1:-}
+  base=${2:-}
+fi
+
+space_id=${SPACE_ID:-$(space current 2>/dev/null || true)}
+[[ -n $space_id && $space_id != "home" ]] || die "run this on a space, not home"
+
+space_dir=${SPACE_DIR:-}
+if [[ -z $space_dir ]]; then
+  space_dir=$(space ls --json | jq -r --arg id "$space_id" '.spaces[] | select(.id == $id) | .folder // empty')
+fi
+[[ -n $space_dir ]] || space_dir=$PWD
+
+meta=$(space meta get -s "$space_id" 2>/dev/null || echo '{}')
+herdr_machine=$(jq -r '.["herdr.machine"] // empty' <<<"$meta")
+rex_host=$(jq -r '.["rex.host"] // empty' <<<"$meta")
+
+provider=local
+remote_name=""
+ssh_target=""
+ssh_port=""
+
+if [[ -n $herdr_machine ]]; then
+  provider=herdr
+  remote_name=$herdr_machine
+  endpoint=$(space herdr machine ls --json 2>/dev/null \
+    | jq -r --arg n "$herdr_machine" '.[] | select(.name == $n) | .target // empty' || true)
+  parse_ssh_endpoint "${endpoint:-$herdr_machine}"
+elif [[ -n $rex_host ]]; then
+  provider=rex
+  remote_name=$rex_host
+  endpoint=$(space rex host ls --json 2>/dev/null \
+    | jq -r --arg n "$rex_host" '.[] | select(.name == $n) | .endpoint // empty' || true)
+  parse_ssh_endpoint "${endpoint:-$rex_host}"
+fi
+
+err_file=$(mktemp)
+trap 'rm -f "$err_file"' EXIT
+
+if [[ $action == rm ]]; then
+  rm_script=$(cat <<'EOF'
+set -euo pipefail
+dir=$1 force=$2
+top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || {
+  echo "Not a git repository: $dir" >&2
+  exit 1
+}
+if [[ ! -f $top/.git ]]; then
+  echo "Not a linked worktree (won't remove main checkout): $top" >&2
+  exit 1
+fi
+root=$(git -C "$top" worktree list --porcelain | sed -n '1s/^worktree //p')
+if [[ $force == 1 ]]; then
+  git -C "$root" worktree remove --force "$top" >&2
+else
+  git -C "$root" worktree remove "$top" >&2
+fi
+EOF
+)
+  if ! run_on_target "$rm_script" "$space_dir" "$force" 2>"$err_file"; then
+    msg=$(awk 'NF { line = $0 } END { print line }' "$err_file")
+    die "${msg:-could not remove worktree}"
+  fi
+  exec space close "$space_id"
+fi
+
+if [[ -z $branch ]]; then
+  if [[ -t 0 ]]; then
+    read -rp "New worktree branch: " branch || exit 0
+  elif command -v omarchy-menu-input >/dev/null 2>&1; then
+    branch=$(omarchy-menu-input "New worktree branch" --width 420) || exit 0
+  else
+    die "give a branch name (omarchy-menu-input not found)"
+  fi
+fi
+branch=${branch#"${branch%%[![:space:]]*}"}
+branch=${branch%"${branch##*[![:space:]]}"}
+[[ -n $branch ]] || exit 0
+
+add_script=$(cat <<'EOF'
+set -euo pipefail
+dir=$1 branch=$2 base=$3 wt_root=${4:-$HOME/.worktrees}
+
+git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || {
+  echo "Not a git repository: $dir" >&2
+  exit 1
+}
+git check-ref-format --branch "$branch" >/dev/null 2>&1 || {
+  echo "Invalid branch name: $branch" >&2
+  exit 1
+}
+
+root=$(git -C "$dir" worktree list --porcelain | sed -n '1s/^worktree //p')
+slug=${branch//\//-}
+path="$wt_root/$(basename "$root")/$slug"
+
+if [[ -d $path ]]; then
+  :
+elif git -C "$root" rev-parse -q --verify "refs/heads/$branch" >/dev/null 2>&1 \
+  || git -C "$root" rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+  mkdir -p "$(dirname "$path")"
+  git -C "$root" worktree add "$path" "$branch" >&2
+else
+  mkdir -p "$(dirname "$path")"
+  git -C "$root" worktree add -b "$branch" "$path" "${base:-HEAD}" >&2
+fi
+
+printf '%s\n' "$path"
+EOF
+)
+
+if ! wt_path=$(run_on_target "$add_script" "$space_dir" "$branch" "$base" "${SPACE_WORKTREE_DIR:-}" 2>"$err_file"); then
+  msg=$(awk 'NF { line = $0 } END { print line }' "$err_file")
+  die "${msg:-could not create worktree}"
+fi
+[[ -n $wt_path ]] || die "couldn't determine worktree path"
+
+case "$provider" in
+  herdr) exec space herdr new "$remote_name" --dir "$wt_path" ;;
+  rex)   exec space rex new "$remote_name" --dir "$wt_path" ;;
+  local) exec space new "$wt_path" ;;
+esac

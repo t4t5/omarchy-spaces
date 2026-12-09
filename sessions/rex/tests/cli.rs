@@ -1405,3 +1405,87 @@ esac
         .unwrap();
     assert!(rm.status.success());
 }
+
+#[test]
+fn new_passes_explicit_dir_to_rex_session_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let workdir = dir.path().join("my-wt");
+    fs::create_dir_all(&workdir).unwrap();
+    let space_log = dir.path().join("space.log");
+
+    let fake_space = dir.path().join("fake-space-new");
+    fs::write(
+        &fake_space,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >> {}\n\
+             if [ \"$1\" = new ]; then echo '{{\"id\":\"s7\",\"tab\":\"s7:1\"}}'; fi\n",
+            space_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let expected_cwd = workdir.to_string_lossy().into_owned();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        let (ctrl, _) = listener.accept().unwrap();
+        let (mut ctrl, _) = ws_handshake(ctrl);
+        let _ = ws_recv(&mut ctrl);
+        ws_send(
+            &mut ctrl,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        let (_, raw) = ws_recv(&mut ctrl);
+        let req: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(req["method"], "session.create");
+        assert_eq!(req["payload"]["label"], "my-wt");
+        assert_eq!(
+            req["payload"]["initial_windows"][0]["layout"]["block"]["options"]["cwd"],
+            expected_cwd
+        );
+        ws_send(
+            &mut ctrl,
+            0x1,
+            json!({
+                "type": "response",
+                "id": req["id"],
+                "payload": {
+                    "session_id": "session:s7",
+                    "initial_windows": [{"window_id": "window:w7", "block_ids": ["block:b7"]}]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["new", "--dir"])
+        .arg(&workdir)
+        .arg("--silent")
+        .env("SPACES_BIN", &fake_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    let calls = fs::read_to_string(&space_log).unwrap();
+    assert!(
+        calls.contains(&format!("--silent {} --exec", workdir.display())),
+        "calls:\n{calls}"
+    );
+    assert!(
+        calls.contains("meta set -s s7 rex.session session:s7"),
+        "calls:\n{calls}"
+    );
+}

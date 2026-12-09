@@ -96,6 +96,7 @@ space events                 # a line of JSON each time something changes, for s
 space restore                # open the spaces from before the last restart again
 space restore <file>         # or those of an earlier session
 space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>]  # a terminal in the folder you are in, a space's, or on a window's tab; optionally runs a command
+space menu run <space|tab> <n> <target>  # run custom menu entry n from config.toml against a space or tab
 space watch [--sounds]       # what the plugin runs, and for it alone; --sounds also rings for agents
 ```
 

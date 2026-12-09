@@ -920,3 +920,48 @@ test("adds hosts through the providers that offer it", () => {
   assert.equal(suggestedCommand("Run `ssh -p 2222 me@nas` in a terminal, then `x`."), "ssh -p 2222 me@nas")
   assert.equal(suggestedCommand("Couldn't reach vps."), "")
 })
+
+test("parses custom menu entries and inserts them before Close", () => {
+  const state = parseState(line([
+    { id: "home", label: "home", windows: 1 },
+    { id: "s1", label: "app", windows: 2 },
+  ], {
+    menu: {
+      space: [
+        { label: "Open folder", icon: "󰉋" },
+        { label: "New worktree" },
+        { label: "" },
+      ],
+      tab: [
+        { label: "Open terminal here" },
+      ],
+    },
+  }))
+  assert.deepEqual(state.menu, {
+    space: [
+      { label: "Open folder", icon: "󰉋" },
+      { label: "New worktree", icon: "" },
+    ],
+    tab: [
+      { label: "Open terminal here", icon: "" },
+    ],
+  })
+  assert.deepEqual(parseState(line([])).menu, { space: [], tab: [] })
+
+  assert.deepEqual(rowActions(state.spaces[0], state.menu.space), [], "home keeps having no menu")
+  const spaceMenu = rowActions(state.spaces[1], state.menu.space)
+  assert.deepEqual(spaceMenu.map((a) => a.id), ["rename", "icon", "custom:0", "custom:1", "close"])
+  assert.equal(spaceMenu[2].label, "Open folder")
+  assert.equal(spaceMenu[2].icon, "󰉋")
+  assert.equal(spaceMenu[2].separatorBefore, false)
+  assert.equal(spaceMenu[3].label, "New worktree")
+  assert.equal(spaceMenu[3].icon, "")
+  assert.equal(spaceMenu[4].separatorBefore, true)
+
+  const monitor = state.monitors[0]
+  const tabMenu = tabActions(monitor.tabs[0], monitor, true, state.menu.tab)
+  assert.deepEqual(tabMenu.map((a) => a.id), ["rename-tab", "move-tab", "custom:0", "close-tab"])
+  assert.equal(tabMenu[2].label, "Open terminal here")
+  assert.equal(tabMenu[2].separatorBefore, false)
+  assert.equal(tabMenu[3].separatorBefore, true)
+})

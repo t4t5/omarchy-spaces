@@ -12,6 +12,7 @@ mod doc;
 mod hc;
 mod spaces;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -48,6 +49,9 @@ enum Cmd {
     New {
         /// Remote `hc` machine name (omit for this computer).
         machine: Option<String>,
+        /// Starting directory for the new terminal (local path, or remote path on `machine`).
+        #[arg(long, short = 'd', value_name = "DIR")]
+        dir: Option<PathBuf>,
         /// Optional space name.
         #[arg(long, short = 'n')]
         name: Option<String>,
@@ -149,9 +153,16 @@ fn main() -> ExitCode {
         }),
         Cmd::New {
             machine,
+            dir,
             name,
             silent,
-        } => commands::new_space(cli.session, machine.as_deref(), name.as_deref(), silent),
+        } => commands::new_space(
+            cli.session,
+            machine.as_deref(),
+            dir,
+            name.as_deref(),
+            silent,
+        ),
         Cmd::Attach {
             target,
             close_on_hangup,

@@ -326,6 +326,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             &status_changed,
             &groups,
             &space_session::list_live_providers(&providers_dir, true),
+            config.as_ref().map(|c| &c.menu),
         ))?;
         if json != printed {
             // Nobody reading any more: done.

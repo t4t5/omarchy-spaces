@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
@@ -200,20 +200,33 @@ pub fn shell(args: ShellArgs) -> Result<()> {
 pub fn new_space(
     session: Option<String>,
     machine: Option<&str>,
+    dir: Option<PathBuf>,
     name: Option<&str>,
     silent: bool,
 ) -> Result<()> {
     let machine = machine.filter(|m| !m.is_empty());
-    let local_dir = if machine.is_some() {
+    let dir = dir.filter(|d| !d.as_os_str().is_empty());
+    let terminal_cwd = match (machine, dir) {
+        (Some(_), explicit) => explicit,
+        (None, Some(explicit)) => Some(if explicit.is_relative() {
+            env::current_dir()
+                .map(|cwd| cwd.join(&explicit))
+                .unwrap_or(explicit)
+        } else {
+            explicit
+        }),
+        (None, None) => env::current_dir().ok(),
+    };
+    let local_space_dir = if machine.is_some() {
         None
     } else {
-        env::current_dir().ok()
+        terminal_cwd.as_deref()
     };
 
     let mut client = HcClient::connect(session.clone())?;
     let address = client
         .run_terminal(&RunOptions {
-            cwd: local_dir.clone(),
+            cwd: terminal_cwd.clone(),
             on: machine.map(String::from),
             ..RunOptions::default()
         })
@@ -223,14 +236,21 @@ pub fn new_space(
         })?;
 
     let attach_argv = restore_argv(&address, session.as_deref());
-    let created = spaces::new_space(local_dir.as_deref(), name, silent, &attach_argv)?;
+    let created = spaces::new_space(local_space_dir, name, silent, &attach_argv)?;
 
     let herdr_space_id = doc::default_herdr_space_id(&created.id);
     let space_label = name
         .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            terminal_cwd
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+        })
         .or(machine)
         .unwrap_or("");
-    let folder = local_dir
+    let folder = terminal_cwd
         .as_deref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();

@@ -161,21 +161,39 @@ pub fn shell(args: ShellArgs) -> Result<()> {
 }
 
 /// Opens a new Space backed by a new Rex session on `server` (local or remote).
-pub fn new_space(server: ServerTarget, name: Option<&str>, silent: bool) -> Result<()> {
+pub fn new_space(
+    server: ServerTarget,
+    dir: Option<PathBuf>,
+    name: Option<&str>,
+    silent: bool,
+) -> Result<()> {
     log_in_again(&server);
-    let local_dir = if server.is_remote() {
+    let dir = dir.filter(|d| !d.as_os_str().is_empty());
+    let session_cwd = if server.is_remote() {
+        dir
+    } else {
+        dir.map(|d| {
+            if d.is_relative() {
+                env::current_dir().map(|cwd| cwd.join(&d)).unwrap_or(d)
+            } else {
+                d
+            }
+        })
+        .or_else(|| env::current_dir().ok())
+    };
+    let local_space_dir = if server.is_remote() {
         None
     } else {
-        env::current_dir().ok()
+        session_cwd.as_deref()
     };
     let shell_opts = ShellBlockOptions {
-        cwd: local_dir.as_deref(),
+        cwd: session_cwd.as_deref(),
         command: &[],
         interactive: false,
         env: &[],
     };
     let label = name.filter(|n| !n.trim().is_empty()).or_else(|| {
-        local_dir
+        session_cwd
             .as_deref()
             .and_then(Path::file_name)
             .and_then(|n| n.to_str())
@@ -191,7 +209,7 @@ pub fn new_space(server: ServerTarget, name: Option<&str>, silent: bool) -> Resu
         })?;
 
     let attach_argv = restore_argv(&block_id, server.restore.as_ref());
-    let created = spaces::new_space(local_dir.as_deref(), name, silent, &attach_argv)?;
+    let created = spaces::new_space(local_space_dir, name, silent, &attach_argv)?;
     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &session_id);
     if let Some(ref host) = server.host {
         let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);

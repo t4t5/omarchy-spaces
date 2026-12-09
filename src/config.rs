@@ -29,8 +29,77 @@ pub struct Config {
     pub new_space: OnNew,
     /// What a new tab opens with (`space tab new`).
     pub new_tab: OnNew,
+    /// Custom entries for the space and tab right-click menus (`[[menu.space]]`, `[[menu.tab]]`).
+    pub menu: Menu,
     #[serde(flatten)]
     unknown: Unknown,
+}
+
+/// `[menu]`: custom entries shown in the space and tab right-click menus.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Menu {
+    /// Entries shown in a space's right-click menu in the sidebar.
+    pub space: Vec<MenuEntry>,
+    /// Entries shown in a tab's right-click menu on the bar.
+    pub tab: Vec<MenuEntry>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+/// One custom entry in a space or tab right-click menu.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct MenuEntry {
+    pub label: String,
+    pub icon: Option<String>,
+    pub command: String,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+impl Menu {
+    pub fn is_empty(&self) -> bool {
+        self.space.is_empty() && self.tab.is_empty()
+    }
+
+    /// Drops entries missing `label` or `command`, returning a warning for each,
+    /// and trims `label` and `icon` on the kept ones.
+    fn clean(&mut self, path: &Path) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (section, entries) in [
+            ("menu.space", &mut self.space),
+            ("menu.tab", &mut self.tab),
+        ] {
+            let mut kept = Vec::with_capacity(entries.len());
+            for (i, mut entry) in entries.drain(..).enumerate() {
+                let label = entry.label.trim().to_string();
+                let command = entry.command.trim();
+                let missing = match (label.is_empty(), command.is_empty()) {
+                    (true, true) => Some("'label' and 'command'"),
+                    (true, false) => Some("'label'"),
+                    (false, true) => Some("'command'"),
+                    (false, false) => None,
+                };
+                if let Some(missing) = missing {
+                    warnings.push(format!(
+                        "{section} entry {} is missing {missing}, in {}",
+                        i + 1,
+                        paths::tilde(path)
+                    ));
+                    continue;
+                }
+                entry.label = label;
+                entry.icon = entry
+                    .icon
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                kept.push(entry);
+            }
+            *entries = kept;
+        }
+        warnings
+    }
 }
 
 /// `[new_space]` and `[new_tab]`: a command to run in place of the terminal
@@ -143,13 +212,16 @@ impl Config {
     pub fn load_from(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
             Ok(text) => {
-                let config: Self = toml::from_str(&text)
+                let mut config: Self = toml::from_str(&text)
                     .with_context(|| format!("can't read {}", paths::tilde(path)))?;
                 for setting in config.unknown() {
                     eprintln!(
                         "space: warning: there's no setting '{setting}', in {}",
                         paths::tilde(path)
                     );
+                }
+                for warning in config.menu.clean(path) {
+                    eprintln!("space: warning: {warning}");
                 }
                 Ok(config)
             }
@@ -160,17 +232,29 @@ impl Config {
 
     /// The settings that aren't ours, as `sounds.bell`.
     fn unknown(&self) -> Vec<String> {
-        [
+        let mut out: Vec<String> = [
             ("", &self.unknown),
             ("terminal.", &self.terminal.unknown),
             ("restore.", &self.restore.unknown),
             ("sounds.", &self.sounds.unknown),
             ("new_space.", &self.new_space.unknown),
             ("new_tab.", &self.new_tab.unknown),
+            ("menu.", &self.menu.unknown),
         ]
         .into_iter()
         .flat_map(|(table, unknown)| unknown.keys().map(move |key| format!("{table}{key}")))
-        .collect()
+        .collect();
+        for (section, entries) in [
+            ("menu.space", &self.menu.space),
+            ("menu.tab", &self.menu.tab),
+        ] {
+            for (i, entry) in entries.iter().enumerate() {
+                for key in entry.unknown.keys() {
+                    out.push(format!("{section}[{i}].{key}"));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -286,5 +370,43 @@ mod tests {
 
         // A value of the wrong kind is still a mistake.
         assert!(read("[sounds]\nenabled = \"no\"\n").is_err());
+    }
+
+    #[test]
+    fn reads_custom_menu_entries() {
+        let config = read(
+            "[[menu.space]]\n\
+             label = \"Open folder\"\n\
+             icon = \"󰉋\"\n\
+             command = \"xdg-open \\\"$SPACE_DIR\\\"\"\n\
+             \n\
+             [[menu.space]]\n\
+             label = \"Missing command\"\n\
+             \n\
+             [[menu.space]]\n\
+             command = \"echo no-label\"\n\
+             \n\
+             [[menu.tab]]\n\
+             label = \"Open terminal here\"\n\
+             icon = \"  \"\n\
+             command = \"space terminal -s \\\"$SPACE_ID\\\"\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.menu.space.len(), 1);
+        assert_eq!(config.menu.space[0].label, "Open folder");
+        assert_eq!(config.menu.space[0].icon.as_deref(), Some("󰉋"));
+        assert_eq!(config.menu.space[0].command, "xdg-open \"$SPACE_DIR\"");
+
+        assert_eq!(config.menu.tab.len(), 1);
+        assert_eq!(config.menu.tab[0].label, "Open terminal here");
+        assert_eq!(config.menu.tab[0].icon, None);
+
+        let extra: Config = toml::from_str(
+            "[menu]\nfoo = 1\n[[menu.space]]\nlabel = \"X\"\ncommand = \"true\"\nbar = 2\n",
+        )
+        .unwrap();
+        assert_eq!(extra.unknown(), ["menu.foo", "menu.space[0].bar"]);
+
+        assert!(read("[[menu.space]]\nlabel = 42\ncommand = \"true\"\n").is_err());
     }
 }

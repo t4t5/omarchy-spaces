@@ -55,6 +55,9 @@ enum Cmd {
     New {
         /// Host name from rex.toml (or endpoint) to create the session on.
         host: Option<String>,
+        /// Starting directory for the new session (local path, or remote path on `host`).
+        #[arg(long, short = 'd', value_name = "DIR")]
+        dir: Option<PathBuf>,
         /// Optional space/session name.
         #[arg(long, short = 'n')]
         name: Option<String>,
@@ -178,7 +181,12 @@ fn main() -> ExitCode {
             explicit_server,
             command,
         }),
-        Cmd::New { host, name, silent } => {
+        Cmd::New {
+            host,
+            dir,
+            name,
+            silent,
+        } => {
             let cfg = RexConfig::load_or_default();
             let server_arg = host.or(explicit_server);
             resolve_target(
@@ -187,7 +195,7 @@ fn main() -> ExitCode {
                 explicit_socket.as_deref(),
                 socket,
             )
-            .and_then(|server| commands::new_space(server, name.as_deref(), silent))
+            .and_then(|server| commands::new_space(server, dir, name.as_deref(), silent))
         }
         Cmd::Attach {
             target,
