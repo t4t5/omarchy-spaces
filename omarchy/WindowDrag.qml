@@ -58,23 +58,10 @@ Scope {
   property real hoverY: 0
   property string hoverSpace: ""
 
-  // Recently ended drag IDs, so an out-of-order `start` arriving after its
-  // `end`/`cancel` is ignored rather than leaving a stuck drag.
-  property var endedIds: ({})
-  property var endedOrder: []
-
-  function recordEnded(id) {
-    if (!id || root.endedIds[id]) return
-    var ids = Object.assign({}, root.endedIds)
-    var order = root.endedOrder.slice()
-    ids[id] = true
-    order.push(id)
-    while (order.length > 32) {
-      delete ids[order.shift()]
-    }
-    root.endedIds = ids
-    root.endedOrder = order
-  }
+  // The last drag that ended, so a `start` that arrives after its own `end`
+  // or `cancel` (they are separate shell calls) is ignored rather than
+  // leaving a stuck drag.
+  property string lastEnded: ""
 
   function dropAt(screenName, x, y) {
     var list = screenName ? root.targets[screenName] : null
@@ -138,7 +125,7 @@ Scope {
     var cmd = Spaces.parseDragCommand(arg)
     if (!cmd) return
     if (cmd.action === "start") {
-      if (root.endedIds[cmd.id]) return
+      if (cmd.id === root.lastEnded) return
       root.clearDrag()
       root.dragId = cmd.id
       root.dragAddress = cmd.address
@@ -147,7 +134,7 @@ Scope {
       poll.start()
       root.pollCursor()
     } else if (cmd.action === "end") {
-      root.recordEnded(cmd.id)
+      root.lastEnded = cmd.id
       if (root.dragId === cmd.id) root.clearDrag()
       else root.setDragTag(cmd.address, false)
       var hit = root.dropAt(cmd.monitor, cmd.x, cmd.y)
@@ -155,7 +142,7 @@ Scope {
         Quickshell.execDetached(["space", "window", "send", hit.space, "--window", cmd.address, "--silent"])
       }
     } else if (cmd.action === "cancel") {
-      root.recordEnded(cmd.id)
+      root.lastEnded = cmd.id
       if (root.dragId === cmd.id) root.clearDrag()
       else root.setDragTag(cmd.address, false)
     }
