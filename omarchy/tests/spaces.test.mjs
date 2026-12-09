@@ -581,6 +581,7 @@ test("parses window drag commands, Hyprland cursorpos, and screen coordinates", 
 
   assert.deepEqual(parseCursorPos("393, 387"), { x: 393, y: 387 })
   assert.deepEqual(parseCursorPos("-12, 48.5\n"), { x: -12, y: 48.5 })
+  assert.deepEqual(parseCursorPos('\n{\n    "x": 422,\n    "y": 410\n'), { x: 422, y: 410 })
   assert.equal(parseCursorPos("bad"), null)
 
   const screens = [
