@@ -235,6 +235,7 @@ mod tests {
             named: false,
             icon: None,
             folder: None,
+            folder_remote: false,
             meta: BTreeMap::new(),
             active: true,
             windows: Some(6),

@@ -7383,3 +7383,31 @@ fn non_terminal_windows_appear_in_ls_events_and_window_ls_with_session() {
     drop(stream);
     drop(watch);
 }
+
+#[test]
+fn remote_space_folder_matching_local_dir_falls_back_to_home_on_launch() {
+    let env = Env::new();
+    let shared = env.dir("Projects/shared");
+    let remote_addr = env.add_terminal("s1:1", &env.home());
+    let remote_pid = 1000 + u32::from_str_radix(remote_addr.trim_start_matches("0x"), 16).unwrap();
+    fs::write(
+        env.cwds().join(format!("{remote_pid}.window")),
+        json!({
+            "folder": shared,
+            "checkout": shared,
+            "remote": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env.set_active("s1:1");
+    env.ok(&["ls"]);
+
+    // Opening a new tab or space from the remote space must not mistake the
+    // coincidentally existing local path for a local folder.
+    env.ok(&["tab", "new"]);
+    env.set_active("s1:1");
+    env.ok(&["new"]);
+    let home = env.home().display().to_string();
+    assert_eq!(env.launched(2), [home.clone(), home]);
+}
