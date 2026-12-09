@@ -282,8 +282,18 @@ Item {
       height: root.barSize
       readonly property bool fadeLeft: root.overflowing && stripFlick.contentX > 1
       readonly property bool fadeRight: root.overflowing && stripFlick.contentX < root.contentWidth - root.viewportWidth - 1
+      // The layer follows the fades a step later, never during a geometry
+      // change: the fades flip as the viewport resizes, and switching the
+      // layer off then deletes its MultiEffect, a geometry listener on this
+      // item, while Qt is still calling a copy of its listeners, so Quickshell
+      // crashes (QTBUG-54732).
+      readonly property bool fadeWanted: stripViewport.fadeLeft || stripViewport.fadeRight
+      property bool fading: false
+      function syncFading() { stripViewport.fading = stripViewport.fadeWanted }
+      onFadeWantedChanged: Qt.callLater(stripViewport.syncFading)
+      Component.onCompleted: Qt.callLater(stripViewport.syncFading)
 
-      layer.enabled: stripViewport.fadeLeft || stripViewport.fadeRight
+      layer.enabled: stripViewport.fading
       layer.effect: MultiEffect {
         maskEnabled: true
         maskSource: fadeMask
@@ -353,7 +363,7 @@ Item {
         visible: false
         width: stripViewport.width
         height: stripViewport.height
-        layer.enabled: stripViewport.fadeLeft || stripViewport.fadeRight
+        layer.enabled: stripViewport.fading
         readonly property real stopSize: Math.min(0.25, root.fadeWidth / Math.max(1, width))
 
         Rectangle {
