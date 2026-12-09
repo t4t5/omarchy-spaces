@@ -37,6 +37,7 @@ Item {
 
   property var sidebar: null
   property var controller: null
+  property var windowDrag: null
   property color foreground: Commons.Color.bar.text
   // How much of it shows, from its left edge.
   property real shownWidth: width
@@ -355,9 +356,11 @@ Item {
           readonly property string icon: picking && root.controller.iconPreview ? root.controller.iconPreview : modelData.icon
           readonly property bool imageIcon: !home && Spaces.isImageIcon(icon)
           readonly property bool home: modelData.id === "home"
-          // A window being dragged would go here if let go of now.
-          readonly property bool dropTarget: !!root.controller && root.controller.dropHover !== ""
-            && root.controller.dropHover === modelData.id && !modelData.active
+          // A window being dragged over this screen's sidebar would go here if let go of now.
+          readonly property bool dropTarget: !!root.windowDrag && !!root.screen
+            && root.windowDrag.hoverScreen === root.screen.name
+            && root.windowDrag.hoverSpace !== ""
+            && root.windowDrag.hoverSpace === modelData.id && !modelData.active
           readonly property color hue: rowItem.home ? root.foreground
             : (Spaces.badgeColor(rowItem.modelData.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
           readonly property bool dragged: root.dragFrom === index
@@ -779,18 +782,19 @@ Item {
     }
   }
 
-  // The space whose row is at a point on this screen, in the screen's own
-  // logical pixels, or "" off the sidebar: where a dragged window was let go
-  // of (Controller.qml, dropWindow).
-  function spaceAt(x, y) {
+  // Whether a point on this screen (in its logical pixels) is over this
+  // sidebar, and which space row it lands on (WindowDrag.qml).
+  function dropAt(x, y) {
     var at = root.mapFromItem(null, x, y)
-    if (at.x < 0 || at.x >= root.shownWidth || at.y < 0 || at.y >= root.height) return ""
+    if (at.x < 0 || at.x >= root.shownWidth || at.y < 0 || at.y >= root.height)
+      return { over: false, space: "" }
     var inList = list.mapFromItem(null, x, y)
-    if (inList.y < 0 || inList.y >= list.height) return ""
+    if (inList.y < 0 || inList.y >= list.height)
+      return { over: true, space: "" }
     var row = list.itemAt(list.contentX + Math.max(0, Math.min(inList.x, list.width - 1)), list.contentY + inList.y)
-    return row && row.modelData ? String(row.modelData.id || "") : ""
+    return { over: true, space: row && row.modelData ? String(row.modelData.id || "") : "" }
   }
 
-  Component.onCompleted: if (root.controller && root.screen) root.controller.addDropTarget(root.screen.name, root)
-  Component.onDestruction: if (root.controller && root.screen) root.controller.removeDropTarget(root.screen.name, root)
+  Component.onCompleted: if (root.windowDrag && root.screen) root.windowDrag.addTarget(root.screen.name, root)
+  Component.onDestruction: if (root.windowDrag && root.screen) root.windowDrag.removeTarget(root.screen.name, root)
 }

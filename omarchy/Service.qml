@@ -75,11 +75,8 @@ Item {
   function renameTab() { controllerItem.renameTab("") }
   function sendTab() { controllerItem.sendTab() }
   function sendWindow(mode) { controllerItem.sendWindow(mode === "silent") }
-  // "<address> <monitor> <x> <y>", from the drop key (hypr/omarchy-spaces.lua).
-  function dropWindow(spot) { controllerItem.dropWindow(spot) }
-  function dragHover(spot) { controllerItem.dragHover(spot) }
-  // Which space a drop at "<monitor> <x> <y>" would go to, to check it.
-  function spaceAt(spot) { return controllerItem.spaceAt(spot) }
+  // Window drag lifecycle ("start ...", "end ...", "cancel ..."), from hypr/omarchy-spaces.lua.
+  function dragWindow(arg) { windowDragItem.handleCommand(arg) }
 
   // What the sidebar and the bars show, for `just stress` to check.
   function shown() {
@@ -93,6 +90,7 @@ Item {
   Base {
     sidebar: sidebarItem
     controller: controllerItem
+    windowDrag: windowDragItem
     look: Spaces.barLook(root.shell ? root.shell.barConfig : null)
     bar: root.shell ? root.shell.bar : null
     spaceWidgets: root.sidebarSlot.widgets
@@ -107,8 +105,9 @@ Item {
     controller: controllerItem
   }
 
-  DragIcon {
-    controller: controllerItem
+  WindowDrag {
+    id: windowDragItem
+    watch: watchItem
   }
 
   IconPicker {

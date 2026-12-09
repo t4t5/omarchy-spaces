@@ -57,20 +57,15 @@ Item {
     if (service) service.sendWindow(arg)
   }
 
+  // Window drag lifecycle ("start ...", "end ...", "cancel ..."), from
+  // `hypr/omarchy-spaces.lua`. Called through `omarchy-shell shell call
+  // com.t4t5.spaces dragWindow`.
+  function dragWindow(arg) {
+    if (service) service.dragWindow(arg)
+  }
+
   // What shows, for `just stress`. Called through `omarchy-shell shell call
   // com.t4t5.spaces shown`.
-  function dropWindow(arg) {
-    if (service) service.dropWindow(arg)
-  }
-
-  function dragHover(arg) {
-    if (service) service.dragHover(arg)
-  }
-
-  function spaceAt(arg) {
-    return service ? service.spaceAt(arg) : ""
-  }
-
   function shown(arg) {
     return service ? service.shown() : ""
   }
