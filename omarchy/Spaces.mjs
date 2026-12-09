@@ -1161,6 +1161,23 @@ export function widgetWidths(widths, room, gap) {
   return widths.map((w) => Math.min(w, cap))
 }
 
+// Splits `sidebar.space.widgets` into those shown right-aligned beside the
+// space's name (`position: "right"` or `"inline"`) and those shown on the line
+// below it (the default).
+export function splitSpaceWidgets(widgets) {
+  const inline = []
+  const below = []
+  for (const entry of toArray(widgets)) {
+    if (!entry) continue
+    const pos = entry.settings && typeof entry.settings.position === "string"
+      ? entry.settings.position.toLowerCase()
+      : ""
+    if (pos === "right" || pos === "inline") inline.push(entry)
+    else below.push(entry)
+  }
+  return { inline, below }
+}
+
 // Total width of positive widget widths placed `gap` apart; zero widths take
 // no gap.
 export function sumWidths(widths, gap) {
@@ -1298,6 +1315,22 @@ export function publicTab(tab) {
     status: status(tab.status),
     apps: apps(tab.apps),
     active: tab.active === true,
+  }
+}
+
+// A sidebar group as a widget sees it.
+export function publicGroup(group) {
+  if (!group) {
+    return { id: "", label: "", icon: "", online: null, status: "", order: 0, canCreate: false }
+  }
+  return {
+    id: String(group.id || ""),
+    label: group.label ? String(group.label) : groupName(group.id),
+    icon: typeof group.icon === "string" ? group.icon : "",
+    online: typeof group.online === "boolean" ? group.online : null,
+    status: typeof group.status === "string" ? group.status : "",
+    order: number(group.order),
+    canCreate: Array.isArray(group.newCommand) && group.newCommand.length > 0 && group.online !== false,
   }
 }
 
@@ -1557,6 +1590,52 @@ export function spaceGroup(row) {
   return value
 }
 
+// The parent space id a space names (`meta.parent`), or "" for top-level.
+// `home` never has a parent.
+export function spaceParent(row) {
+  if (!row || row.id === "home") return ""
+  const value = row.meta && typeof row.meta.parent === "string" ? row.meta.parent.trim() : ""
+  return value && value !== "home" && value !== row.id ? value : ""
+}
+
+// Computes each space's effective `{ parent, depth }` among `rows`. A parent
+// only counts when it exists in `rows`, shares the same group, and doesn't
+// form a cycle (mirroring `live::order_spaces` in Rust).
+export function spaceHierarchy(rows) {
+  const list = Array.isArray(rows) ? rows : []
+  const byId = new Map()
+  for (const row of list) {
+    if (row && row.id) byId.set(row.id, row)
+  }
+  const out = new Map()
+  for (const row of list) {
+    if (!row || !row.id) continue
+    const group = spaceGroup(row)
+    let depth = 0
+    let directParent = ""
+    let cursor = row
+    const seen = new Set([row.id])
+    while (true) {
+      const pid = spaceParent(cursor)
+      if (!pid || seen.has(pid)) {
+        if (pid && seen.has(pid)) {
+          depth = 0
+          directParent = ""
+        }
+        break
+      }
+      const p = byId.get(pid)
+      if (!p || spaceGroup(p) !== group) break
+      if (depth === 0) directParent = pid
+      depth++
+      seen.add(pid)
+      cursor = p
+    }
+    out.set(row.id, { parent: directParent, depth })
+  }
+  return out
+}
+
 // Whether the sidebar should show group headers.
 export function hasGroups(rows, groups) {
   if (Array.isArray(groups) && groups.length > 0) return true
@@ -1600,17 +1679,26 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
       kind: "space",
       key: "space:" + row.id,
       group: spaceGroup(row),
+      parent: "",
+      depth: 0,
       row,
     }))
   }
-  const reported = Array.isArray(groups) ? groups : []
-  if (!hasGroups(list, reported)) {
-    return list.map((row) => ({
+  const hierarchy = spaceHierarchy(list)
+  const spaceItem = (row, group) => {
+    const info = hierarchy.get(row.id) || { parent: "", depth: 0 }
+    return {
       kind: "space",
       key: "space:" + row.id,
-      group: "",
+      group,
+      parent: info.parent,
+      depth: info.depth,
       row,
-    }))
+    }
+  }
+  const reported = Array.isArray(groups) ? groups : []
+  if (!hasGroups(list, reported)) {
+    return list.map((row) => spaceItem(row, ""))
   }
   const collapsed = new Set(Array.isArray(collapsedIds) ? collapsedIds.map(String) : [])
 
@@ -1656,7 +1744,7 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
       count: mine.length,
     })
     for (const row of isCollapsed ? [] : mine) {
-      out.push({ kind: "space", key: "space:" + row.id, group: section.id, row })
+      out.push(spaceItem(row, section.id))
     }
     if (!isCollapsed && mine.length === 0 && section.newCommand.length > 0 && section.online !== false) {
       out.push({
@@ -1684,25 +1772,23 @@ export function itemIndexOfSpace(items, spaceId) {
   return items.findIndex((item) => item && item.kind === "space" && item.row && item.row.id === spaceId)
 }
 
-// The `[min, max]` contiguous range of draggable space items in the same group
-// as `items[from]`. `home` stays pinned and cannot be dragged or passed over.
+// The `[min, max]` contiguous range of draggable space items for `items[from]`:
+// children stay among their siblings under the same parent; top-level spaces
+// stay within their group. `home` stays pinned and cannot be dragged or passed over.
 export function groupDragBounds(items, from) {
   if (!Array.isArray(items) || from < 0 || from >= items.length) return null
   const item = items[from]
   if (!item || item.kind !== "space" || !item.row || item.row.id === "home") return null
   const group = item.group
+  const parent = item.parent || ""
+  const sameScope = (other) => {
+    if (!other || other.kind !== "space" || !other.row || other.row.id === "home" || other.group !== group) return false
+    return parent ? (other.parent || "") === parent : true
+  }
   let min = from
-  while (min > 0) {
-    const prev = items[min - 1]
-    if (!prev || prev.kind !== "space" || prev.group !== group || prev.row.id === "home") break
-    min--
-  }
+  while (min > 0 && sameScope(items[min - 1])) min--
   let max = from
-  while (max + 1 < items.length) {
-    const next = items[max + 1]
-    if (!next || next.kind !== "space" || next.group !== group) break
-    max++
-  }
+  while (max + 1 < items.length && sameScope(items[max + 1])) max++
   return { min, max }
 }
 

@@ -158,8 +158,14 @@ Item {
   readonly property real expansion: Math.max(0, Math.min(1,
     (root.shownWidth - root.sidebar.railWidth) / Math.max(1, root.sidebar.panelWidth - root.sidebar.railWidth)))
   // Every row is a cell tall, so collapsed, each icon's box is square; with
-  // widgets, tall enough for them under the name too.
-  readonly property bool hasWidgets: root.widgets.length > 0
+  // widgets below the name, tall enough for them too. Inline widgets sit
+  // beside the name without adding height.
+  readonly property var splitWidgets: Spaces.splitSpaceWidgets(root.widgets)
+  readonly property var belowWidgets: root.splitWidgets.below
+  readonly property var inlineWidgets: root.splitWidgets.inline
+  readonly property bool hasWidgets: root.belowWidgets.length > 0
+  readonly property bool hasInlineWidgets: root.inlineWidgets.length > 0
+  readonly property bool hasAnyWidgets: root.hasWidgets || root.hasInlineWidgets
   readonly property int detailHeight: Math.ceil(detailMetrics.height)
   readonly property int widgetGap: Style.spacing.md
   readonly property int rowHeight: root.hasWidgets
@@ -384,6 +390,20 @@ Item {
           readonly property bool isEmpty: kind === "empty"
           readonly property bool isSpace: kind === "space"
           readonly property var row: isSpace ? modelData.row : null
+          readonly property int depth: isSpace ? Math.min(3, Number(modelData.depth) || 0) : 0
+          readonly property bool nested: isSpace && depth > 0
+          readonly property bool bareNestedIcon: nested && !!icon && !imageIcon
+          // Collapsed, every space centres its badge on the rail. Expanded, a
+          // nested child aligns its icon flush with its parent's text (`root.textX`)
+          // with tight spacing before its own label.
+          readonly property real collapsedBadgeX: (root.slot - root.badgeSize) / 2
+          readonly property real expandedBadgeW: bareNestedIcon ? Math.round(root.badgeSize * 0.58) : root.badgeSize
+          readonly property real expandedBadgeX: nested ? root.textX + (depth - 1) * (expandedBadgeW + Style.spacing.sm) : collapsedBadgeX
+          readonly property real badgeX: collapsedBadgeX + (expandedBadgeX - collapsedBadgeX) * root.expansion
+          readonly property real badgeW: root.badgeSize + (expandedBadgeW - root.badgeSize) * root.expansion
+          readonly property real labelLeft: nested
+            ? root.textX + (expandedBadgeX + expandedBadgeW + Style.spacing.xs - root.textX) * root.expansion
+            : root.textX
           readonly property int groupTopGap: isGroup && !modelData.first ? Style.spacing.xs : 0
 
           readonly property bool selected: isSpace && !!row && row.id === root.sidebar.selectedSpaceId
@@ -405,7 +425,7 @@ Item {
             : (Spaces.badgeColor(row.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
           readonly property bool dragged: isSpace && root.dragFrom === index
           // The space as its widgets see it.
-          readonly property var space: isSpace && root.hasWidgets ? Spaces.publicSpaceRow(row) : null
+          readonly property var space: isSpace && root.hasAnyWidgets ? Spaces.publicSpaceRow(row) : null
           // Aside, to open the gap a dragged row would drop into.
           property real shift: isSpace ? Spaces.dragShift(index, root.dragFrom, root.dragTo, root.pitch) : 0
           Behavior on shift { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
@@ -661,15 +681,19 @@ Item {
 
             // Its badge: two letters on a tint of its colour, or the icon you
             // picked for it, a glyph in its colour or an emoji; a house for
-            // home, which is no folder's.
+            // home, which is no folder's. Nested children with a glyph/emoji
+            // drop the badge box as the sidebar expands so the icon sits
+            // aligned with the parent's text right beside the child's label.
             Rectangle {
               id: badge
-              x: (root.slot - width) / 2
+              x: entryItem.badgeX
               anchors.verticalCenter: parent.verticalCenter
-              width: root.badgeSize
+              width: entryItem.badgeW
               height: root.badgeSize
               radius: root.sidebar.badgeRadius
-              color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b, entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
+              color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b,
+                (entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
+                * (entryItem.bareNestedIcon ? (1 - root.expansion) : 1))
               opacity: !!entryItem.row && entryItem.row.active ? 1 : 1 - 0.45 * (1 - root.expansion)
 
               // The space you're in, on the rail: bordered in the theme's
@@ -706,8 +730,9 @@ Item {
                 anchors.fill: parent
                 // A house (nf-md-home_outline).
                 text: entryItem.home ? "\u{f06a1}" : (!entryItem.imageIcon && entryItem.icon) || Spaces.monogram(entryItem.row ? entryItem.row.label : "")
-                color: entryItem.hue
-                opacity: entryItem.home ? 0.8 : 1
+                color: entryItem.bareNestedIcon && root.expansion > 0.5 ? root.foreground : entryItem.hue
+                opacity: entryItem.home ? 0.8
+                  : (entryItem.bareNestedIcon && root.expansion > 0.5 ? (!!entryItem.row && entryItem.row.active ? 0.85 : 0.55) : 1)
                 font.family: root.fontFamily
                 font.pixelSize: entryItem.home ? Style.font.icon
                   : letters ? Math.round(root.badgeSize * 0.42)
@@ -729,14 +754,15 @@ Item {
 
             // Its name, centred, or above its widgets when any of them shows.
             Item {
+              id: labelArea
               anchors.fill: parent
-              anchors.leftMargin: root.textX
+              anchors.leftMargin: entryItem.labelLeft
               anchors.rightMargin: Style.spacing.rowPaddingX
               opacity: root.textShown
 
               Text {
                 id: nameText
-                width: parent.width
+                width: Math.max(20, parent.width - (inlineDetails.shown ? inlineDetails.width + Style.spacing.sm : 0))
                 anchors.verticalCenter: parent.verticalCenter
                 anchors.verticalCenterOffset: details.shown ? -(root.detailHeight + Style.spacing.xxs) / 2 : 0
                 textFormat: Text.PlainText
@@ -781,6 +807,58 @@ Item {
                 }
               }
 
+              // Inline widgets (`position: "right"` / `"inline"`), right-aligned
+              // beside the space's name, hidden while renaming.
+              Item {
+                id: inlineDetails
+                visible: root.hasInlineWidgets && !entryItem.renaming
+                anchors.right: parent.right
+                anchors.verticalCenter: nameText.verticalCenter
+                readonly property real budget: Math.max(0, Math.floor(labelArea.width * 0.48))
+                property int revision: 0
+                readonly property var naturals: {
+                  var revision = inlineDetails.revision
+                  var out = []
+                  for (var i = 0; i < inlineHosts.count; i++) {
+                    var host = inlineHosts.itemAt(i)
+                    out.push(host ? host.natural : 0)
+                  }
+                  return out
+                }
+                readonly property var widths: Spaces.widgetWidths(inlineDetails.naturals, inlineDetails.budget, root.widgetGap)
+                readonly property real totalWidth: Spaces.sumWidths(inlineDetails.widths, root.widgetGap)
+                readonly property bool shown: visible && inlineDetails.totalWidth > 0
+                width: inlineDetails.totalWidth
+                height: root.detailHeight
+                clip: true
+
+                Repeater {
+                  id: inlineHosts
+                  model: root.inlineWidgets
+                  onItemAdded: inlineDetails.revision++
+                  onItemRemoved: inlineDetails.revision++
+
+                  SpaceWidget {
+                    required property var modelData
+                    required property int index
+                    entry: modelData
+                    space: entryItem.space
+                    maxWidth: inlineDetails.budget
+                    quiet: !entryItem.isSpace || !entryItem.row || entryItem.row.id !== (root.sidebar.shownRows.length > 0 ? root.sidebar.shownRows[0].id : "")
+                    x: {
+                      var at = 0
+                      for (var i = 0; i < index; i++) {
+                        var w = inlineDetails.widths[i] || 0
+                        if (w > 0) at += w + root.widgetGap
+                      }
+                      return at
+                    }
+                    width: inlineDetails.widths[index] || 0
+                    height: inlineDetails.height
+                  }
+                }
+              }
+
               // Its widgets, side by side, each as wide as it gets
               // (Spaces.widgetWidths); one that takes none takes no gap either.
               Item {
@@ -808,7 +886,7 @@ Item {
 
                 Repeater {
                   id: hosts
-                  model: root.widgets
+                  model: root.belowWidgets
                   onItemAdded: details.revision++
                   onItemRemoved: details.revision++
 

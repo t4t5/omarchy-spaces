@@ -64,6 +64,9 @@ enum Cmd {
         /// Create the space without switching focus to it.
         #[arg(long)]
         silent: bool,
+        /// Print the created space as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Attach interactively to a Rex block or session (run inside `space ... --exec`).
     Attach {
@@ -186,6 +189,7 @@ fn main() -> ExitCode {
             dir,
             name,
             silent,
+            json,
         } => {
             let cfg = RexConfig::load_or_default();
             let server_arg = host.or(explicit_server);
@@ -195,7 +199,7 @@ fn main() -> ExitCode {
                 explicit_socket.as_deref(),
                 socket,
             )
-            .and_then(|server| commands::new_space(server, dir, name.as_deref(), silent))
+            .and_then(|server| commands::new_space(server, dir, name.as_deref(), silent, json))
         }
         Cmd::Attach {
             target,

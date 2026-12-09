@@ -1467,7 +1467,7 @@ fn new_passes_explicit_dir_to_rex_session_create() {
         .arg(&sock)
         .args(["new", "--dir"])
         .arg(&workdir)
-        .arg("--silent")
+        .args(["--silent", "--json"])
         .env("SPACES_BIN", &fake_space)
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()
@@ -1478,6 +1478,10 @@ fn new_passes_explicit_dir_to_rex_session_create() {
         String::from_utf8_lossy(&out.stderr)
     );
     server.join().unwrap();
+
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["id"], "s7");
+    assert_eq!(created["tab"], "s7:1");
 
     let calls = fs::read_to_string(&space_log).unwrap();
     assert!(

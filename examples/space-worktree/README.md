@@ -3,6 +3,7 @@
 Creates a git worktree from a space's repository and opens it in a new space, whether the space is on this computer or on a remote [Herdr](../../docs/guide/herdr.md) or [Rex](../../docs/guide/rex.md) host. It's an example of a custom entry in the space right-click menu (`[[menu.space]]` in `~/.config/omarchy-spaces/config.toml`).
 
 - Prompts for a branch name with `omarchy-menu-input`, checks out an existing local or `origin` branch or creates a new one from `HEAD`, and places the worktree under `~/.worktrees/<repo>/<branch>` (override with `SPACE_WORKTREE_DIR`).
+- Tags the new space with `parent` (`space meta set -s <new> parent <repo-space>`) and a branch icon (`󰘬`) so it nests directly under its repository space in the sidebar.
 - Detects remote spaces from `space meta get` (`herdr.machine` or `rex.host`), creates the worktree on that host over SSH, and opens the new space there with `space herdr new <host> --dir <path>` or `space rex new <host> --dir <path>`.
 - `space-worktree rm` removes a linked worktree (refusing to touch a main checkout or a dirty worktree unless `--force` is passed) and closes its space.
 

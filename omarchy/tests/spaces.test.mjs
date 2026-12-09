@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, splitSpaceWidgets, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, publicGroup, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, spaceParent, spaceHierarchy, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -964,4 +964,65 @@ test("parses custom menu entries and inserts them before Close", () => {
   assert.equal(tabMenu[2].label, "Open terminal here")
   assert.equal(tabMenu[2].separatorBefore, false)
   assert.equal(tabMenu[3].separatorBefore, true)
+})
+
+test("nests spaces by meta.parent, bounds sibling drags, and splits inline space widgets", () => {
+  const rows = [
+    { id: "home", label: "home", meta: { parent: "s1" } },
+    { id: "s1", label: "repo", meta: {} },
+    { id: "s2", label: "wt-a", meta: { parent: "s1" } },
+    { id: "s3", label: "wt-b", meta: { parent: "s1" } },
+    { id: "s4", label: "orphan", meta: { parent: "missing" } },
+    { id: "r1", label: "remote", meta: { group: "herdr.hal-1", parent: "s1" } },
+    { id: "r2", label: "remote-wt", meta: { group: "herdr.hal-1", parent: "r1" } },
+  ]
+  assert.equal(spaceParent(rows[0]), "", "home never has a parent")
+  assert.equal(spaceParent(rows[2]), "s1")
+
+  const hierarchy = spaceHierarchy(rows)
+  assert.deepEqual(hierarchy.get("s1"), { parent: "", depth: 0 })
+  assert.deepEqual(hierarchy.get("s2"), { parent: "s1", depth: 1 })
+  assert.deepEqual(hierarchy.get("s4"), { parent: "", depth: 0 })
+  assert.deepEqual(hierarchy.get("r1"), { parent: "", depth: 0 }, "cross-group parent ignored")
+  assert.deepEqual(hierarchy.get("r2"), { parent: "r1", depth: 1 })
+
+  // Cycles fall back to depth 0.
+  const cyc = spaceHierarchy([
+    { id: "a", meta: { parent: "b" } },
+    { id: "b", meta: { parent: "a" } },
+  ])
+  assert.deepEqual(cyc.get("a"), { parent: "", depth: 0 })
+  assert.deepEqual(cyc.get("b"), { parent: "", depth: 0 })
+
+  const items = sidebarItems(rows, [{ id: "herdr.hal-1", label: "hal-1", online: true, newCommand: ["space", "herdr", "new", "hal-1"] }], [], "")
+  const s2Idx = itemIndexOfSpace(items, "s2")
+  const s3Idx = itemIndexOfSpace(items, "s3")
+  assert.equal(items[s2Idx].depth, 1)
+  assert.equal(items[s2Idx].parent, "s1")
+  assert.deepEqual(groupDragBounds(items, s2Idx), { min: s2Idx, max: s3Idx }, "children drag within their sibling block")
+
+  // Searching flattens depth to 0.
+  const searched = sidebarItems(rows, [], [], "wt")
+  assert.ok(searched.every((item) => item.depth === 0))
+
+  // Public group shape for custom sidebar widgets.
+  assert.deepEqual(publicGroup({ id: "herdr.hal-1", label: "hal-1", icon: "󰒋", online: true, status: "", order: 1, newCommand: ["space-herdr", "new", "hal-1"] }), {
+    id: "herdr.hal-1",
+    label: "hal-1",
+    icon: "󰒋",
+    online: true,
+    status: "",
+    order: 1,
+    canCreate: true,
+  })
+  assert.equal(publicGroup({ id: "herdr.hal-1", online: false, newCommand: ["space-herdr", "new", "hal-1"] }).canCreate, false)
+
+  // Inline vs below space widgets.
+  const split = splitSpaceWidgets([
+    { id: "git-inline", settings: { type: "qml", position: "right" } },
+    { id: "git-inline2", settings: { type: "qml", position: "inline" } },
+    { id: "git-below", settings: { type: "qml" } },
+  ])
+  assert.deepEqual(split.inline.map((w) => w.id), ["git-inline", "git-inline2"])
+  assert.deepEqual(split.below.map((w) => w.id), ["git-below"])
 })

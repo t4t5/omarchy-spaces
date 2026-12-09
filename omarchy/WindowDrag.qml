@@ -31,17 +31,24 @@ Scope {
     return runtime && sig ? runtime + "/hypr/" + sig + "/.socket.sock" : ""
   }
 
-  // Each screen's sidebar list, by screen name (SidebarList.qml).
+  // Each screen's sidebar drop targets (SidebarList or custom sidebar widgets
+  // exposing `dropAt(x, y)`), by screen name.
   property var targets: ({})
   function addTarget(name, list) {
+    if (!name || !list) return
     var next = Object.assign({}, root.targets)
-    next[name] = list
+    var current = Array.isArray(next[name]) ? next[name].slice() : []
+    if (current.indexOf(list) < 0) current.push(list)
+    next[name] = current
     root.targets = next
   }
   function removeTarget(name, list) {
-    if (root.targets[name] !== list) return
+    var current = root.targets[name]
+    if (!Array.isArray(current)) return
+    var filtered = current.filter(function(item) { return item !== list })
     var next = Object.assign({}, root.targets)
-    delete next[name]
+    if (filtered.length > 0) next[name] = filtered
+    else delete next[name]
     root.targets = next
   }
 
@@ -65,7 +72,17 @@ Scope {
 
   function dropAt(screenName, x, y) {
     var list = screenName ? root.targets[screenName] : null
-    return list ? list.dropAt(x, y) : { over: false, space: "" }
+    if (!Array.isArray(list)) return { over: false, space: "" }
+    var over = false
+    for (var i = 0; i < list.length; i++) {
+      var target = list[i]
+      if (!target || typeof target.dropAt !== "function") continue
+      var hit = target.dropAt(x, y)
+      if (!hit) continue
+      if (hit.space) return { over: true, space: String(hit.space) }
+      if (hit.over) over = true
+    }
+    return { over: over, space: "" }
   }
 
   function setDragTag(address, on) {

@@ -166,6 +166,7 @@ pub fn new_space(
     dir: Option<PathBuf>,
     name: Option<&str>,
     silent: bool,
+    json: bool,
 ) -> Result<()> {
     log_in_again(&server);
     let dir = dir.filter(|d| !d.as_os_str().is_empty());
@@ -214,6 +215,20 @@ pub fn new_space(
     if let Some(ref host) = server.host {
         let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
         let _ = spaces::set_meta(&created.id, GROUP_META_KEY, &spaces::host_group(host));
+    }
+    if json {
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer_pretty(
+            &mut out,
+            &serde_json::json!({
+                "version": 1,
+                "id": created.id,
+                "tab": created.tab,
+                "session": session_id,
+                "block": block_id,
+            }),
+        )?;
+        writeln!(out)?;
     }
     Ok(())
 }

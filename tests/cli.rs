@@ -7472,3 +7472,45 @@ fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
     assert!(saw_updated, "space watch should reload custom menus live");
     drop(watch);
 }
+
+#[test]
+fn meta_parent_nests_children_below_their_parent_and_reorders_cleanly() {
+    let env = Env::new();
+    let repo = env.dir("Projects/repo");
+    let other = env.dir("Projects/other");
+    let wt1 = env.dir("Projects/wt-1");
+    let wt2 = env.dir("Projects/wt-2");
+    env.add_terminal("s1:1", &repo);
+    env.add_terminal("s2:1", &other);
+    env.add_terminal("s3:1", &wt1);
+    env.add_terminal("s4:1", &wt2);
+
+    // Home and self-parent are rejected.
+    assert!(
+        env.fails(&["meta", "set", "-s", "home", "parent", "s1"])
+            .contains("home can't have a parent")
+    );
+    assert!(
+        env.fails(&["meta", "set", "-s", "s1", "parent", "s1"])
+            .contains("can't be its own parent")
+    );
+
+    // Nest s3 and s4 under s1: they move directly below s1, ahead of s2.
+    env.ok(&["meta", "set", "-s", "s3", "parent", "s1"]);
+    env.ok(&["meta", "set", "-s", "s4", "parent", "s1"]);
+
+    let ids = || -> Vec<String> {
+        env.ls_json()
+            .into_iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(), ["home", "s1", "s3", "s4", "s2"]);
+
+    // Reordering a child among its siblings works; reordering parent carries children.
+    env.ok(&["reorder", "s4", "2"]);
+    assert_eq!(ids(), ["home", "s1", "s4", "s3", "s2"]);
+
+    env.ok(&["reorder", "s1", "4"]);
+    assert_eq!(ids(), ["home", "s2", "s1", "s4", "s3"]);
+}

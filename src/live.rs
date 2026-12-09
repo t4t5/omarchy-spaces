@@ -747,12 +747,17 @@ pub(crate) fn rows(
         .collect();
     ids.sort_by_cached_key(|id| {
         let entry = store.get(id);
-        (
-            group_rank(entry.and_then(|e| group_of(&e.meta)), groups),
-            entry.map_or(0, |e| e.order),
-            id.clone(),
-        )
+        (entry.map_or(0, |e| e.order), id.clone())
     });
+    let group_map: HashMap<&str, &str> = ids
+        .iter()
+        .filter_map(|id| Some((id.as_str(), group_of(&store.get(id)?.meta)?)))
+        .collect();
+    let parent_map: HashMap<&str, &str> = ids
+        .iter()
+        .filter_map(|id| Some((id.as_str(), parent_of(&store.get(id)?.meta)?)))
+        .collect();
+    let ids = order_spaces(&ids, &group_map, &parent_map, groups);
 
     let row = |id: &str,
                label: String,
@@ -832,12 +837,102 @@ pub(crate) fn rows(
 /// remote machine's (`groups/<id>.json`).
 pub(crate) const GROUP_META: &str = "group";
 
+/// The space `meta` key that nests a space under another space (such as a
+/// worktree under its repository space).
+pub(crate) const PARENT_META: &str = "parent";
+
 /// The group a space's `meta` puts it in, or `None` for this computer's.
 pub(crate) fn group_of(meta: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
     meta.get(GROUP_META)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|g| !g.is_empty())
+}
+
+/// The parent space id a space's `meta` names, or `None` for top-level spaces.
+pub(crate) fn parent_of(meta: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
+    meta.get(PARENT_META)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != HOME)
+}
+
+/// Orders `ids` (already in relative order within each group/parent) so each
+/// group's spaces sit together (`group_rank`) and each space's children
+/// (`meta.parent`) follow directly after their parent, keeping their relative
+/// order. Parents that don't exist, belong to another group, or form a cycle
+/// are ignored so their spaces stay visible at top level.
+pub(crate) fn order_spaces(
+    ids: &[String],
+    group_of: &HashMap<&str, &str>,
+    parent_of: &HashMap<&str, &str>,
+    groups: &[GroupReport],
+) -> Vec<String> {
+    let mut grouped = ids.to_vec();
+    grouped.sort_by_cached_key(|id| group_rank(group_of.get(id.as_str()).copied(), groups));
+
+    let present: HashSet<&str> = grouped.iter().map(String::as_str).collect();
+    let valid_parent = |id: &str| -> Option<&str> {
+        let raw = *parent_of.get(id)?;
+        if raw == id || !present.contains(raw) || group_of.get(raw) != group_of.get(id) {
+            return None;
+        }
+        // Reject cycles: walk ancestors and stop if we reach `id` again.
+        let mut cursor = raw;
+        let mut seen = HashSet::from([id]);
+        while seen.insert(cursor) {
+            let Some(&next) = parent_of.get(cursor) else {
+                break;
+            };
+            if next == id {
+                return None;
+            }
+            if !present.contains(next) || group_of.get(next) != group_of.get(id) {
+                break;
+            }
+            cursor = next;
+        }
+        Some(raw)
+    };
+
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut roots: Vec<&str> = Vec::new();
+    for id in &grouped {
+        match valid_parent(id) {
+            Some(parent) => children.entry(parent).or_default().push(id.as_str()),
+            None => roots.push(id.as_str()),
+        }
+    }
+
+    fn emit(
+        id: &str,
+        children: &HashMap<&str, Vec<&str>>,
+        visited: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !visited.insert(id.to_string()) {
+            return;
+        }
+        out.push(id.to_string());
+        if let Some(kids) = children.get(id) {
+            for &kid in kids {
+                emit(kid, children, visited, out);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    let mut visited = HashSet::with_capacity(grouped.len());
+    for root in roots {
+        emit(root, &children, &mut visited, &mut out);
+    }
+    // Safety net: append anything missed (e.g. an unreachable cycle component).
+    for id in &grouped {
+        if visited.insert(id.clone()) {
+            out.push(id.clone());
+        }
+    }
+    out
 }
 
 /// Where a group comes among the spaces, so each group's spaces sit together

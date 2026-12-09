@@ -58,6 +58,9 @@ enum Cmd {
         /// Create the space without switching focus to it.
         #[arg(long)]
         silent: bool,
+        /// Print the created space as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Attach interactively to a Herdr terminal (run inside `space ... --exec`).
     Attach {
@@ -156,12 +159,14 @@ fn main() -> ExitCode {
             dir,
             name,
             silent,
+            json,
         } => commands::new_space(
             cli.session,
             machine.as_deref(),
             dir,
             name.as_deref(),
             silent,
+            json,
         ),
         Cmd::Attach {
             target,

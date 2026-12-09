@@ -29,7 +29,7 @@ Given no `-- <cmd...>` and not `--silent`, `space new` runs the `[new_space]` co
 
 Spaces keeps the spaces in one order, which the sidebar shows, `space ls` lists, and `space next`, `space prev`, `space go --nth` and `next`/`prev` in `space tab send` and `space window send` follow. `home` comes first, then the spaces in the places `space reorder` gives them, new ones last.
 
-A space whose `meta` has a `group` (`space meta set group rex.hal-1`) is kept with its group's spaces: this computer's come first, then each group a session provider reports (see [Sidebar groups](../internals/session-providers.md#sidebar-groups-groupsidjson-and-metagroup)), then any other groups, by name. `space reorder` moves a space only among its group's: past them, it stops at their end. A sidebar can fold a group, but the keys still go to its spaces.
+A space whose `meta` has a `group` (`space meta set group rex.hal-1`) is kept with its group's spaces: this computer's come first, then each group a session provider reports (see [Sidebar groups](../internals/session-providers.md#sidebar-groups-groupsidjson-and-metagroup)), then any other groups, by name. A space whose `meta` has a `parent` (`space meta set parent s1`) stays directly below that parent space (as long as the parent exists and is in the same group), indented beneath it in the sidebar. `space reorder` moves a space only among its group's (and moves children within their parent's children, or carries children along when their parent moves). A sidebar can fold a group, but the keys still go to its spaces.
 
 To order the spaces some other way, such as by name, run `space reorder` from a script over `space ls --json`.
 
@@ -67,7 +67,7 @@ Together, `ls --json` and `go` make a window finder: [`examples/space-find-windo
 
 ## Data of your own
 
-A space can hold data for your scripts and agents: any JSON, by key. It shows in `space ls --json` and `space events`, and comes back after a restart. Spaces itself reads only `group`, which puts the space in a group, such as a remote machine's (see [Order](#order)).
+A space can hold data for your scripts and agents: any JSON, by key. It shows in `space ls --json` and `space events`, and comes back after a restart. Spaces itself reads only `group` (which puts the space in a sidebar group, such as a remote machine's) and `parent` (which nests the space directly below another space; see [Order](#order)).
 
 ```sh
 space meta get [key]          # all of a space's data, or one key's

@@ -54,6 +54,7 @@ Item {
     screenName: root.screenName
     sidebar: root.sidebar
     controller: root.controller
+    windowDrag: root.windowDrag
     screenOf: function() { return root.screen }
     // The base's window covers its screen.
     windowTop: function() { return 0 }
@@ -61,13 +62,18 @@ Item {
 
   // What a widget of yours gets as `sidebar`: whether the sidebar is expanded
   // on its screen, how far (from 0 on the rail to 1), how wide the rail's
-  // column of icons is, and how much of the block shows as it slides.
+  // column of icons is, how much of the block shows as it slides, and the
+  // sidebar's search state.
   QtObject {
     id: sidebarApi
     readonly property bool opened: root.expandedHere
     readonly property real expansion: root.expansion
     readonly property int slot: root.slot
     readonly property real visibleWidth: root.highlightWidth
+    readonly property bool searching: !!root.sidebar && root.sidebar.searching
+    readonly property string filterText: root.sidebar ? root.sidebar.filterText : ""
+    readonly property string selectedSpaceId: root.sidebar ? root.sidebar.selectedSpaceId : ""
+    function endSearch() { if (root.sidebar) root.sidebar.endSearch() }
   }
 
   // A widget of yours: a plugin's bar widget by its id, or a QML module of
@@ -86,6 +92,27 @@ Item {
       return widgets && widgets[host.entry.id] ? widgets[host.entry.id].component : null
     }
     readonly property var item: registryLoader.item || moduleLoader.item
+    property var registeredDropTarget: null
+
+    function syncDropTarget() {
+      var next = host.item && typeof host.item.dropAt === "function" ? host.item : null
+      if (host.registeredDropTarget === next) return
+      if (host.registeredDropTarget && root.windowDrag && root.screenName) {
+        root.windowDrag.removeTarget(root.screenName, host.registeredDropTarget)
+      }
+      host.registeredDropTarget = next
+      if (next && root.windowDrag && root.screenName) {
+        root.windowDrag.addTarget(root.screenName, next)
+      }
+    }
+
+    onItemChanged: host.syncDropTarget()
+    Component.onDestruction: {
+      if (host.registeredDropTarget && root.windowDrag && root.screenName) {
+        root.windowDrag.removeTarget(root.screenName, host.registeredDropTarget)
+      }
+      host.registeredDropTarget = null
+    }
 
     Loader {
       id: registryLoader

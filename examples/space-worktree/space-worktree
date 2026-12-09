@@ -190,8 +190,16 @@ if ! wt_path=$(run_on_target "$add_script" "$space_dir" "$branch" "$base" "${SPA
 fi
 [[ -n $wt_path ]] || die "couldn't determine worktree path"
 
+parent_id=$(jq -r --arg fallback "$space_id" '.parent // $fallback' <<<"$meta")
+
 case "$provider" in
-  herdr) exec space herdr new "$remote_name" --dir "$wt_path" ;;
-  rex)   exec space rex new "$remote_name" --dir "$wt_path" ;;
-  local) exec space new "$wt_path" ;;
+  herdr) created=$(space herdr new "$remote_name" --dir "$wt_path" --json) ;;
+  rex)   created=$(space rex new "$remote_name" --dir "$wt_path" --json) ;;
+  local) created=$(space new "$wt_path" --json) ;;
 esac
+
+new_id=$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)
+if [[ -n $new_id ]]; then
+  space meta set -s "$new_id" parent "$parent_id" >/dev/null 2>&1 || true
+  space icon "$new_id" "󰘬" >/dev/null 2>&1 || true
+fi

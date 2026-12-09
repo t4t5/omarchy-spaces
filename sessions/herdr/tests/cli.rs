@@ -917,15 +917,18 @@ if args[:1] == ["new"]:
     assert!(add.status.success(), "{add:?}");
     assert_eq!(String::from_utf8_lossy(&add.stdout).trim(), "vps");
 
-    // 2. `space-herdr new vps --dir /srv/wt --name srv --silent` creates remote terminal in /srv/wt + space with group meta.
+    // 2. `space-herdr new vps --dir /srv/wt --name srv --silent --json` creates remote terminal in /srv/wt + space with group meta and prints JSON.
     let new = Command::new(space_herdr_bin())
-        .args(["new", "vps", "--dir", "/srv/wt", "--name", "srv", "--silent"])
+        .args(["new", "vps", "--dir", "/srv/wt", "--name", "srv", "--silent", "--json"])
         .env("SPACES_HC_BIN", &mock_hc)
         .env("SPACES_BIN", &mock_space)
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()
         .unwrap();
     assert!(new.status.success(), "{new:?}");
+    let created: Value = serde_json::from_slice(&new.stdout).unwrap();
+    assert_eq!(created["id"], "s2");
+    assert_eq!(created["tab"], "s2:1");
     let hc_calls = read_jsonl(&hc_log);
     let run_call = hc_calls
         .iter()

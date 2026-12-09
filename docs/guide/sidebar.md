@@ -100,14 +100,16 @@ A widget for `tabsWidget` is an ordinary bar widget: Spaces sets `bar`, `moduleN
 - `space`: the space shown on this screen, `{ id, label, named, icon, folder, meta, status, terminals }`. `icon` is a glyph, emoji, image path, or `""`; `folder` is the space's folder path or `""`; `meta` is its metadata object (`space meta`); `status` is `""`, `"working"`, `"done"` or `"waiting"`; `terminals` is its terminal windows, each `{ address, tab, folder, program, label, title, status, statusChangedAt }`. A terminal's `title` is its window's title, and `statusChangedAt` when its `status` last changed, in milliseconds since 1970 (`0` with no status). Spaces counts that from when it started watching, so it starts over when the shell restarts.
 - `spaces`: every space in sidebar order, each `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }`.
 - `tabs`: its tabs, each `{ id, slot, label, named, status, apps, active }`. `slot` is the tab's number; `status` is `""`, `"working"`, `"done"` or `"waiting"`; `apps` are the apps open in it, each once, last used first, as `{ class, program }` (`program` is what runs in a terminal, `""` when there's none).
+- `groups` and `collapsedGroups`: reported sidebar groups (each `{ id, label, icon, online, status, order, canCreate }`) and the ids of groups currently folded (`""` for this computer).
 - `sidebarOpen`: whether the sidebar is expanded on this screen.
-- `renaming`, `renameText` and `renameSelected`: the id of the tab being renamed, the name typed so far, and whether all of it is selected (so the next keypress replaces it). Spaces takes the keys: Enter keeps the name, Escape drops it.
+- `renaming`, `renamingSpace`, `renameText` and `renameSelected`: the id of the tab (`renaming`) or space (`renamingSpace`) being renamed, the name typed so far, and whether all of it is selected (so the next keypress replaces it). Spaces takes the keys: Enter keeps the name, Escape drops it.
+- `palette`, `badgeColor(name)`, `monogram(name)` and `dragHoverSpace`: the theme's badge colour palette, helpers matching Spaces' own badges, and the space id currently under a dragged window on this screen (`""` when none).
 - `goToSpace(id)`, `goToTab(target)` and `goToWindow(address)`: a tab by its id or its number, a window by its address.
-- `newSpace()` and `newTab()`.
+- `newSpace([groupId])` and `newTab()`: with a reported `groupId`, runs that group's new-space command.
 - `renameSpace(id)` and `renameTab(id)`: starts renaming a space or a tab, or with `""` the one you're on.
 - `reorderSpace(id, position)` and `reorderTab(id, position)`: moves it to a position, counting from 1. Spaces count from the first below `home`.
-- `openSpaceMenu(id, x, y)` and `openTabMenu(id, x, y)`: opens its menu at a point in the widget's window, from `mapToItem(null, x, y)`.
-- `toggleSidebar()`.
+- `openSpaceMenu(id, x, y)`, `openTabMenu(id, x, y)` and `openGroupMenu(id, x, y)`: opens a menu at a point in the widget's window, from `mapToItem(null, x, y)`.
+- `toggleGroup(id)` and `toggleSidebar()`.
 - `search()`: searches the spaces, expanding the sidebar first if it's collapsed.
 
 Treat the `id`s as opaque: pass them back to `spaces`, but don't read anything into their form. New fields can be added to `spaces` at any time. Spaces is young, so a field may still change or go, but when one does `version` goes up and the change is in the release notes, so a widget can check `spaces.version` before relying on it.
@@ -171,7 +173,7 @@ The `sidebar` key on the `com.t4t5.spaces` entry in `~/.config/omarchy/shell.jso
 - `width`: how wide the sidebar is when expanded, `200` by default.
 - `tooltips`: `false` to stop the rail naming the space under the pointer.
 - `widgets`: what the sidebar shows, from the top down. Leave it out for `["header", "spaces", "search"]`.
-- `space.widgets`: widgets to show on a line under each space's name, side by side, in order.
+- `space.widgets`: widgets to show on each space row, side by side, in order. By default they sit on a second line under the space's name; add `"position": "right"` (or `"inline"`) on an entry to place it right-aligned beside the space's name on the same line without increasing row height.
 
 Widgets of your own are written as in the bar's own layout, as for `tabsWidget`: a plugin's widget by its id (in `plugins` as well), `{ "id": "my-widget", "type": "qml" }` for `~/.config/omarchy/bar/modules/my-widget.qml`, or `{ "source": "~/path/to/MyWidget.qml" }`. The rest of the entry is the widget's settings.
 
@@ -194,12 +196,12 @@ Each part is as tall as it needs to be, apart from the spaces, which take the ro
 A widget in `widgets` is a QML item. Spaces sets these properties once it loads, if it has them, and again as they change, so bind to them rather than marking them `required`:
 
 - `spaces`: the spaces, and what you can do with them, as for [a tabs widget](#writing-a-tabs-widget). `goToWindow(address)` with a terminal from `spaces.spaces` goes to it, say.
-- `sidebar`: `opened`, whether it's expanded on this screen; `expansion`, how far, from `0` on the rail to `1`; `slot`, how wide the rail's column of icons is; and `visibleWidth`, how much of the widget shows as the sidebar slides.
+- `sidebar`: `opened`, whether it's expanded on this screen; `expansion`, how far, from `0` on the rail to `1`; `slot`, how wide the rail's column of icons is; `visibleWidth`, how much of the widget shows as the sidebar slides; `searching`, `filterText`, `selectedSpaceId`, and `endSearch()`, for working with the sidebar's search.
 - `settings`: the rest of its entry.
 - `foreground`, `accent` and `statusColors`: the sidebar's colours.
 - `maxHeight`: the most room it can have.
 
-Make it as tall as it needs to be with `implicitHeight`. A widget with nothing to show sets `visible: false`, and takes no room. It shows on the rail too: start it at the left edge, `slot` wide, to draw something in line with the badges there, and draw the rest as the sidebar expands.
+Make it as tall as it needs to be with `implicitHeight`. A widget with nothing to show sets `visible: false`, and takes no room. It shows on the rail too: start it at the left edge, `slot` wide, to draw something in line with the badges there, and draw the rest as the sidebar expands. If your widget replaces `"spaces"` and defines a `dropAt(x, y)` function returning `{ over, space }` (in screen-local logical pixels), dragging a Hyprland window over it highlights `spaces.dragHoverSpace` and drops onto that space on release.
 
 ### Writing a space widget
 

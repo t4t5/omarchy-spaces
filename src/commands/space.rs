@@ -435,6 +435,12 @@ pub fn meta_set(space: Option<String>, key: String, value: String, json: bool) -
     if id == HOME && key == live::GROUP_META {
         bail!("home can't be put in a group");
     }
+    if id == HOME && key == live::PARENT_META {
+        bail!("home can't have a parent");
+    }
+    if key == live::PARENT_META && parsed.as_str().map(str::trim) == Some(id.as_str()) {
+        bail!("space '{id}' can't be its own parent");
+    }
     let meta = &mut store.entry(&id).meta;
     if !meta.contains_key(&key) && meta.len() >= spaces::MAX_META_KEYS {
         bail!(
@@ -483,22 +489,14 @@ pub fn reorder(target: String, position: usize) -> Result<()> {
         .iter()
         .filter_map(|r| Some((r.id.as_str(), live::group_of(&r.meta)?)))
         .collect();
-    let order = keep_groups(order, &group_of, &groups);
+    let parent_of: HashMap<&str, &str> = rows
+        .iter()
+        .filter_map(|r| Some((r.id.as_str(), live::parent_of(&r.meta)?)))
+        .collect();
+    let order = live::order_spaces(&order, &group_of, &parent_of, &groups);
     restamp(&mut store, &order);
     store.save()?;
     Ok(())
-}
-
-/// `order` with each group's spaces back together, in the order groups come
-/// in (`live::group_rank`), keeping their order within it.
-fn keep_groups(
-    mut order: Vec<String>,
-    group_of: &HashMap<&str, &str>,
-    groups: &[space_session::GroupReport],
-) -> Vec<String> {
-    // Stable, so the move stands within the space's group.
-    order.sort_by_cached_key(|id| live::group_rank(group_of.get(id.as_str()).copied(), groups));
-    order
 }
 
 /// Puts the spaces in `order`, handing out the places they have again, made
@@ -721,22 +719,70 @@ mod tests {
         // Moved past hal-1's spaces, a stops at the end of this computer's.
         let past = moved(order.clone(), "a".to_string(), 9);
         assert_eq!(
-            keep_groups(past, &group_of, &groups),
+            live::order_spaces(&past, &group_of, &HashMap::new(), &groups),
             ids(&["b", "a", "r1", "r2"])
         );
 
         // Moved to the top, r2 stops at the start of hal-1's.
         let top = moved(order.clone(), "r2".to_string(), 0);
         assert_eq!(
-            keep_groups(top, &group_of, &groups),
+            live::order_spaces(&top, &group_of, &HashMap::new(), &groups),
             ids(&["a", "b", "r2", "r1"])
         );
 
         // Within its group, a move stands.
         let within = moved(order, "b".to_string(), 0);
         assert_eq!(
-            keep_groups(within, &group_of, &groups),
+            live::order_spaces(&within, &group_of, &HashMap::new(), &groups),
             ids(&["b", "a", "r1", "r2"])
+        );
+    }
+
+    #[test]
+    fn keeps_children_under_their_parent_and_ignores_invalid_parents() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let group_of = HashMap::from([("r1", "herdr.hal-1")]);
+        let parent_of = HashMap::from([
+            ("c1", "p1"),
+            ("c2", "p1"),
+            ("orphan", "gone"),
+            ("r1", "p1"), // cross-group parent is ignored
+        ]);
+        let groups = [space_session::GroupReport::new("herdr", "hal-1")];
+        let order = ids(&["p1", "p2", "c1", "c2", "orphan", "r1"]);
+
+        assert_eq!(
+            live::order_spaces(&order, &group_of, &parent_of, &groups),
+            ids(&["p1", "c1", "c2", "p2", "orphan", "r1"])
+        );
+
+        // Moving parent p1 below p2 carries c1 and c2 with it.
+        let after_move = moved(
+            ids(&["p1", "c1", "c2", "p2", "orphan", "r1"]),
+            "p1".into(),
+            3,
+        );
+        assert_eq!(
+            live::order_spaces(&after_move, &group_of, &parent_of, &groups),
+            ids(&["p2", "p1", "c1", "c2", "orphan", "r1"])
+        );
+
+        // Reordering a child past its siblings stops at the end of its parent's children.
+        let child_move = moved(
+            ids(&["p1", "c1", "c2", "p2", "orphan", "r1"]),
+            "c1".into(),
+            4,
+        );
+        assert_eq!(
+            live::order_spaces(&child_move, &group_of, &parent_of, &groups),
+            ids(&["p1", "c2", "c1", "p2", "orphan", "r1"])
+        );
+
+        // Cycles fall back to top-level without dropping any space.
+        let cycle_parents = HashMap::from([("a", "b"), ("b", "a")]);
+        assert_eq!(
+            live::order_spaces(&ids(&["a", "b"]), &HashMap::new(), &cycle_parents, &[]),
+            ids(&["a", "b"])
         );
     }
 }

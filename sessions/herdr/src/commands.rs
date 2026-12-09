@@ -203,6 +203,7 @@ pub fn new_space(
     dir: Option<PathBuf>,
     name: Option<&str>,
     silent: bool,
+    json: bool,
 ) -> Result<()> {
     let machine = machine.filter(|m| !m.is_empty());
     let dir = dir.filter(|d| !d.as_os_str().is_empty());
@@ -257,6 +258,8 @@ pub fn new_space(
 
     spaces::tag_space(&created.id, &herdr_space_id, machine);
 
+    let created_id = created.id.clone();
+    let created_tab = created.tab.clone();
     let mut extra_labels = BTreeMap::new();
     extra_labels.insert(LABEL_SPACE.into(), created.id);
     if !space_label.is_empty() {
@@ -274,6 +277,20 @@ pub fn new_space(
         },
         extra_labels,
     );
+
+    if json {
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(
+            &mut out,
+            &serde_json::json!({
+                "version": 1,
+                "id": created_id,
+                "tab": created_tab,
+                "terminal": address,
+            }),
+        )?;
+        writeln!(out)?;
+    }
 
     Ok(())
 }
