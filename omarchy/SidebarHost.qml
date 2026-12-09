@@ -18,6 +18,7 @@ Item {
 
   property var sidebar: null
   property var controller: null
+  property var windowDrag: null
   property var sidebarSlot: null
   property var widgetRegistry: null
   property color foreground: Commons.Color.bar.text
@@ -222,6 +223,7 @@ Item {
           sourceComponent: SidebarList {
             sidebar: root.sidebar
             controller: root.controller
+            windowDrag: root.windowDrag
             screen: root.screen
             settings: blockHost.entrySettings
             foreground: root.foreground

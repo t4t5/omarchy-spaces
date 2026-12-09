@@ -1427,6 +1427,71 @@ export function moveRow(rows, from, to) {
   return out
 }
 
+function normalizeAddress(raw) {
+  const s = String(raw || "").trim()
+  if (!s) return ""
+  const addr = s.startsWith("0x") || s.startsWith("0X") ? "0x" + s.slice(2) : "0x" + s
+  return /^0x[0-9a-fA-F]+$/.test(addr) ? addr : ""
+}
+
+// Parses a `dragWindow` shell call from `hypr/omarchy-spaces.lua`:
+//   "start <id> <address> [class...]"
+//   "end <id> <address> <monitor> <x> <y>"
+//   "cancel <id> <address>"
+export function parseDragCommand(arg) {
+  const parts = String(arg || "").trim().split(/\s+/)
+  if (parts.length < 3) return null
+  const action = parts[0]
+  const id = parts[1]
+  const address = normalizeAddress(parts[2])
+  if (!id || !address) return null
+  if (action === "start") {
+    return { action, id, address, appClass: parts.slice(3).join(" ") }
+  }
+  if (action === "end") {
+    if (parts.length !== 6) return null
+    const x = Number(parts[4])
+    const y = Number(parts[5])
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    return { action, id, address, monitor: parts[3], x, y }
+  }
+  if (action === "cancel") {
+    return { action, id, address }
+  }
+  return null
+}
+
+// Parses Hyprland's `cursorpos` ("393, 387") or `j/cursorpos` (`{"x":393,"y":387}`)
+// reply into `{ x, y }`.
+export function parseCursorPos(text) {
+  const s = String(text || "").trim()
+  const json = s.match(/"x"\s*:\s*(-?\d+(?:\.\d+)?)[\s\S]*?"y"\s*:\s*(-?\d+(?:\.\d+)?)/)
+  if (json) {
+    const x = Number(json[1])
+    const y = Number(json[2])
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null
+  }
+  const match = s.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/)
+  if (!match) return null
+  const x = Number(match[1])
+  const y = Number(match[2])
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null
+}
+
+// Maps global logical pointer coordinates `(gx, gy)` to the screen containing
+// them, returning `{ name, x, y }` in that screen's logical coordinates.
+export function screenAtPoint(screens, gx, gy) {
+  if (!screens) return null
+  for (let i = 0; i < screens.length; i++) {
+    const s = screens[i]
+    if (!s) continue
+    if (gx >= s.x && gx < s.x + s.width && gy >= s.y && gy < s.y + s.height) {
+      return { name: String(s.name || ""), x: gx - s.x, y: gy - s.y }
+    }
+  }
+  return null
+}
+
 // ---------------------------------------------------------------- groups
 //
 // When providers report groups (`groups/<id>.json`) or any space has

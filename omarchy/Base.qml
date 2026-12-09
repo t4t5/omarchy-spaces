@@ -17,6 +17,7 @@ Scope {
 
   property var sidebar: null
   property var controller: null
+  property var windowDrag: null
   // The bar's background look: opaque, glassy or none (Spaces.barLook).
   property string look: "opaque"
   // The shell's bar: its edge and its thickness on each screen.
@@ -82,6 +83,7 @@ Scope {
           screen: base.modelData
           sidebar: root.sidebar
           controller: root.controller
+          windowDrag: root.windowDrag
           foreground: surface.foreground
           sidebarSlot: root.sidebarSlot
           widgetRegistry: root.barWidgetRegistry

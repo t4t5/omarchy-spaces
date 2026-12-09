@@ -38,6 +38,7 @@ Item {
 
   property var sidebar: null
   property var controller: null
+  property var windowDrag: null
   property var settings: ({})
   property color foreground: Commons.Color.bar.text
   // How much of it shows, from its left edge.
@@ -395,6 +396,11 @@ Item {
           readonly property string icon: isSpace && !!row ? (picking && root.controller.iconPreview ? root.controller.iconPreview : row.icon) : ""
           readonly property bool imageIcon: isSpace && !home && Spaces.isImageIcon(icon)
           readonly property bool home: isSpace && !!row && row.id === "home"
+          // A window being dragged over this screen's sidebar would go here if let go of now.
+          readonly property bool dropTarget: isSpace && !!row && !!root.windowDrag && !!root.screen
+            && root.windowDrag.hoverScreen === root.screen.name
+            && root.windowDrag.hoverSpace !== ""
+            && root.windowDrag.hoverSpace === row.id && !row.active
           readonly property color hue: !isSpace || home ? root.foreground
             : (Spaces.badgeColor(row.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
           readonly property bool dragged: isSpace && root.dragFrom === index
@@ -647,9 +653,9 @@ Item {
             // pointer, or while the row is being renamed or has its menu open.
             Highlight {
               held: !!entryItem.row && entryItem.row.active
-              lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged
+              lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged || entryItem.dropTarget
                 || (!(root.controller && root.controller.menuRow) && !(root.controller && root.controller.iconRow) && entryItem.selected && (root.sidebar.searching || rowMouse.containsMouse))
-              border.width: entryItem.renaming ? 1 : 0
+              border.width: entryItem.renaming || entryItem.dropTarget ? 1 : 0
               border.color: root.accent
             }
 
@@ -957,4 +963,20 @@ Item {
         font.pixelSize: Style.font.body
       }
     }
+
+  // Whether a point on this screen (in its logical pixels) is over this
+  // sidebar, and which space row it lands on (WindowDrag.qml).
+  function dropAt(x, y) {
+    var at = root.mapFromItem(null, x, y)
+    if (at.x < 0 || at.x >= root.shownWidth || at.y < 0 || at.y >= root.height)
+      return { over: false, space: "" }
+    var inList = list.mapFromItem(null, x, y)
+    if (inList.y < 0 || inList.y >= list.height)
+      return { over: true, space: "" }
+    var entry = list.itemAt(list.contentX + Math.max(0, Math.min(inList.x, list.width - 1)), list.contentY + inList.y)
+    return { over: true, space: entry && entry.isSpace && entry.row ? String(entry.row.id || "") : "" }
+  }
+
+  Component.onCompleted: if (root.windowDrag && root.screen) root.windowDrag.addTarget(root.screen.name, root)
+  Component.onDestruction: if (root.windowDrag && root.screen) root.windowDrag.removeTarget(root.screen.name, root)
 }

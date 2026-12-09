@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -716,6 +716,42 @@ test("drags spaces, never home, only past the threshold", () => {
   assert.deepEqual([0, 1, 2].map((i) => dragShift(i, -1, 1, 30)), [0, 0, 0], "no drag")
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 1, 3), ["h", "b", "c", "a"])
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 3, 1), ["h", "c", "a", "b"])
+})
+
+test("parses window drag commands, Hyprland cursorpos, and screen coordinates", () => {
+  assert.deepEqual(parseDragCommand("start 1-1 0x55a4 org.gnome.Nautilus"), {
+    action: "start", id: "1-1", address: "0x55a4", appClass: "org.gnome.Nautilus",
+  })
+  assert.deepEqual(parseDragCommand("start 1-2 abc My App"), {
+    action: "start", id: "1-2", address: "0xabc", appClass: "My App",
+  })
+  assert.deepEqual(parseDragCommand("start 1-3 0x1"), {
+    action: "start", id: "1-3", address: "0x1", appClass: "",
+  })
+  assert.deepEqual(parseDragCommand("end 1-1 0x55a4 eDP-1 24 180"), {
+    action: "end", id: "1-1", address: "0x55a4", monitor: "eDP-1", x: 24, y: 180,
+  })
+  assert.deepEqual(parseDragCommand("cancel 1-1 0x55a4"), {
+    action: "cancel", id: "1-1", address: "0x55a4",
+  })
+  assert.equal(parseDragCommand("start 1-1 not-hex kitty"), null)
+  assert.equal(parseDragCommand("end 1-1 0x1 eDP-1 10"), null)
+  assert.equal(parseDragCommand("end 1-1 0x1 eDP-1 nan 10"), null)
+  assert.equal(parseDragCommand("bogus 1-1 0x1"), null)
+  assert.equal(parseDragCommand(""), null)
+
+  assert.deepEqual(parseCursorPos("393, 387"), { x: 393, y: 387 })
+  assert.deepEqual(parseCursorPos("-12, 48.5\n"), { x: -12, y: 48.5 })
+  assert.deepEqual(parseCursorPos('\n{\n    "x": 422,\n    "y": 410\n'), { x: 422, y: 410 })
+  assert.equal(parseCursorPos("bad"), null)
+
+  const screens = [
+    { name: "DP-1", x: -1920, y: 0, width: 1920, height: 1080 },
+    { name: "eDP-1", x: 0, y: 0, width: 1440, height: 960 },
+  ]
+  assert.deepEqual(screenAtPoint(screens, 20, 100), { name: "eDP-1", x: 20, y: 100 })
+  assert.deepEqual(screenAtPoint(screens, -1900, 50), { name: "DP-1", x: 20, y: 50 })
+  assert.equal(screenAtPoint(screens, 2000, 50), null)
 })
 
 test("parses sidebar groups, collapses sections, flattens search, and bounds drag within a group", () => {
