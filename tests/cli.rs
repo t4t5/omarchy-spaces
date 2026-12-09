@@ -7385,6 +7385,34 @@ fn non_terminal_windows_appear_in_ls_events_and_window_ls_with_session() {
 }
 
 #[test]
+fn remote_space_folder_matching_local_dir_falls_back_to_home_on_launch() {
+    let env = Env::new();
+    let shared = env.dir("Projects/shared");
+    let remote_addr = env.add_terminal("s1:1", &env.home());
+    let remote_pid = 1000 + u32::from_str_radix(remote_addr.trim_start_matches("0x"), 16).unwrap();
+    fs::write(
+        env.cwds().join(format!("{remote_pid}.window")),
+        json!({
+            "folder": shared,
+            "checkout": shared,
+            "remote": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env.set_active("s1:1");
+    env.ok(&["ls"]);
+
+    // Opening a new tab or space from the remote space must not mistake the
+    // coincidentally existing local path for a local folder.
+    env.ok(&["tab", "new"]);
+    env.set_active("s1:1");
+    env.ok(&["new"]);
+    let home = env.home().display().to_string();
+    assert_eq!(env.launched(2), [home.clone(), home]);
+}
+
+#[test]
 fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
     let env = Env::new();
     let app = env.dir("Projects/app");
@@ -7405,8 +7433,8 @@ fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
     )
     .unwrap();
 
-    // A remote machine's space (in a group) whose remote folder also exists
-    // on this computer.
+    // A remote space (even without `meta.group`) whose remote folder also
+    // exists on this computer.
     let shared_addr = env.add_terminal("s3:1", &env.home());
     let shared_pid = 1000 + u32::from_str_radix(shared_addr.trim_start_matches("0x"), 16).unwrap();
     fs::write(
@@ -7414,7 +7442,6 @@ fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
         json!({ "folder": app, "checkout": app, "remote": true }).to_string(),
     )
     .unwrap();
-    env.ok(&["meta", "set", "-s", "s3", "group", "herdr.hal-1"]);
 
     env.write_config(&format!(
         "[[menu.space]]\nlabel = \"Note\"\nicon = \"󰉋\"\nwhen = \"meta.worktree\"\ncommand = '''{NOTE}'''\n\
@@ -7434,14 +7461,13 @@ fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
     );
 
     // 1. Running a space menu entry on a local space sets SPACE_ID, SPACE_DIR, and cwd.
-    env.ok(&["menu", "run", "space", "0", "s1"]);
+    env.ok(&["menu", "run", "space", "0", "s1", "--label=Note"]);
     // 2. Running a tab menu entry also sets SPACE_TAB.
-    env.ok(&["menu", "run", "tab", "0", "s1:2"]);
+    env.ok(&["menu", "run", "tab", "0", "s1:2", "--label=Note tab"]);
     // 3. Running a space menu entry on a remote space preserves the remote
     //    SPACE_DIR while falling back to $HOME for the local cwd.
     env.ok(&["menu", "run", "space", "0", "s2"]);
-    // 4. A remote machine's space runs in $HOME even when its folder's path
-    //    exists here too.
+    // 4. A remote space runs in $HOME even when its folder's path exists here too.
     env.ok(&["menu", "run", "space", "0", "s3"]);
 
     let app_str = app.display();
@@ -7457,7 +7483,11 @@ fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
         ]
     );
 
-    // 5. Errors fail cleanly.
+    // 5. Errors fail cleanly (including label mismatch after a config edit).
+    assert!(
+        env.fails(&["menu", "run", "space", "0", "s1", "--label=Other"])
+            .contains("changed")
+    );
     assert!(
         env.fails(&["menu", "run", "space", "9", "s1"])
             .contains("no custom space menu entry #9")

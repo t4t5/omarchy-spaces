@@ -208,6 +208,9 @@ enum MenuCmd {
         index: usize,
         /// Target space id/name (for `space`) or tab id (for `tab`).
         target: String,
+        /// Expected entry label, to guard against config edits between open and click.
+        #[arg(long)]
+        label: Option<String>,
     },
 }
 
@@ -588,7 +591,8 @@ fn main() -> ExitCode {
             kind,
             index,
             target,
-        }) => commands::menu_run(kind.into(), index, target),
+            label,
+        }) => commands::menu_run(kind.into(), index, target, label),
         Cmd::External(_) => unreachable!("handled before match"),
     };
 

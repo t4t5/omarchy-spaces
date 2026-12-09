@@ -109,7 +109,7 @@ impl Menu {
                     && !valid_when(when)
                 {
                     warnings.push(format!(
-                        "{section} entry {} has invalid 'when' '{when}' (use 'meta.<key>', '!meta.<key>', or 'meta.<key>=<value>'), in {}",
+                        "{section} entry {} has invalid 'when' '{when}' (use 'meta.<key>', '!meta.<key>', 'meta.<key>=<value>', or '!meta.<key>=<value>'), in {}",
                         i + 1,
                         paths::tilde(path)
                     ));

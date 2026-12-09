@@ -942,13 +942,13 @@ test("parses custom menu entries and inserts them before Close", () => {
   }))
   assert.deepEqual(state.menu, {
     space: [
-      { label: "Open folder", icon: "󰉋", when: "!meta.group" },
-      { label: "New worktree", icon: "", when: "" },
-      { label: "Remove worktree", icon: "", when: "meta.worktree" },
+      { index: 0, label: "Open folder", icon: "󰉋", when: "!meta.group" },
+      { index: 1, label: "New worktree", icon: "", when: "" },
+      { index: 2, label: "Remove worktree", icon: "", when: "meta.worktree" },
     ],
     tab: [
-      { label: "Open terminal here", icon: "", when: "!meta.group" },
-      { label: "Always", icon: "", when: "" },
+      { index: 0, label: "Open terminal here", icon: "", when: "!meta.group" },
+      { index: 1, label: "Always", icon: "", when: "" },
     ],
   })
   assert.deepEqual(parseState(line([])).menu, { space: [], tab: [] })
@@ -993,4 +993,9 @@ test("parses custom menu entries and inserts them before Close", () => {
 
   const remoteTabMenu = tabActions(monitor.tabs[0], monitor, true, state.menu.tab, state.spaces[2].meta)
   assert.deepEqual(remoteTabMenu.map((a) => a.id), ["rename-tab", "move-tab", "custom:1", "close-tab"])
+
+  const skipped = parseState(line([{ id: "s1", label: "app", windows: 1 }], {
+    menu: { space: [{ label: "" }, { label: "After blank" }] },
+  }))
+  assert.equal(rowActions(skipped.spaces[0], skipped.menu.space)[2].id, "custom:1")
 })

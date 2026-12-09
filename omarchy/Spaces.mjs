@@ -79,13 +79,18 @@ export function parseState(text) {
 function parseMenu(menu) {
   const items = (list) => {
     if (!Array.isArray(list)) return []
-    return list
-      .filter((item) => item && typeof item.label === "string" && item.label !== "")
-      .map((item) => ({
+    const out = []
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
+      if (!item || typeof item.label !== "string" || item.label === "") continue
+      out.push({
+        index: i,
         label: item.label,
         icon: typeof item.icon === "string" ? item.icon : "",
         when: typeof item.when === "string" ? item.when : "",
-      }))
+      })
+    }
+    return out
   }
   if (!menu || typeof menu !== "object") return { space: [], tab: [] }
   return { space: items(menu.space), tab: items(menu.tab) }
@@ -401,8 +406,9 @@ export function rowActions(row, custom) {
     const item = extra[i]
     if (!item || typeof item.label !== "string" || !item.label) continue
     if (item.when && !matchesWhen(item.when, row.meta)) continue
+    const idx = Number.isInteger(item.index) ? item.index : i
     actions.push({
-      id: "custom:" + i,
+      id: "custom:" + idx,
       icon: typeof item.icon === "string" ? item.icon : "",
       label: item.label,
       enabled: true,
@@ -462,8 +468,9 @@ export function tabActions(tab, model, elsewhere, custom, meta) {
     const item = extra[i]
     if (!item || typeof item.label !== "string" || !item.label) continue
     if (item.when && !matchesWhen(item.when, meta)) continue
+    const idx = Number.isInteger(item.index) ? item.index : i
     actions.push({
-      id: "custom:" + i,
+      id: "custom:" + idx,
       icon: typeof item.icon === "string" ? item.icon : "",
       label: item.label,
       enabled: true,

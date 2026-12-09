@@ -245,11 +245,16 @@ Item {
   // Runs a custom entry from `config.toml` (`[[menu.space]]` / `[[menu.tab]]`)
   // through `space menu run`.
   function runCustomAction(id) {
+    var action = root.menuActions.find(function(a) { return a.id === id })
     var kind = root.menuTabFor ? "tab" : "space"
     var target = root.menuTabFor || root.menuFor
     var index = String(id).slice("custom:".length)
     root.closeMenu()
-    if (target && index !== "") root.run(["space", "menu", "run", kind, index, target])
+    if (target && index !== "") {
+      var args = ["space", "menu", "run", kind, index, target]
+      if (action && action.label) args.push("--label=" + String(action.label))
+      root.run(args)
+    }
   }
 
   // An action from a space's menu (Spaces.rowActions), or a tab's

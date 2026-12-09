@@ -1,6 +1,8 @@
 //! Custom menu entries (`space menu run <space|tab> <index> <target>`),
 //! configured in `config.toml` under `[[menu.space]]` and `[[menu.tab]]`.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, bail};
 
 use crate::config::Config;
@@ -30,12 +32,14 @@ impl MenuKind {
 /// Runs custom menu entry `index` from `config.toml` against `target` (a space
 /// id/name for `Space`, or a tab id for `Tab`).
 ///
+/// When `label` is given, bails if the entry at `index` no longer has that
+/// label (e.g. `config.toml` was edited while the menu was open).
+///
 /// The command runs with `sh -c`, detached, with `SPACE_ID` and `SPACE_DIR`
 /// set (and `SPACE_TAB` for a tab's menu). `SPACE_DIR` is the space's reported
-/// folder, even when remote. The command runs in it when it's on this
-/// computer, else in `$HOME`: a space in a group is a remote machine's, so its
-/// folder isn't looked for here, even when the same path exists.
-pub fn run(kind: MenuKind, index: usize, target: String) -> Result<()> {
+/// folder, even when remote. The command runs in it when it's a local folder
+/// on this computer (`Row::local_folder`), else in `$HOME`.
+pub fn run(kind: MenuKind, index: usize, target: String, label: Option<String>) -> Result<()> {
     let config = Config::load()?;
     let entries = match kind {
         MenuKind::Space => &config.menu.space,
@@ -44,6 +48,15 @@ pub fn run(kind: MenuKind, index: usize, target: String) -> Result<()> {
     let entry = entries
         .get(index)
         .ok_or_else(|| anyhow::anyhow!("no custom {} menu entry #{index}", kind.as_str()))?;
+    if let Some(expected) = label.as_deref()
+        && entry.label != expected
+    {
+        bail!(
+            "custom {} menu entry #{index} changed (expected '{expected}', found '{}')",
+            kind.as_str(),
+            entry.label
+        );
+    }
 
     let hypr = Hypr::from_env()?;
     let (rows, _) = live::load_rows(Some(&hypr))?;
@@ -78,12 +91,9 @@ pub fn run(kind: MenuKind, index: usize, target: String) -> Result<()> {
         .and_then(|r| r.folder.as_ref())
         .map(|f| f.path().to_path_buf())
         .unwrap_or_else(paths::home);
-    let remote = row.is_some_and(|r| live::group_of(&r.meta).is_some());
-    let cwd = if remote {
-        paths::home()
-    } else {
-        terminal::launch_dir(Some(&space_dir), true)
-    };
+    let cwd = row
+        .and_then(live::Row::local_folder)
+        .map_or_else(paths::home, Path::to_path_buf);
     let space_dir_str = space_dir.to_string_lossy();
     let mut env: Vec<(&str, &str)> = vec![
         (context::SPACE_ID_ENV, space_id.as_str()),
