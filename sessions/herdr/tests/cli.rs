@@ -917,18 +917,47 @@ if args[:1] == ["new"]:
     assert!(add.status.success(), "{add:?}");
     assert_eq!(String::from_utf8_lossy(&add.stdout).trim(), "vps");
 
-    // 2. `space-herdr new vps --name srv --silent` creates remote terminal + space with group meta.
+    // 2. `space-herdr new vps --dir /srv/wt --name srv --silent --json` creates remote terminal in /srv/wt + space with group meta and prints JSON.
     let new = Command::new(space_herdr_bin())
-        .args(["new", "vps", "--name", "srv", "--silent"])
+        .args([
+            "new", "vps", "--dir", "/srv/wt", "--name", "srv", "--silent", "--json",
+        ])
         .env("SPACES_HC_BIN", &mock_hc)
         .env("SPACES_BIN", &mock_space)
         .env("XDG_RUNTIME_DIR", dir.path())
         .output()
         .unwrap();
     assert!(new.status.success(), "{new:?}");
+    let created: Value = serde_json::from_slice(&new.stdout).unwrap();
+    assert_eq!(created["id"], "s2");
+    assert_eq!(created["tab"], "s2:1");
+    let hc_calls = read_jsonl(&hc_log);
+    let run_call = hc_calls
+        .iter()
+        .find(|e| e["rpc"] == "terminal.run")
+        .expect("terminal.run called");
+    assert_eq!(run_call["params"]["on"], "vps");
+    assert_eq!(run_call["params"]["cwd"], "/srv/wt");
     let space_calls = read_jsonl(&space_log);
+    let new_call = space_calls
+        .iter()
+        .find(|c| c[0] == "new")
+        .expect("space new called");
+    assert!(
+        !new_call.as_array().unwrap().contains(&json!("/srv/wt")),
+        "remote --dir must not be passed as local dir to `space new`: {new_call}"
+    );
     assert!(space_calls.contains(&json!(["meta", "set", "-s", "s2", "herdr.machine", "vps"])));
     assert!(space_calls.contains(&json!(["meta", "set", "-s", "s2", "group", "herdr.vps"])));
+    assert!(space_calls.contains(&json!([
+        "meta",
+        "set",
+        "-s",
+        "s2",
+        "exec",
+        r#"["space","herdr","exec","vps"]"#,
+        "--json"
+    ])));
 
     // 3. `space-herdr machine rm vps` removes machine and clears group file.
     let group_path = dir
@@ -946,4 +975,71 @@ if args[:1] == ["new"]:
         .unwrap();
     assert!(rm.status.success(), "{rm:?}");
     assert!(!group_path.exists());
+}
+
+#[test]
+fn exec_runs_on_a_machine_through_hc_and_here_without_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let hc_log = dir.path().join("hc.log");
+    let fake_hc = dir.path().join("fake-hc");
+    write_exec(
+        &fake_hc,
+        &format!(
+            "#!/usr/bin/env python3\nimport json, sys\nopen({log:?}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\nsys.exit(7)\n",
+            log = hc_log.to_string_lossy(),
+        ),
+    );
+
+    // 1. On a machine, it's `hc exec`, whose exit code is its own.
+    let remote = Command::new(space_herdr_bin())
+        .args([
+            "exec", "vps", "--cwd", "/srv/wt", "--", "git", "status", "--short",
+        ])
+        .env("SPACES_HC_BIN", &fake_hc)
+        .output()
+        .unwrap();
+    assert_eq!(remote.status.code(), Some(7), "{remote:?}");
+    assert_eq!(
+        read_jsonl(&hc_log),
+        [json!([
+            "exec",
+            "--timeout",
+            "600",
+            "--on",
+            "vps",
+            "--cwd",
+            "/srv/wt",
+            "--",
+            "git",
+            "status",
+            "--short"
+        ])]
+    );
+
+    // 2. Without one, it runs here, in the folder, without hc.
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let here = Command::new(space_herdr_bin())
+        .args(["exec", "--cwd"])
+        .arg(&work)
+        .args(["--", "sh", "-c", "pwd; exit 3"])
+        .env("SPACES_HC_BIN", &fake_hc)
+        .output()
+        .unwrap();
+    assert_eq!(here.status.code(), Some(3), "{here:?}");
+    assert_eq!(
+        Path::new(String::from_utf8_lossy(&here.stdout).trim())
+            .canonicalize()
+            .unwrap(),
+        work.canonicalize().unwrap()
+    );
+    assert_eq!(read_jsonl(&hc_log).len(), 1, "hc ran for a local exec");
+
+    // 3. A command is required.
+    let none = Command::new(space_herdr_bin())
+        .args(["exec", "vps"])
+        .env("SPACES_HC_BIN", &fake_hc)
+        .output()
+        .unwrap();
+    assert!(!none.status.success());
 }

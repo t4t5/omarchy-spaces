@@ -12,6 +12,7 @@ mod doc;
 mod hc;
 mod spaces;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -48,12 +49,30 @@ enum Cmd {
     New {
         /// Remote `hc` machine name (omit for this computer).
         machine: Option<String>,
+        /// Starting directory for the new terminal (local path, or remote path on `machine`).
+        #[arg(long, short = 'd', value_name = "DIR")]
+        dir: Option<PathBuf>,
         /// Optional space name.
         #[arg(long, short = 'n')]
         name: Option<String>,
         /// Create the space without switching focus to it.
         #[arg(long)]
         silent: bool,
+        /// Print the created space as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a command on a remote `hc` machine, or here, and exit with its code:
+    /// what a remote space's `meta.exec` runs, for scripts.
+    Exec {
+        /// Remote `hc` machine name (omit for this computer).
+        machine: Option<String>,
+        /// Folder to run it in (on `machine`; default: its home).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// The command and its arguments, run without a shell.
+        #[arg(last = true, required = true, value_name = "CMD")]
+        command: Vec<String>,
     },
     /// Attach interactively to a Herdr terminal (run inside `space ... --exec`).
     Attach {
@@ -149,9 +168,23 @@ fn main() -> ExitCode {
         }),
         Cmd::New {
             machine,
+            dir,
             name,
             silent,
-        } => commands::new_space(cli.session, machine.as_deref(), name.as_deref(), silent),
+            json,
+        } => commands::new_space(
+            cli.session,
+            machine.as_deref(),
+            dir,
+            name.as_deref(),
+            silent,
+            json,
+        ),
+        Cmd::Exec {
+            machine,
+            cwd,
+            command,
+        } => commands::exec(cli.session, machine.as_deref(), cwd.as_deref(), &command),
         Cmd::Attach {
             target,
             close_on_hangup,

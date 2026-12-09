@@ -1364,6 +1364,7 @@ esac
             && log.contains("--server hal-1 attach block:rb1")
             && log.contains("meta set -s s1 rex.host hal-1")
             && log.contains("meta set -s s1 group rex.hal-1")
+            && log.contains(r#"meta set -s s1 exec ["space","rex","exec","hal-1"] --json"#)
         {
             saw_adopted = true;
         }
@@ -1404,4 +1405,187 @@ esac
         .output()
         .unwrap();
     assert!(rm.status.success());
+}
+
+#[test]
+fn new_passes_explicit_dir_to_rex_session_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("server.sock");
+    let workdir = dir.path().join("my-wt");
+    fs::create_dir_all(&workdir).unwrap();
+    let space_log = dir.path().join("space.log");
+
+    let fake_space = dir.path().join("fake-space-new");
+    fs::write(
+        &fake_space,
+        format!(
+            "#!/usr/bin/env bash\n\
+             printf '%s\\n' \"$*\" >> {}\n\
+             if [ \"$1\" = new ]; then echo '{{\"id\":\"s7\",\"tab\":\"s7:1\"}}'; fi\n",
+            space_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_space, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let expected_cwd = workdir.to_string_lossy().into_owned();
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        let (ctrl, _) = listener.accept().unwrap();
+        let (mut ctrl, _) = ws_handshake(ctrl);
+        let _ = ws_recv(&mut ctrl);
+        ws_send(
+            &mut ctrl,
+            0x1,
+            br#"{"type":"welcome","protocol":"rex.control.v1"}"#,
+        );
+        let (_, raw) = ws_recv(&mut ctrl);
+        let req: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(req["method"], "session.create");
+        assert_eq!(req["payload"]["label"], "my-wt");
+        assert_eq!(
+            req["payload"]["initial_windows"][0]["layout"]["block"]["options"]["cwd"],
+            expected_cwd
+        );
+        ws_send(
+            &mut ctrl,
+            0x1,
+            json!({
+                "type": "response",
+                "id": req["id"],
+                "payload": {
+                    "session_id": "session:s7",
+                    "initial_windows": [{"window_id": "window:w7", "block_ids": ["block:b7"]}]
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        );
+    });
+
+    let out = Command::new(space_rex_bin())
+        .args(["--socket"])
+        .arg(&sock)
+        .args(["new", "--dir"])
+        .arg(&workdir)
+        .args(["--silent", "--json"])
+        .env("SPACES_BIN", &fake_space)
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created["id"], "s7");
+    assert_eq!(created["tab"], "s7:1");
+
+    let calls = fs::read_to_string(&space_log).unwrap();
+    assert!(
+        calls.contains(&format!("--silent {} --exec", workdir.display())),
+        "calls:\n{calls}"
+    );
+    assert!(
+        calls.contains("meta set -s s7 rex.session session:s7"),
+        "calls:\n{calls}"
+    );
+}
+
+#[test]
+fn exec_runs_here_for_the_local_server_and_over_ssh_for_a_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("rex.toml");
+    let work = dir.path().join("work dir");
+    fs::create_dir(&work).unwrap();
+    let ssh_log = dir.path().join("ssh.log");
+    // Stands in for ssh: notes its arguments, then runs the remote command
+    // line here, as the host's login shell would.
+    let fake_ssh = dir.path().join("fake-ssh");
+    fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\neval \"line=\\${{$#}}\"\nexec sh -c \"$line\"\n",
+            ssh_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let space_rex = |args: &[&str]| {
+        Command::new(space_rex_bin())
+            .args(args)
+            .env("SPACE_REX_CONFIG", &cfg_path)
+            .env("REX_SSH", &fake_ssh)
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .output()
+            .unwrap()
+    };
+    let work_s = work.to_str().unwrap();
+    let ran_in = |out: &std::process::Output| {
+        std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+            .canonicalize()
+            .unwrap()
+    };
+
+    // 1. For the local server, it runs here, in the folder.
+    let sock = dir.path().join("none.sock");
+    let local = space_rex(&[
+        "--socket",
+        sock.to_str().unwrap(),
+        "exec",
+        "--cwd",
+        work_s,
+        "--",
+        "sh",
+        "-c",
+        "pwd; exit 3",
+    ]);
+    assert_eq!(local.status.code(), Some(3), "{local:?}");
+    assert_eq!(ran_in(&local), work.canonicalize().unwrap());
+    assert!(!ssh_log.exists(), "ssh ran for a local exec");
+
+    // 2. For a host reached over ssh, it runs there, arguments untouched.
+    for (endpoint, name) in [("ssh://me@box:2222", "box"), ("tcp://box:7000", "net")] {
+        let add = space_rex(&["host", "add", endpoint, "--name", name]);
+        assert!(add.status.success(), "{add:?}");
+    }
+    let remote = space_rex(&[
+        "exec",
+        "box",
+        "--cwd",
+        work_s,
+        "--",
+        "sh",
+        "-c",
+        r#"pwd; printf '%s|' "$@"; exit 4"#,
+        "x",
+        "a b",
+        "$HOME",
+    ]);
+    assert_eq!(remote.status.code(), Some(4), "{remote:?}");
+    let out = String::from_utf8_lossy(&remote.stdout);
+    let mut lines = out.lines();
+    assert_eq!(
+        std::path::PathBuf::from(lines.next().unwrap())
+            .canonicalize()
+            .unwrap(),
+        work.canonicalize().unwrap()
+    );
+    assert_eq!(lines.next(), Some("a b|$HOME|"));
+    let ssh_args = fs::read_to_string(&ssh_log).unwrap();
+    assert!(
+        ssh_args.contains("-p 2222 -T -- me@box sh -c"),
+        "{ssh_args}"
+    );
+
+    // 3. A host reached over the network can't run commands.
+    let net = space_rex(&["exec", "net", "--", "true"]);
+    assert!(!net.status.success());
+    assert!(
+        String::from_utf8_lossy(&net.stderr).contains("not ssh"),
+        "{net:?}"
+    );
 }

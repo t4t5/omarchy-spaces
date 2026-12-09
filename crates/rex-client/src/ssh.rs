@@ -194,6 +194,20 @@ impl Ssh {
         result
     }
 
+    /// ssh to `target` for a command line of its own, sharing the background
+    /// login (see [`ssh_command`]).
+    fn remote_command(
+        &self,
+        target: &str,
+        port: Option<u16>,
+        timeout: Option<Duration>,
+    ) -> std::result::Result<Command, LoginError> {
+        self.ensure_login(target, port, timeout, false)?;
+        let mut cmd = self.command(port, timeout);
+        cmd.args(["-T", "--"]).arg(target);
+        Ok(cmd)
+    }
+
     /// Whether a background connection to `target` is up. Never logs in.
     fn master_alive(&self, target: &str, port: Option<u16>) -> bool {
         let Some(path) = self.control_path() else {
@@ -279,6 +293,22 @@ pub fn ssh_login(endpoint: &Endpoint, timeout: Option<Duration>) -> Result<()> {
     check_ssh_target(target)?;
     Ssh::from_env()
         .ensure_login(target, *port, timeout, true)
+        .map_err(|e| e.into_error(endpoint))
+}
+
+/// An ssh command to the host of `endpoint`, up to and including the
+/// destination, sharing the background login that connections to it use:
+/// append the remote command line. Logs in first if there's no login yet, and
+/// fails at once while the last login stays refused. `None` for endpoints
+/// that aren't reached over ssh.
+pub fn ssh_command(endpoint: &Endpoint, timeout: Option<Duration>) -> Result<Option<Command>> {
+    let Endpoint::Ssh { target, port, .. } = endpoint else {
+        return Ok(None);
+    };
+    check_ssh_target(target)?;
+    Ssh::from_env()
+        .remote_command(target, *port, timeout)
+        .map(Some)
         .map_err(|e| e.into_error(endpoint))
 }
 
@@ -397,6 +427,40 @@ touch "{d}/master"
     }
 
     const DENIED: &str = "sign_and_send_pubkey: signing failed for ED25519 \"/home/me/.ssh/id_ed25519\" from agent: agent refused operation\nme@box: Permission denied (publickey).\n";
+
+    #[test]
+    fn a_remote_command_logs_in_once_and_shares_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = fake_ssh(dir.path());
+        for _ in 0..2 {
+            let cmd = ssh.remote_command("me@box", Some(2222), None).unwrap();
+            let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+            assert!(
+                args.iter().any(|a| a.starts_with("ControlPath=")),
+                "{args:?}"
+            );
+            assert!(
+                args.ends_with(&[
+                    "-p".into(),
+                    "2222".into(),
+                    "-T".into(),
+                    "--".into(),
+                    "me@box".into()
+                ]),
+                "{args:?}"
+            );
+        }
+        assert_eq!(logins(dir.path()), 1);
+
+        // While a login stays refused, it fails at once.
+        let refused = tempfile::tempdir().unwrap();
+        fs::write(refused.path().join("answer"), DENIED).unwrap();
+        let ssh = fake_ssh(refused.path());
+        assert!(matches!(
+            ssh.remote_command("me@box", None, None),
+            Err(LoginError::Refused(_))
+        ));
+    }
 
     #[test]
     fn connections_at_once_share_one_login() {

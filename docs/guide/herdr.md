@@ -50,6 +50,10 @@ space herdr machine add --install vps
 
 3. Opening new tabs or splits inside a remote machine's space (`Super+T`, `Super+Enter`) routes to that machine automatically, inheriting its remote working directory.
 
+To start a space in a particular folder on the machine, pass `--dir`: `space herdr new vps --dir ~/code/app`. With `--json`, it prints the new space's `id`, `tab` and `terminal`.
+
+To run a command on a machine, as a script would, use `space herdr exec vps --cwd ~/code/app -- git status`. It exits with the command's code. Each remote space's `meta.exec` holds the start of that command (`["space", "herdr", "exec", "vps"]`), so a script can run something where a space lives without knowing which machine it's on (see [`meta.exec`](../internals/session-providers.md#running-commands-where-a-space-lives-metaexec)).
+
 To list or remove machines from the command line:
 
 ```sh

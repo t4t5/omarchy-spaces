@@ -91,6 +91,10 @@ You can also pass a full endpoint such as `user@hal-1:2222`, `ssh://hal-1/run/us
 
 Once connected, existing Rex sessions on `hal-1` appear in the sidebar under a collapsible **hal-1** group with an online indicator and a `+` button to start a new space there (or run `space rex new hal-1`). Opening new tabs or splits inside a remote space (`Super+T`, `Super+Enter`) automatically creates them on that host.
 
+To start a space in a particular folder on the host, pass `--dir`: `space rex new hal-1 --dir ~/code/app`. With `--json`, it prints the new space's `id`, `tab`, `session` and `block`.
+
+To run a command on a host, as a script would, use `space rex exec hal-1 --cwd ~/code/app -- git status`. It runs over the host's ssh login and exits with the command's code; a host reached over `tcp://` can't run commands. Each remote space's `meta.exec` holds the start of that command (`["space", "rex", "exec", "hal-1"]`), so a script can run something where a space lives without knowing which host it's on (see [`meta.exec`](../internals/session-providers.md#running-commands-where-a-space-lives-metaexec)).
+
 `rex open`, and a program on the host that opens a link (such as a CLI's sign-in page), opens it in your laptop's browser. A host can open only `http`, `https` and `mailto` links, not files.
 
 Everything that connects to a host over ssh shares one login: the daemon and every terminal on it reuse a single background ssh connection. When several connect at once, after your laptop wakes for example, only the first one logs in and the rest wait for it. If your ssh agent asks before each use of a key, as 1Password does, that's one prompt rather than one per terminal.

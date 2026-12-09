@@ -46,7 +46,8 @@ In a clone of this repository, `just rex-install` builds `space-rex` with cargo 
 ```sh
 space rex [--server NAME|ENDPOINT] ls [--json]
 space rex [--server NAME|ENDPOINT] attach [block:...|host:block:...|session:...|label]
-space rex [--server NAME|ENDPOINT] new [HOST] [--name NAME] [--silent]
+space rex [--server NAME|ENDPOINT] new [HOST] [--dir DIR] [--name NAME] [--silent] [--json]
+space rex [--server NAME|ENDPOINT] exec [HOST] [--cwd DIR] -- <cmd...>
 space rex [--server NAME|ENDPOINT] shell [-- <cmd...>]
 space rex host add <ENDPOINT> [--name NAME] [--label LABEL] [--icon GLYPH] [--no-adopt] [--no-close] [--check]
 space rex host login <NAME>

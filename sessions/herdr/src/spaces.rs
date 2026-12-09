@@ -37,12 +37,19 @@ pub fn terminal_machine(address: &str) -> Option<&str> {
         .filter(|m| !m.is_empty())
 }
 
-/// Links a Spaces space to `herdr_space_id` (and to its remote `hc` machine
-/// and sidebar group when `machine` is `Some`).
+/// How to run a command on remote `hc` machine `machine`, for a space's
+/// `meta.exec`.
+pub fn machine_exec(machine: &str) -> serde_json::Value {
+    serde_json::json!(["space", PROVIDER_ID, "exec", machine])
+}
+
+/// Links a Spaces space to `herdr_space_id` (and to its remote `hc` machine,
+/// sidebar group and `exec` when `machine` is `Some`).
 pub fn tag_space(space_id: &str, herdr_space_id: &str, machine: Option<&str>) {
     let _ = set_meta(space_id, HERDR_SPACE_META_KEY, herdr_space_id);
     if let Some(m) = machine {
         let _ = set_meta(space_id, HERDR_MACHINE_META_KEY, m);
         let _ = set_meta(space_id, GROUP_META_KEY, &machine_group(m));
+        let _ = set_meta_json(space_id, EXEC_META_KEY, &machine_exec(m));
     }
 }
