@@ -5,7 +5,7 @@
 const VERSION = 2
 
 // Before there is any.
-export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], providers: [] }
+export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], providers: [], menu: { space: [], tab: [] } }
 const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
 
 // A line of `space watch`, or throws with a readable message:
@@ -72,7 +72,28 @@ export function parseState(text) {
       })),
     groups: parseGroups(state.groups),
     providers: parseProviders(state.providers),
+    menu: parseMenu(state.menu),
   }
+}
+
+function parseMenu(menu) {
+  const items = (list) => {
+    if (!Array.isArray(list)) return []
+    const out = []
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
+      if (!item || typeof item.label !== "string" || item.label === "") continue
+      out.push({
+        index: i,
+        label: item.label,
+        icon: typeof item.icon === "string" ? item.icon : "",
+        when: typeof item.when === "string" ? item.when : "",
+      })
+    }
+    return out
+  }
+  if (!menu || typeof menu !== "object") return { space: [], tab: [] }
+  return { space: items(menu.space), tab: items(menu.tab) }
 }
 
 // The running providers that offer adding hosts, each needing at least a
@@ -325,10 +346,50 @@ export function filterRows(rows, query) {
     .map((entry) => entry.row)
 }
 
+// Looks up `key` in a space's `meta` object: literal key first (for flat
+// dotted keys such as `herdr.machine` or `rex.host`), then dot-separated path
+// across nested plain objects (such as `git.branch`).
+function metaValue(meta, key) {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta) || !key) return undefined
+  if (Object.prototype.hasOwnProperty.call(meta, key)) return meta[key]
+  let cur = meta
+  for (const part of key.split(".")) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, part)) {
+      return undefined
+    }
+    cur = cur[part]
+  }
+  return cur
+}
+
+// Whether a custom menu entry's `when` condition (`meta.<key>`, `!meta.<key>`,
+// or `meta.<key>=<value>`) holds for a space's `meta` object.
+export function matchesWhen(when, meta) {
+  const raw = String(when || "").trim()
+  if (!raw) return true
+  const negate = raw.startsWith("!")
+  const expr = negate ? raw.slice(1) : raw
+  if (!expr.startsWith("meta.")) return false
+  const rest = expr.slice(5)
+  const eq = rest.indexOf("=")
+  const key = eq >= 0 ? rest.slice(0, eq) : rest
+  if (!key) return false
+  const value = metaValue(meta, key)
+  let matched
+  if (eq >= 0) {
+    const expected = rest.slice(eq + 1)
+    matched = value !== undefined && value !== null && String(value) === expected
+  } else {
+    matched = value !== undefined && value !== null && value !== false && value !== "" && value !== 0
+  }
+  return negate ? !matched : matched
+}
+
 // A row's right-click menu: which actions apply, and why not when one
 // doesn't. `home` has none. Icons are Nerd Font glyphs: a pencil, a smiley,
-// a broom, a cross.
-export function rowActions(row) {
+// a broom, a cross. `custom` holds the user's `[[menu.space]]` entries, shown
+// after the built-in ones above the separator before Close.
+export function rowActions(row, custom) {
   if (!row || row.id === "home") return []
   const windows = row.windows > 0 ? row.windows : 0
   // An empty space stays until it's closed. Without Hyprland, nothing closes.
@@ -339,6 +400,21 @@ export function rowActions(row) {
   ]
   if (row.icon) {
     actions.push({ id: "clear-icon", icon: "\u{f00e2}", label: "Remove icon", enabled: true, hint: "", separatorBefore: false })
+  }
+  const extra = toArray(custom)
+  for (let i = 0; i < extra.length; i++) {
+    const item = extra[i]
+    if (!item || typeof item.label !== "string" || !item.label) continue
+    if (item.when && !matchesWhen(item.when, row.meta)) continue
+    const idx = Number.isInteger(item.index) ? item.index : i
+    actions.push({
+      id: "custom:" + idx,
+      icon: typeof item.icon === "string" ? item.icon : "",
+      label: item.label,
+      enabled: true,
+      hint: "",
+      separatorBefore: false,
+    })
   }
   actions.push({
     id: "close",
@@ -371,11 +447,12 @@ export function groupActions(group) {
 // double-clicking it does, move it to another space, of which there may be
 // none (`elsewhere`), or close it. An empty tab is only there while
 // you're on it, so closing it takes another tab to go to: closing a tab
-// never ends its space.
-export function tabActions(tab, model, elsewhere) {
+// never ends its space. `custom` holds the user's `[[menu.tab]]` entries,
+// shown after the built-in ones above the separator before Close.
+export function tabActions(tab, model, elsewhere, custom, meta) {
   if (!tab) return []
   const leavable = model.tabs.some((t) => t.id !== tab.id && t.windows > 0)
-  return [
+  const actions = [
     { id: "rename-tab", icon: "\u{f0cb6}", label: "Rename", enabled: true, hint: "", separatorBefore: false },
     {
       id: "move-tab",
@@ -385,15 +462,31 @@ export function tabActions(tab, model, elsewhere) {
       hint: "",
       separatorBefore: false,
     },
-    {
-      id: "close-tab",
-      icon: "\u{f0156}",
-      label: "Close tab",
-      enabled: tab.windows > 0 || (tab.active && leavable),
-      hint: "",
-      separatorBefore: true,
-    },
   ]
+  const extra = toArray(custom)
+  for (let i = 0; i < extra.length; i++) {
+    const item = extra[i]
+    if (!item || typeof item.label !== "string" || !item.label) continue
+    if (item.when && !matchesWhen(item.when, meta)) continue
+    const idx = Number.isInteger(item.index) ? item.index : i
+    actions.push({
+      id: "custom:" + idx,
+      icon: typeof item.icon === "string" ? item.icon : "",
+      label: item.label,
+      enabled: true,
+      hint: "",
+      separatorBefore: false,
+    })
+  }
+  actions.push({
+    id: "close-tab",
+    icon: "\u{f0156}",
+    label: "Close tab",
+    enabled: tab.windows > 0 || (tab.active && leavable),
+    hint: "",
+    separatorBefore: true,
+  })
+  return actions
 }
 
 // What to ask before closing a tab, for the windows that go with it; "" when

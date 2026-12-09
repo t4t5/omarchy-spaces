@@ -58,10 +58,14 @@ Item {
     : null
   // Its provider stopped reporting it: the menu goes.
   onMenuGroupChanged: if (!root.menuGroup && root.menuGroupFor) root.closeMenu()
+  readonly property var menuTabSpace: {
+    var id = root.menuTabAt && root.menuTabAt.monitor ? root.menuTabAt.monitor.space : ""
+    return id ? rows.find(function(row) { return row.id === id }) || null : null
+  }
   readonly property var menuActions: root.menuTabFor
-    ? Spaces.tabActions(root.menuTab, root.menuTabAt ? root.menuTabAt.monitor : root.here, root.moveTargets.length > 0)
+    ? Spaces.tabActions(root.menuTab, root.menuTabAt ? root.menuTabAt.monitor : root.here, root.moveTargets.length > 0, root.now.menu ? root.now.menu.tab : [], root.menuTabSpace ? root.menuTabSpace.meta : null)
     : root.menuGroupFor ? Spaces.groupActions(root.menuGroup)
-    : Spaces.rowActions(root.menuRow)
+    : Spaces.rowActions(root.menuRow, root.now.menu ? root.now.menu.space : [])
   // Whether the tab's menu has given way to asking whether to close it, and
   // what it asks.
   property bool confirmingClose: false
@@ -163,6 +167,7 @@ Item {
     else if (id === "close-tab") root.closeTab()
     else if (id === "move-tab") root.movingTab = true
     else if (root.menuGroupFor) root.runGroupAction(id)
+    else if (String(id).indexOf("custom:") === 0) root.runCustomAction(id)
     else root.act(id, root.menuTabFor ? root.menuTab : root.menuRow)
   }
 
@@ -235,6 +240,21 @@ Item {
     var action = root.menuActions.find(function(a) { return a.id === id })
     root.closeMenu()
     if (action && action.command && action.command.length > 0) root.run(action.command)
+  }
+
+  // Runs a custom entry from `config.toml` (`[[menu.space]]` / `[[menu.tab]]`)
+  // through `space menu run`.
+  function runCustomAction(id) {
+    var action = root.menuActions.find(function(a) { return a.id === id })
+    var kind = root.menuTabFor ? "tab" : "space"
+    var target = root.menuTabFor || root.menuFor
+    var index = String(id).slice("custom:".length)
+    root.closeMenu()
+    if (target && index !== "") {
+      var args = ["space", "menu", "run", kind, index, target]
+      if (action && action.label) args.push("--label=" + String(action.label))
+      root.run(args)
+    }
   }
 
   // An action from a space's menu (Spaces.rowActions), or a tab's
