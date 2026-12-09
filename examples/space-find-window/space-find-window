@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Finds a window in any space with Omarchy's menu, by its title or its app, and
+# goes to it: its space, its tab and its monitor. Built on
+# `space window ls --json` and `space window go`. It needs `jq`.
+set -euo pipefail
+
+# One line per window: its address, its title, and "app · space · tab n".
+rows=$(space window ls --json | jq -r '
+  .windows[]
+  | [.address, (if .title != "" then .title else .class end),
+     ([.class, .space_label, (if .slot then "tab \(.slot)" else empty end)] | join(" · "))]
+  | map(gsub("[\t\r\n]"; " "))
+  | join("\t")')
+[[ -n $rows ]] || exit 0
+
+# Each as "<icon><TAB><title><TAB><subtext>", which the menu shows as the title
+# with the subtext under it.
+options=()
+while IFS=$'\t' read -r _ title detail; do
+  options+=($''$'\t'"$title"$'\t'"$detail")
+done <<<"$rows"
+
+# Escape gives nothing back.
+picked=$(omarchy-menu-select "Window" "${options[@]}" -- --width 600) || exit 0
+[[ -n $picked ]] || exit 0
+
+# The menu returns "<title><TAB><subtext>": the first window that has them.
+address=$(PICKED="$picked" awk -F'\t' '$2 "\t" $3 == ENVIRON["PICKED"] { print $1; exit }' <<<"$rows")
+[[ -n $address ]] && exec space window go "$address"

@@ -59,6 +59,38 @@ pub fn status_dir() -> PathBuf {
     runtime_dir().join("status")
 }
 
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/windows/`: ephemeral runtime report files
+/// written by live window processes and the `space shell` adapter (`<pid>.json`).
+pub fn windows_dir() -> PathBuf {
+    runtime_dir().join("windows")
+}
+
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/groups/`: ephemeral sidebar group files
+/// written by session providers (`<id>.json`).
+pub fn groups_dir() -> PathBuf {
+    runtime_dir().join("groups")
+}
+
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/providers/`: ephemeral files in which
+/// running session providers offer what they can do (`<id>.json`).
+pub fn providers_dir() -> PathBuf {
+    runtime_dir().join("providers")
+}
+
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/restoring`: there while `space restore`
+/// opens a saved session, holding its process id and start time, so
+/// `space events` can say a restore is running.
+pub fn restoring_file() -> PathBuf {
+    runtime_dir().join("restoring")
+}
+
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/restore/`: ephemeral markers created while
+/// `space restore` waits for a terminal window, removed if `space shell --exec`
+/// exits before a window maps.
+pub fn restore_dir() -> PathBuf {
+    runtime_dir().join("restore")
+}
+
 /// `$XDG_RUNTIME_DIR/omarchy-kitty-<pid>`: the remote-control socket Omarchy's
 /// default `/etc/xdg/kitty/kitty.conf` opens for each Kitty process.
 pub fn kitty_socket(pid: u32) -> PathBuf {

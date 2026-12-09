@@ -229,6 +229,12 @@ impl Hypr {
         read().context("unexpected reply from Hyprland to a batch")
     }
 
+    /// A word from Hyprland's config, as `general:layout` is.
+    pub fn option_word(&self, name: &str) -> Option<String> {
+        let option: serde_json::Value = self.query(&format!("getoption {name}")).ok()?;
+        Some(option.get("str")?.as_str()?.to_string())
+    }
+
     /// A number from Hyprland's config, `None` when it has none by that name.
     pub fn option(&self, name: &str) -> Option<i32> {
         let option: serde_json::Value = self.query(&format!("getoption {name}")).ok()?;
@@ -274,6 +280,14 @@ impl Hypr {
         } else {
             bail!("Hyprland refused `{expression}`: {reply}")
         }
+    }
+
+    /// Runs a Lua dispatch expression with `cursor.no_warps` on, so the
+    /// pointer stays where it is: for a click, where the pointer jumping to
+    /// the window would be in the way.
+    pub fn dispatch_no_warp(&self, expression: &str) -> Result<()> {
+        self.eval(&without_warps(expression))
+            .with_context(|| format!("Hyprland refused `{expression}`"))
     }
 }
 
@@ -321,6 +335,18 @@ pub fn focus_workspace(selector: &str) -> String {
     format!("hl.dsp.focus({{ workspace = {} }})", lua_string(selector))
 }
 
+/// Lua that dispatches `expression` with `cursor.no_warps` on, so the pointer
+/// stays where it is, and then puts it back as it was.
+fn without_warps(expression: &str) -> String {
+    format!(
+        "local no_warps = hl.get_config(\"cursor.no_warps\")\n\
+         hl.config({{ cursor = {{ no_warps = true }} }})\n\
+         local ok, err = pcall(function() hl.dispatch({expression}) end)\n\
+         hl.config({{ cursor = {{ no_warps = no_warps }} }})\n\
+         if not ok then error(err) end"
+    )
+}
+
 /// Move a window to a workspace by selector, and go along with it when
 /// `follow`: the one at `address`, whether or not it has focus, or else the
 /// focused one. A grouped one takes its group.
@@ -331,6 +357,15 @@ pub fn move_window(address: Option<&str>, selector: &str, follow: bool) -> Strin
     format!(
         "hl.dsp.window.move({{ workspace = {}, follow = {follow}{window} }})",
         lua_string(selector)
+    )
+}
+
+/// Focus the window at `address`. Hyprland shows its workspace first, on the
+/// monitor that has it, and the monitor takes the focus.
+pub fn focus_window(address: &str) -> String {
+    format!(
+        "hl.dsp.focus({{ window = {} }})",
+        lua_string(&format!("address:{address}"))
     )
 }
 
@@ -383,20 +418,73 @@ pub fn exec_on(command: &str, workspace: &str) -> String {
     )
 }
 
-/// Has windows of a class open on `workspace`, as `name:s1:1 silent`, until
-/// `enabled` is false.
-pub fn open_class_on(class: &str, workspace: &str, enabled: bool) -> String {
+/// `exec_on` with the windows' animations left as they are, for a command
+/// whose windows open where you already are, with nothing to bring them back
+/// afterwards.
+pub fn exec_animated_on(command: &str, workspace: &str) -> String {
     format!(
-        "hl.window_rule({{ name = \"omarchy-spaces-restore\", match = {{ class = {} }}, \
-         workspace = {}, enabled = {enabled} }})",
+        "hl.dsp.exec_cmd({}, {{ workspace = {} }})",
+        lua_string(command),
+        lua_string(workspace)
+    )
+}
+
+/// Has windows of a class open on `workspace`, as `special:omarchy-spaces-1 silent`,
+/// until `enabled` is false, without taking focus, even when they ask for it.
+/// Rules with different names can be on at once, and are tracked in Hyprland's
+/// Lua state so `disable_rules_with_prefix` can clear leftovers if restore is
+/// killed mid-run.
+pub fn open_class_on(name: &str, class: &str, workspace: &str, enabled: bool) -> String {
+    let name_q = lua_string(name);
+    let rule = format!(
+        "hl.window_rule({{ name = {name_q}, match = {{ class = {} }}, \
+         workspace = {}, no_initial_focus = true, focus_on_activate = false, enabled = {enabled} }})",
         lua_string(class),
         lua_string(workspace)
+    );
+    if enabled {
+        format!(
+            "_G.__omarchy_spaces_restore_rules = _G.__omarchy_spaces_restore_rules or {{}}\n\
+             _G.__omarchy_spaces_restore_rules[{name_q}] = {rule}"
+        )
+    } else {
+        format!(
+            "if _G.__omarchy_spaces_restore_rules then _G.__omarchy_spaces_restore_rules[{name_q}] = nil end\n\
+             {rule}"
+        )
+    }
+}
+
+/// Disables any leftover runtime window rules whose name starts with `prefix`
+/// (left behind if `space restore` was killed before dropping its rules).
+pub fn disable_rules_with_prefix(prefix: &str) -> String {
+    format!(
+        "local rules = _G.__omarchy_spaces_restore_rules\n\
+         if rules then\n\
+         for name, rule in pairs(rules) do\n\
+         if type(name) == \"string\" and name:sub(1, {}) == {} then\n\
+         pcall(function() rule:set_enabled(false) end)\n\
+         rules[name] = nil\n\
+         end\n\
+         end\n\
+         end",
+        prefix.len(),
+        lua_string(prefix)
     )
 }
 
 /// Run a shell command.
 pub fn exec(command: &str) -> String {
     format!("hl.dsp.exec_cmd({})", lua_string(command))
+}
+
+/// Has a window drawn whole at once wherever it goes, as `exec_on` does,
+/// until `animate_again`.
+pub fn stop_animating(address: &str) -> String {
+    format!(
+        "hl.dsp.window.set_prop({{ prop = \"no_anim\", value = \"true\", window = {} }})",
+        lua_string(&format!("address:{address}"))
+    )
 }
 
 /// Lets a window placed by `exec_on` animate again, as others do. A value
@@ -437,6 +525,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dispatches_without_warps_and_puts_them_back() {
+        let lua = without_warps(&focus_workspace("name:ren:1"));
+        assert!(lua.starts_with("local no_warps = hl.get_config(\"cursor.no_warps\")\n"));
+        assert!(lua.contains(
+            r#"pcall(function() hl.dispatch(hl.dsp.focus({ workspace = "name:ren:1" })) end)"#
+        ));
+        assert!(lua.contains("hl.config({ cursor = { no_warps = no_warps } })"));
+        assert!(lua.ends_with("if not ok then error(err) end"));
+    }
+
+    #[test]
     fn builds_dispatch_expressions() {
         assert_eq!(
             focus_workspace("name:ren:1"),
@@ -460,9 +559,38 @@ mod tests {
             r#"hl.dsp.exec_cmd("kitty", { workspace = "name:s1:1 silent", no_anim = true })"#
         );
         assert_eq!(
+            exec_animated_on("kitty", "name:s1:1 silent"),
+            r#"hl.dsp.exec_cmd("kitty", { workspace = "name:s1:1 silent" })"#
+        );
+        assert_eq!(
+            stop_animating("0x55a4"),
+            r#"hl.dsp.window.set_prop({ prop = "no_anim", value = "true", window = "address:0x55a4" })"#
+        );
+        assert_eq!(
             animate_again("0x55a4"),
             r#"hl.dsp.window.set_prop({ prop = "no_anim", value = "false", window = "address:0x55a4" })"#
         );
+        let rule_on = open_class_on(
+            "omarchy-spaces-restore-1",
+            "^Files$",
+            "special:omarchy-spaces-1 silent",
+            true,
+        );
+        assert!(
+            rule_on.contains("_G.__omarchy_spaces_restore_rules[\"omarchy-spaces-restore-1\"]")
+        );
+        assert!(rule_on.contains("enabled = true"));
+        let rule_off = open_class_on(
+            "omarchy-spaces-restore-1",
+            "^Files$",
+            "special:omarchy-spaces-1 silent",
+            false,
+        );
+        assert!(rule_off.contains("= nil"));
+        assert!(rule_off.contains("enabled = false"));
+        let clear = disable_rules_with_prefix("omarchy-spaces-restore-");
+        assert!(clear.contains("name:sub(1, 23) == \"omarchy-spaces-restore-\""));
+        assert!(clear.contains("rule:set_enabled(false)"));
         assert_eq!(
             close_window("0x55a4"),
             r#"hl.dsp.window.close({ window = "address:0x55a4" })"#

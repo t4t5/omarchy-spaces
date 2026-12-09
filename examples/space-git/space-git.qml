@@ -1,5 +1,6 @@
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // A space's git branch, under its name in the sidebar, from the `git` key the
 // space-git script keeps in its metadata. A dot when it has changes. Nothing
@@ -8,8 +9,8 @@ Item {
   id: root
 
   property var space: null
-  property color foreground: Color.bar.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.bar.text
+  property color accent: Commons.Color.accent
 
   readonly property var git: root.space && root.space.meta ? root.space.meta.git : null
 

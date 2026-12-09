@@ -20,14 +20,27 @@ const GHOSTTY: &str = "ghostty --gtk-single-instance=false --quit-after-last-win
 const GHOSTTY_ENTRY: &str = "com.mitchellh.ghostty.desktop";
 
 /// The command that opens a terminal: for `sh -c`, with `SPACES_DIR` set to
-/// its folder, running `space shell` so OSC 7501 works in every terminal.
+/// its folder, running `space shell` so OSC 7501, OSC 7577, and local OSC 7
+/// work in every terminal.
 pub fn terminal() -> String {
     terminal_running(Some(&space_shell()))
 }
 
-/// The same, with the terminal picking up a conversation or command, which
-/// `space shell` does.
-pub fn resuming_terminal() -> String {
+/// The same, running `SPACES_RUN` in the user's shell, which stays open when
+/// it ends.
+pub fn in_shell_terminal() -> String {
+    terminal_running(Some(&format!("{} --in-shell", space_shell())))
+}
+
+/// The same, resuming an OSC 7577 command in `$SHELL`, past any
+/// `[terminal] wrapper` and shell builtins.
+pub fn resume_in_shell_terminal() -> String {
+    terminal_running(Some(&format!("{} --in-shell --resume", space_shell())))
+}
+
+/// The same, running `SPACES_RUN` as the terminal's only process, so the
+/// window closes when it ends.
+pub fn exec_terminal() -> String {
     terminal_running(Some(&space_shell()))
 }
 
@@ -65,6 +78,21 @@ fn prefers_ghostty(config_dir: &Path) -> bool {
             Some(first.trim_start_matches('+') == GHOSTTY_ENTRY)
         })
         .unwrap_or(false)
+}
+
+/// The desktop entry ID of the terminal you chose in Omarchy (e.g. `kitty` or
+/// `com.mitchellh.ghostty`), if `xdg-terminal-exec` says.
+pub fn terminal_entry() -> Option<String> {
+    let output = std::process::Command::new("xdg-terminal-exec")
+        .arg("--print-id")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let id = String::from_utf8(output.stdout).ok()?;
+    let id = id.trim().split(':').next()?.trim_end_matches(".desktop");
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// Runs an app as Omarchy does, in a scope of its own. Outside a uwsm session,

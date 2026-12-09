@@ -79,6 +79,26 @@ main() {
       rm -f "$skill_link"
     fi
   done
+
+  # Bundled session providers and their units, if this installed them, with each
+  # daemon turned off if it was ours.
+  local provider
+  for provider in rex herdr; do
+    if [[ -f $state/installed-$provider ]]; then
+      local prog="$HOME/.local/bin/space-$provider"
+      local svc="space-$provider.service"
+      local unit="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user/$svc"
+      if [[ $(systemctl --user show -P FragmentPath "$svc" 2>/dev/null) == "$unit" ]]; then
+        systemctl --user disable --now "$svc" 2>/dev/null
+      fi
+      rm -f "$unit"
+      systemctl --user daemon-reload 2>/dev/null
+      if [[ -f $prog && $(sha256sum "$prog" | awk '{print $1}') == "$(cat "$state/installed-$provider")" ]]; then
+        rm -f "$prog"
+      fi
+    fi
+  done
+
   hyprctl reload
   bring_windows_home
   restore_bar

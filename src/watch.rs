@@ -32,15 +32,16 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, bail};
 
-use crate::browser::Browsers;
+use crate::browser::{self, Browsers};
 use crate::config::Config;
+use crate::desktop;
 use crate::hypr::Hypr;
 use crate::live;
 use crate::paths;
 use crate::restore;
 use crate::session;
 use crate::spaces::Store;
-use crate::state::Last;
+use crate::state::{self, Last};
 use crate::{events, kitty, sound, status, terminal, view};
 
 /// How often the active space's terminals' shells are read.
@@ -50,6 +51,10 @@ const SLOW: Duration = Duration::from_secs(2);
 /// How long to let a burst of events settle before reading again: opening a
 /// window sends several.
 const SETTLE: Duration = Duration::from_millis(20);
+/// How long after `space watch` starts a saved `session-previous.json` keeps
+/// `restoring` true while waiting for the plugin's `space restore --auto` to
+/// begin.
+const PENDING_RESTORE: Duration = Duration::from_secs(30);
 
 /// What wakes the watch.
 enum Message {
@@ -71,12 +76,16 @@ pub fn watch(sounds: bool) -> Result<()> {
     });
     let state_dir = paths::state_dir();
     let status_dir = paths::status_dir();
+    let groups_dir = paths::groups_dir();
+    let providers_dir = paths::providers_dir();
 
     // What spaces.json held before the snapshot was taken.
     let mut known = Store::load(&state_dir)?.spaces;
     let mut snapshot = live::snapshot(&hypr)?;
     // What each window's shell was doing when last read, by address.
     let mut shells: HashMap<String, (terminal::Place, Option<terminal::Shell>)> = HashMap::new();
+    let mut reports_by_window: HashMap<String, Option<space_session::WindowReport>> =
+        HashMap::new();
     let mut kitty = kitty::Reader::default();
     let mut last = Last::load(&state_dir)?;
     // Saving the session is a convenience; the watch goes on without it.
@@ -89,12 +98,16 @@ pub fn watch(sounds: bool) -> Result<()> {
             .as_mut()
             .map(|saver| restore::known_browsers(&saver.before()))
             .unwrap_or_default(),
+        browser::ADAPTERS,
     );
+    let mut desktop_entries = desktop::Cache::load();
     let mut last_seen = stamp(&state_dir.join("last"));
     // The turn each agent was on when you last looked at it.
     let mut seen: HashMap<String, u64> = HashMap::new();
     // What each agent was last doing, to ring on a change.
     let mut words: HashMap<String, String> = HashMap::new();
+    // When each window's effective status last changed (Unix ms).
+    let mut status_since: HashMap<String, (status::Status, u64)> = HashMap::new();
     let mut seeded = false;
     let mut turns = status::Turns::default();
     // `None` until the config can be read.
@@ -102,6 +115,8 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut config_seen = stamp(&paths::config_file());
     let mut focused = hypr.active_window_address()?;
     let mut read_all = true;
+    let mut restore_wait = RestoreWait::new(&state_dir, Instant::now());
+    let mut was_restoring = false;
     let mut slow_at = Instant::now();
     // When to read again after a switch shown before its burst settled.
     let mut again_at: Option<Instant> = None;
@@ -111,9 +126,21 @@ pub fn watch(sounds: bool) -> Result<()> {
     // without it, and without it when another watch already serves them,
     // retrying on the slow tick so an overlapping restart takes over cleanly.
     let mut hub = serve_hub();
+    // Whether a window opened on a hidden restore workspace, to bring out (and
+    // clear any leftover restore rules) once no restore holds the lock.
+    let mut strays = false;
 
     loop {
         let now = Instant::now();
+        let restore_enabled = config.as_ref().is_none_or(|c| c.restore.enabled);
+        let restoring =
+            restore_wait.restoring(restore::running(), restore_enabled, &state_dir, now);
+        let restore_ended = was_restoring && !restoring;
+        was_restoring = restoring;
+        if restore_ended {
+            read_all = true;
+            refresh(&hypr, &mut snapshot);
+        }
         if now >= slow_at {
             read_all = true;
             slow_at = now + SLOW;
@@ -124,13 +151,11 @@ pub fn watch(sounds: bool) -> Result<()> {
                 hub = serve_hub();
             }
             // Hyprland has no event for a window resized or a split turned.
-            refresh(&hypr, &mut snapshot);
-            match config.as_ref().map(|config| config.restore.browsers) {
-                Some(true) => browsers.refresh(&snapshot.browser_windows, now),
-                Some(false) => browsers.forget(),
-                // It may be about to say not to.
-                None => {}
+            if !restore_ended {
+                refresh(&hypr, &mut snapshot);
             }
+            desktop_entries.refresh();
+            browsers.refresh(&snapshot.browser_windows, now);
         }
 
         // What the terminals' shells are doing: the active space's now, and
@@ -141,6 +166,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             .map(|w| w.address.clone())
             .collect();
         shells.retain(|address, _| live_addresses.contains(address));
+        reports_by_window.retain(|address, _| live_addresses.contains(address));
         let refresh_all = read_all;
         for window in &snapshot.space_windows {
             let known = shells.get(&window.address);
@@ -150,6 +176,12 @@ pub fn watch(sounds: bool) -> Result<()> {
             {
                 let before = known.and_then(|(_, shell)| Some(shell.as_ref()?.pid));
                 let shell = terminal::shell(window.place, before);
+                if shell.is_none() {
+                    let rep = terminal::window_report(window.place);
+                    reports_by_window.insert(window.address.clone(), rep);
+                } else {
+                    reports_by_window.remove(&window.address);
+                }
                 shells.insert(window.address.clone(), (window.place, shell));
             }
         }
@@ -185,7 +217,11 @@ pub fn watch(sounds: bool) -> Result<()> {
             config_seen = configured;
         }
 
-        let mut live = live::live_from(&snapshot, |window| shells.get(&window.address)?.1.clone());
+        let mut live = live::live_from_with_reports(
+            &snapshot,
+            |window| shells.get(&window.address)?.1.clone(),
+            |window| reports_by_window.get(&window.address)?.clone(),
+        );
         live.apply_kitty(&snapshot, &kitty);
         let reports = status::read_reports(&status_dir, true);
         live.apply_reports(&snapshot, &reports, true);
@@ -243,10 +279,11 @@ pub fn watch(sounds: bool) -> Result<()> {
         seen.retain(|key, _| live_keys.contains(key));
         words.retain(|key, _| live_keys.contains(key));
         live.set_statuses(|agent| seen.get(&agent.process) == Some(&agent.turn));
+        let status_changed = update_status_since(&mut status_since, &live.statuses, state::now());
 
         let mut store = Store::lock(&state_dir)?;
-        // Another command changed the spaces, perhaps adding one that the
-        // snapshot is too old to have, which it would then prune.
+        // Another command changed the spaces, perhaps naming a tab that the
+        // snapshot is too old to have, whose name it would then drop.
         if store.spaces != known {
             known = std::mem::take(&mut store.spaces);
             drop(store);
@@ -254,7 +291,8 @@ pub fn watch(sounds: bool) -> Result<()> {
             read_all = true;
             continue;
         }
-        let rows = live::rows(&mut store, Some(&live), &last);
+        let groups = space_session::list_live_groups(&groups_dir, true);
+        let rows = live::rows(&mut store, Some(&live), &last, &groups);
         if let Err(e) = store.save() {
             eprintln!("space: warning: {e:#}");
         }
@@ -265,6 +303,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             &live,
             &snapshot,
             &browsers,
+            desktop_entries.entries(),
             &saver
                 .as_mut()
                 .map(session::Saver::before)
@@ -278,9 +317,16 @@ pub fn watch(sounds: bool) -> Result<()> {
             eprintln!("space: warning: {e:#}");
         }
         if let Some(hub) = &hub {
-            hub.publish(events::State::of(&snapshot, &live, &rows));
+            hub.publish(events::State::of(&snapshot, &live, &rows, restoring));
         }
-        let json = serde_json::to_string(&view::state(&snapshot, &live, &rows))?;
+        let json = serde_json::to_string(&view::state(
+            &snapshot,
+            &live,
+            &rows,
+            &status_changed,
+            &groups,
+            &space_session::list_live_providers(&providers_dir, true),
+        ))?;
         if json != printed {
             // Nobody reading any more: done.
             if writeln!(out, "{json}").and_then(|()| out.flush()).is_err() {
@@ -310,7 +356,9 @@ pub fn watch(sounds: bool) -> Result<()> {
             settled_at.get_or_insert_with(|| Instant::now() + SETTLE);
             match message {
                 Message::Hyprland(event) => {
+                    strays |= restore::opens_out_of_sight(&event);
                     changed = changed.max(Change::of(&event));
+                    follow_title(&event, &mut snapshot);
                     let before = focused.clone();
                     follow(&event, &mut focused);
                     if focused != before {
@@ -319,6 +367,9 @@ pub fn watch(sounds: bool) -> Result<()> {
                 }
                 Message::HyprlandGone => bail!("Hyprland's events stopped"),
             }
+        }
+        if strays {
+            strays = !restore::bring_out_strays(&hypr);
         }
         let now = Instant::now();
         let again = again_at.is_some_and(|at| at <= now);
@@ -385,6 +436,93 @@ fn follow(event: &str, focused: &mut Option<String>) {
     }
 }
 
+/// Updates a window's live title in place from Hyprland's `windowtitlev2` event
+/// (`<addr>,<title>`), so titles stay current without a full clients read.
+fn follow_title(event: &str, snapshot: &mut live::Snapshot) {
+    let Some(("windowtitlev2", data)) = event.split_once(">>") else {
+        return;
+    };
+    let Some((raw_addr, title)) = data.split_once(',') else {
+        return;
+    };
+    let addr = raw_addr.trim().trim_start_matches("0x");
+    if addr.is_empty() {
+        return;
+    }
+    let full = format!("0x{addr}");
+    if let Some(window) = snapshot
+        .space_windows
+        .iter_mut()
+        .find(|w| w.address == full)
+    {
+        window.title = title.to_string();
+    }
+}
+
+/// Records the Unix ms timestamp when each window entered its current status
+/// and returns a flat `address -> status_changed_at` map for `view::state`.
+fn update_status_since(
+    since: &mut HashMap<String, (status::Status, u64)>,
+    statuses: &HashMap<String, status::Status>,
+    now_ms: u64,
+) -> HashMap<String, u64> {
+    since.retain(|addr, _| statuses.contains_key(addr));
+    for (addr, &status) in statuses {
+        match since.get(addr) {
+            Some((prev, _)) if *prev == status => {}
+            _ => {
+                since.insert(addr.clone(), (status, now_ms));
+            }
+        }
+    }
+    since
+        .iter()
+        .map(|(addr, &(_, at))| (addr.clone(), at))
+        .collect()
+}
+
+/// Tracks whether a restore is running or about to start right after login.
+///
+/// At login, `space watch` can start serving `space events` moments before the
+/// plugin runs `space restore --auto`. When `session-previous.json` is waiting
+/// and `[restore] enabled` is on, report `restoring = true` until `space
+/// restore` starts and finishes, the saved session disappears, restore is
+/// turned off, or `PENDING_RESTORE` elapses.
+struct RestoreWait {
+    pending: bool,
+    started_at: Instant,
+}
+
+impl RestoreWait {
+    fn new(state_dir: &Path, now: Instant) -> Self {
+        Self {
+            pending: session::previous(state_dir).ok().flatten().is_some(),
+            started_at: now,
+        }
+    }
+
+    fn restoring(
+        &mut self,
+        running: bool,
+        restore_enabled: bool,
+        state_dir: &Path,
+        now: Instant,
+    ) -> bool {
+        if running {
+            self.pending = false;
+            return true;
+        }
+        if self.pending
+            && (!restore_enabled
+                || now.duration_since(self.started_at) >= PENDING_RESTORE
+                || session::previous(state_dir).ok().flatten().is_none())
+        {
+            self.pending = false;
+        }
+        self.pending
+    }
+}
+
 /// Opens the events socket unless another watch is already serving there.
 fn serve_hub() -> Option<events::Hub> {
     events::Hub::serve(&events::socket())
@@ -446,7 +584,116 @@ mod tests {
     }
 
     #[test]
+    fn tracks_when_each_window_status_changed() {
+        let mut since = HashMap::new();
+        let mut statuses = HashMap::from([("0x1".into(), status::Status::Working)]);
+        assert_eq!(
+            update_status_since(&mut since, &statuses, 1000).get("0x1"),
+            Some(&1000)
+        );
+        // Same status keeps its original timestamp.
+        assert_eq!(
+            update_status_since(&mut since, &statuses, 2000).get("0x1"),
+            Some(&1000)
+        );
+        // Status change updates the timestamp.
+        statuses.insert("0x1".into(), status::Status::Waiting);
+        assert_eq!(
+            update_status_since(&mut since, &statuses, 3000).get("0x1"),
+            Some(&3000)
+        );
+        // Cleared status is pruned.
+        statuses.clear();
+        assert!(update_status_since(&mut since, &statuses, 4000).is_empty());
+        assert!(since.is_empty());
+    }
+
+    #[test]
+    fn follows_window_title_updates_in_place() {
+        let mut snapshot = live::Snapshot::default();
+        snapshot.space_windows.push(live::SpaceWindow {
+            address: "0x55a4".into(),
+            place: terminal::Place {
+                pid: 1,
+                nth: 0,
+                of: 1,
+            },
+            space: "s1".into(),
+            tab: Some(1),
+            class: "kitty".into(),
+            title: "old".into(),
+            rect: Default::default(),
+            floating: false,
+            fullscreen: 0,
+            grouped: vec![],
+            focus: 0,
+        });
+        follow_title("windowtitlev2>>55a4,fix, commas too", &mut snapshot);
+        assert_eq!(snapshot.space_windows[0].title, "fix, commas too");
+    }
+
+    #[test]
     fn this_binary_is_not_replaced() {
         assert!(!replaced());
+    }
+
+    fn saved_previous(dir: &Path) {
+        let saved = session::Session {
+            instance: "before".into(),
+            spaces: vec![session::Space {
+                windows: vec![session::Window {
+                    tab: 1,
+                    kind: session::WindowKind::Terminal(session::Terminal::default()),
+                    address: String::new(),
+                    floating: None,
+                    fullscreen: 0,
+                }],
+                ..Default::default()
+            }],
+        };
+        session::set_previous(dir, &saved).unwrap();
+    }
+
+    #[test]
+    fn restore_wait_holds_until_auto_restore_runs_expires_or_disables() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+
+        // Without a saved previous session, nothing is pending.
+        let mut idle = RestoreWait::new(dir.path(), t0);
+        assert!(!idle.restoring(false, true, dir.path(), t0));
+        assert!(idle.restoring(true, true, dir.path(), t0));
+        assert!(!idle.restoring(false, true, dir.path(), t0));
+
+        // With a saved previous session and auto-restore enabled, pending holds
+        // `restoring = true` before `space restore` starts, transitions cleanly
+        // once it runs, and clears immediately when it finishes (even if a file
+        // remained).
+        saved_previous(dir.path());
+        let mut wait = RestoreWait::new(dir.path(), t0);
+        assert!(wait.restoring(false, true, dir.path(), t0));
+        assert!(wait.restoring(true, true, dir.path(), t0 + Duration::from_secs(1)));
+        assert!(!wait.restoring(false, true, dir.path(), t0 + Duration::from_secs(2)));
+
+        // Turning `restore.enabled` off clears pending immediately.
+        let mut disabled = RestoreWait::new(dir.path(), t0);
+        assert!(!disabled.restoring(false, false, dir.path(), t0));
+
+        // Removing `session-previous.json` clears pending without waiting.
+        let mut consumed = RestoreWait::new(dir.path(), t0);
+        assert!(consumed.restoring(false, true, dir.path(), t0));
+        session::set_previous(dir.path(), &session::Session::default()).unwrap();
+        assert!(!consumed.restoring(false, true, dir.path(), t0 + Duration::from_millis(50)));
+
+        // If `space restore` never starts, pending expires after `PENDING_RESTORE`.
+        saved_previous(dir.path());
+        let mut expired = RestoreWait::new(dir.path(), t0);
+        assert!(expired.restoring(
+            false,
+            true,
+            dir.path(),
+            t0 + PENDING_RESTORE - Duration::from_secs(1)
+        ));
+        assert!(!expired.restoring(false, true, dir.path(), t0 + PENDING_RESTORE));
     }
 }

@@ -51,11 +51,20 @@ Item {
   // has them so.
   property var pendingOrder: null
   readonly property var rows: Spaces.ordered(root.now.spaces, root.pendingOrder)
-  readonly property var shownRows: Spaces.filterRows(root.rows, root.filterText)
+  readonly property var groups: root.now.groups || []
+  readonly property bool grouped: Spaces.hasGroups(root.rows, root.groups)
+  // Collapsed group ids ("" for local `This computer`), persisted across restarts.
+  property var collapsedGroups: []
+  readonly property string collapsedGroupsFile: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy-spaces/collapsed-groups"
+  readonly property var shownItems: Spaces.sidebarItems(root.rows, root.groups, root.collapsedGroups, root.filterText)
+  readonly property var shownRows: Spaces.sidebarSpaces(root.shownItems)
   // The space you moved the cursor to, by its id, which a fresh list then
   // keeps it on; "" while it's where it starts.
   property string picked: ""
   readonly property int selectedIndex: Spaces.cursorIndex(root.shownRows, root.filterText, root.picked)
+  readonly property string selectedSpaceId: root.selectedIndex >= 0 && root.selectedIndex < root.shownRows.length
+    ? root.shownRows[root.selectedIndex].id : ""
+  readonly property int selectedItemIndex: Spaces.itemIndexOfSpace(root.shownItems, root.selectedSpaceId)
   readonly property string error: root.watch && root.rows.length === 0 ? root.watch.error : ""
   property double searchedAt: 0
   // Enter pressed before there was a list, to act on once it arrives.
@@ -65,6 +74,8 @@ Item {
   property bool headerOnBar: false
 
   property int customWidth: 0
+  // Whether the rail names the space under the pointer (`sidebar.tooltips`).
+  property bool tooltips: true
   readonly property int panelWidth: root.customWidth > 0 ? Math.max(root.railWidth, Style.space(root.customWidth)) : Style.space(200)
 
   // The rail's geometry, from which the list's follows (SidebarList.qml).
@@ -208,6 +219,27 @@ Item {
     onExited: function(code) { if (code === 0) root.railHidden = true }
   }
 
+  Process {
+    running: true
+    command: ["cat", root.collapsedGroupsFile]
+    stdout: StdioCollector {
+      onStreamFinished: root.collapsedGroups = Spaces.parseCollapsedGroups(text)
+    }
+  }
+
+  function toggleGroup(id) {
+    var key = String(id || "")
+    var next = root.collapsedGroups.slice()
+    var at = next.indexOf(key)
+    if (at >= 0) next.splice(at, 1)
+    else next.push(key)
+    root.collapsedGroups = next
+    var encoded = Spaces.formatCollapsedGroups(next)
+    Quickshell.execDetached(["sh", "-c", encoded
+      ? "mkdir -p \"${1%/*}\" && printf '%s\\n' \"$2\" > \"$1\""
+      : "rm -f -- \"$1\"", "sh", root.collapsedGroupsFile, encoded])
+  }
+
   // Takes the keyboard to search the list, showing the sidebar for it if it
   // is hidden.
   function search() {
@@ -301,7 +333,13 @@ Item {
     if (index >= 0 && index < root.shownRows.length) root.picked = root.shownRows[index].id
   }
 
-  function activate(index) {
+  function selectById(id) {
+    if (id) root.picked = String(id)
+  }
+
+  // `noWarp` leaves the pointer where it is, rather than have it jump to the
+  // window you land on, so clicking from space to space keeps it on the sidebar.
+  function activate(index, noWarp) {
     if (root.searching && root.shownRows.length === 0 && !(root.watch && root.watch.ready)) {
       root.pending = true
       return
@@ -311,7 +349,16 @@ Item {
     if (root.controller) root.controller.closeMenu()
     root.endSearch()
     // It says why in a notification if it can't.
-    Quickshell.execDetached(["space", "go", row.id])
+    Quickshell.execDetached(noWarp ? ["space", "go", "--no-warp", row.id] : ["space", "go", row.id])
+  }
+
+  function click(index) {
+    root.activate(index, true)
+  }
+
+  function clickById(id) {
+    var index = root.shownRows.findIndex(function(r) { return r.id === id })
+    if (index >= 0) root.activate(index, true)
   }
 
   // Moves the space at `from` in the list to `to`, where a drag dropped it.
@@ -320,13 +367,21 @@ Item {
   // list is dragged, never a search's, whose order is the search's own.
   function reorder(from, to) {
     if (from === to || root.filterText !== "") return
-    var row = root.shownRows[from]
+    var row = root.rows[from]
     if (!row || row.id === "home" || to < 1) return
     root.pendingOrder = Spaces.moveRow(root.rows, from, to).map(function(r) { return r.id })
     root.picked = row.id
     ordering.restart()
     // Positions count from the first space below home.
     Quickshell.execDetached(["space", "reorder", row.id, String(to)])
+  }
+
+  function reorderById(fromId, toId) {
+    if (!fromId || !toId || fromId === toId || root.filterText !== "") return
+    var from = root.rows.findIndex(function(r) { return r.id === fromId })
+    var to = root.rows.findIndex(function(r) { return r.id === toId })
+    if (from < 1 || to < 1 || from === to) return
+    root.reorder(from, to)
   }
 
   function settleOrder() {
@@ -344,11 +399,20 @@ Item {
 
   // The `+`: a new space with a terminal in the folder you are in.
   function newSpace() {
+    root.newSpaceWith(["space", "new"])
+  }
+
+  function newSpaceWith(command) {
     if (root.controller) {
       root.controller.closeMenu()
       root.controller.endNaming(false)
     }
-    Quickshell.execDetached(["space", "new"])
+    var argv = []
+    if (command && command.length > 0) {
+      for (var i = 0; i < command.length; i++) argv.push(String(command[i]))
+    }
+    if (argv.length === 0) argv = ["space", "new"]
+    Quickshell.execDetached(argv)
   }
 
   // Whether there are tiled windows on its screen, which Hyprland moves when

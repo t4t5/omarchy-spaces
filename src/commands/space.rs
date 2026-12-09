@@ -1,16 +1,19 @@
 //! Space-level commands: `new`, `go`, `next`/`prev`, `rename`, `icon`,
 //! `reorder`, `close`, and `ls`.
 
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::Serialize;
 
 use super::{
-    focus, forget, fresh_space, moved, open_terminal_then, remember, resolve_dir, take_turn,
-    target_space,
+    focus, focus_with, forget, fresh_space, moved, open_terminal_then, opens_with, remember,
+    resolve_dir, run_on_new, take_turn, target_space,
 };
+use crate::config::Config;
 use crate::context;
 use crate::folder::Folder;
 use crate::hypr::{self, Hypr};
@@ -19,6 +22,7 @@ use crate::live::{self, Row};
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
+use crate::reserve;
 use crate::spaces::{self, Store};
 use crate::state::{self, Last};
 
@@ -29,6 +33,7 @@ pub struct NewOptions {
     pub name: Option<String>,
     pub silent: bool,
     pub json: bool,
+    pub exec: bool,
     pub command: Vec<String>,
 }
 
@@ -49,10 +54,14 @@ pub fn new(opts: NewOptions) -> Result<()> {
         Some(raw) => spaces::clean_name(&raw)?,
         None => None,
     };
+    if opts.exec && opts.command.is_empty() {
+        bail!("--exec requires a command after --");
+    }
     if !opts.command.is_empty() {
         crate::shell::encode_run(&opts.command)?;
     }
     let hypr = Hypr::from_env()?;
+    let explicit_dir = opts.dir.is_some();
     let dir = match opts.dir {
         Some(dir) => resolve_dir(dir)?,
         None => live::caller_folder(&hypr)?.0,
@@ -62,19 +71,52 @@ pub fn new(opts: NewOptions) -> Result<()> {
     let first = name::key_in(Blocks::load().of(&hypr.active_workspace()?), 1);
     let id = fresh_space(&hypr, first, None)?;
     let workspace = name::workspace_name(&id, first);
-    let env = [(context::SPACE_ID_ENV, id.as_str())];
-    let window = open_terminal_then(&hypr, &dir, &workspace, &env, &opts.command, || {
-        if opts.silent {
-            Ok(())
-        } else {
-            switch(&hypr, &id)
+    // `[new_space]`: a command in place of the terminal. Nothing opens a
+    // window until it does, so you go there first, to a space that is empty
+    // until then.
+    let on_new = opens_with(
+        Config::load_or_default().new_space.command,
+        &opts.command,
+        opts.silent,
+    );
+    let window = if on_new.is_some() {
+        let active = hypr.active_workspace()?;
+        let here = name::locate(active.id, &active.name);
+        if let Some(left_at) = here.key() {
+            remember(here.space(), left_at);
         }
-    })?;
+        focus(&hypr, &id, first)?;
+        reserve::release(&paths::reserved_dir(), &workspace);
+        None
+    } else {
+        let env = [(context::SPACE_ID_ENV, id.as_str())];
+        open_terminal_then(
+            &hypr,
+            &dir,
+            &workspace,
+            &env,
+            &opts.command,
+            opts.exec,
+            || {
+                if opts.silent {
+                    Ok(())
+                } else {
+                    switch(&hypr, &id)
+                }
+            },
+        )?
+    };
 
     // The watcher may have seen the space by now, and made its entry.
+    // Don't pre-stamp a guessed local folder onto `--exec` spaces without an
+    // explicit `dir`, so a provider adopting a remote session isn't pinned to
+    // whatever unrelated space happened to be focused before its attach client
+    // reports in.
     let mut store = Store::lock(&paths::state_dir())?;
     let entry = store.entry(&id);
-    entry.folder.get_or_insert(Folder::here(&dir));
+    if explicit_dir || !opts.exec {
+        entry.folder.get_or_insert(Folder::here(&dir));
+    }
     if let Some(name) = custom_name {
         entry.name = Some(name);
     }
@@ -82,6 +124,17 @@ pub fn new(opts: NewOptions) -> Result<()> {
         entry.order = state::now();
     }
     store.save()?;
+    drop(store);
+    if let Some(command) = &on_new {
+        run_on_new(
+            &hypr,
+            command,
+            &dir,
+            &workspace,
+            &id,
+            &name::tab_id(&id, first),
+        )?;
+    }
     if opts.json {
         let mut out = std::io::stdout().lock();
         serde_json::to_writer_pretty(
@@ -167,12 +220,25 @@ pub fn current(json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `space go <space>`: the space's last-focused workspace, or its first.
-pub fn go(target: String) -> Result<()> {
+/// `space go <space>`: the space's last-focused workspace, or its first,
+/// leaving the pointer where it is when `no_warp`.
+pub fn go(target: String, no_warp: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let (rows, _) = live::load_rows(Some(&hypr))?;
     let id = live::resolve(&rows, &target)?;
-    switch(&hypr, &id)
+    switch_with(&hypr, &id, no_warp)
+}
+
+/// `space go --nth N`: the space N places down the sidebar, `home` being 0,
+/// where you left it. Past the last one, nothing happens, so a key for each
+/// place does nothing until there's a space there.
+pub fn go_nth(n: usize, no_warp: bool) -> Result<()> {
+    let hypr = Hypr::from_env()?;
+    let (rows, _) = live::load_rows(Some(&hypr))?;
+    match rows.get(n) {
+        Some(row) => switch_with(&hypr, &row.id, no_warp),
+        None => Ok(()),
+    }
 }
 
 /// `space next` / `space prev`: the space after or before the active one in
@@ -204,6 +270,10 @@ pub(super) fn neighbour(rows: &[Row], forward: bool) -> Option<String> {
 /// workspace. Remembered first, so that whoever is told of the switch
 /// (`watch.rs`) already finds what you left.
 pub(super) fn switch(hypr: &Hypr, target: &str) -> Result<()> {
+    switch_with(hypr, target, false)
+}
+
+fn switch_with(hypr: &Hypr, target: &str, no_warp: bool) -> Result<()> {
     let active = hypr.active_workspace()?;
     let here = name::locate(active.id, &active.name);
     if here.space() == target {
@@ -215,7 +285,7 @@ pub(super) fn switch(hypr: &Hypr, target: &str) -> Result<()> {
     if let Some(left_at) = here.key() {
         remember(here.space(), left_at);
     }
-    focus(hypr, target, key)
+    focus_with(hypr, target, key, no_warp)
 }
 
 /// A space's workspaces on a monitor.
@@ -362,6 +432,9 @@ pub fn meta_set(space: Option<String>, key: String, value: String, json: bool) -
     let hypr = Hypr::from_env()?;
     let (mut store, rows, seen) = live::lock_rows(Some(&hypr))?;
     let id = target_space(space, &rows, seen.as_ref())?;
+    if id == HOME && key == live::GROUP_META {
+        bail!("home can't be put in a group");
+    }
     let meta = &mut store.entry(&id).meta;
     if !meta.contains_key(&key) && meta.len() >= spaces::MAX_META_KEYS {
         bail!(
@@ -390,7 +463,8 @@ pub fn meta_rm(space: Option<String>, key: String) -> Result<()> {
 
 /// `space reorder <space> <position>`: moves a space to `position` in the
 /// sidebar, counting from 1 below `home`, which stays first. Past the end
-/// puts it last.
+/// puts it last. A space stays among its group's (`meta.group`): moved past
+/// them, it stops at their end.
 pub fn reorder(target: String, position: usize) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let (mut store, rows, _) = live::lock_rows(Some(&hypr))?;
@@ -401,15 +475,30 @@ pub fn reorder(target: String, position: usize) -> Result<()> {
     if position == 0 {
         bail!("positions start at 1, the first space below home");
     }
-    let order: Vec<String> = rows
-        .into_iter()
-        .map(|r| r.id)
-        .filter(|r| r != HOME)
-        .collect();
+    let rows: Vec<Row> = rows.into_iter().filter(|r| r.id != HOME).collect();
+    let order: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let order = moved(order, id, position - 1);
+    let groups = space_session::list_live_groups(&paths::groups_dir(), false);
+    let group_of: HashMap<&str, &str> = rows
+        .iter()
+        .filter_map(|r| Some((r.id.as_str(), live::group_of(&r.meta)?)))
+        .collect();
+    let order = keep_groups(order, &group_of, &groups);
     restamp(&mut store, &order);
     store.save()?;
     Ok(())
+}
+
+/// `order` with each group's spaces back together, in the order groups come
+/// in (`live::group_rank`), keeping their order within it.
+fn keep_groups(
+    mut order: Vec<String>,
+    group_of: &HashMap<&str, &str>,
+    groups: &[space_session::GroupReport],
+) -> Vec<String> {
+    // Stable, so the move stands within the space's group.
+    order.sort_by_cached_key(|id| live::group_rank(group_of.get(id.as_str()).copied(), groups));
+    order
 }
 
 /// Puts the spaces in `order`, handing out the places they have again, made
@@ -429,10 +518,11 @@ fn restamp(store: &mut Store, order: &[String]) {
     }
 }
 
-/// `space close [space]`: closes every window of a space, the caller's or
-/// active one by default, which ends it. If you are in it, you go back to the
+/// `space close [space]`: closes a space and every window in it, the
+/// caller's or active one by default. If you are in it, you go back to the
 /// space you were in before, or `home`. Each app is asked, as `super+w` asks
-/// it, so it can still stop to save.
+/// it, so it can still stop to save: the space ends once they all have, and
+/// stays, with those still open, if one doesn't.
 pub fn close(target: Option<String>) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let (rows, seen) = live::load_rows(Some(&hypr))?;
@@ -458,23 +548,61 @@ pub fn close(target: Option<String>) -> Result<()> {
 
     if live.active.as_deref() == Some(id.as_str()) {
         let last = Last::load(&paths::state_dir())?;
-        let spaces = live.spaces();
+        let spaces: BTreeSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         let to = last
             .latest_except(&id, |s| s == HOME || spaces.contains(s))
             .unwrap_or(HOME)
             .to_string();
         switch(&hypr, &to)?;
     }
+    // Marked first, as this may be running in one of the windows: whoever
+    // reads the spaces next ends it once they're gone.
+    let set_closing = |closing: bool| -> Result<()> {
+        let mut store = Store::lock(&paths::state_dir())?;
+        if let Some(entry) = store.spaces.get_mut(&id) {
+            entry.closing = closing;
+        }
+        store.save()
+    };
+    set_closing(true)?;
     for address in &windows {
         hypr.dispatch(&hypr::close_window(address))?;
     }
+
+    if !closed(&hypr, &id)? {
+        set_closing(false)?;
+        println!("'{label}' stays open: some of its windows didn't close");
+        return Ok(());
+    }
+    live::load_rows(Some(&hypr))?;
     forget(&id);
     match windows.len() {
-        0 => println!("No windows open in '{label}'"),
-        1 => println!("Closed 1 window in '{label}'"),
-        n => println!("Closed {n} windows in '{label}'"),
+        0 => println!("Closed '{label}'"),
+        1 => println!("Closed '{label}' and its window"),
+        n => println!("Closed '{label}' and its {n} windows"),
     }
     Ok(())
+}
+
+/// Whether Hyprland no longer has any of a space's workspaces, waiting a
+/// little for the windows asked to close to go.
+fn closed(hypr: &Hypr, id: &str) -> Result<bool> {
+    const WAIT: Duration = Duration::from_secs(2);
+    const STEP: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    loop {
+        let up = hypr
+            .workspaces()?
+            .iter()
+            .any(|ws| name::locate(ws.id, &ws.name).space() == id);
+        if !up {
+            return Ok(true);
+        }
+        if start.elapsed() >= WAIT {
+            return Ok(false);
+        }
+        std::thread::sleep(STEP);
+    }
 }
 
 /// `space ls`: every space, the active one marked, with a window count.
@@ -501,12 +629,24 @@ pub fn ls(json: bool) -> Result<()> {
         serde_json::to_writer_pretty(&mut out, &list::list(&rows, hyprland))?;
         writeln!(out)?;
     } else {
-        write!(out, "{}", format_rows(&rows))?;
+        let screens = live
+            .as_ref()
+            .map(|(snapshot, _)| snapshot.screens.as_slice());
+        write!(out, "{}", format_rows(&rows, screens))?;
     }
     Ok(())
 }
 
-fn format_rows(rows: &[Row]) -> String {
+fn format_rows(rows: &[Row], screens: Option<&[live::Screen]>) -> String {
+    // A space is marked `*` for the one you are on, and `·` for a space only
+    // another monitor shows, so every space some monitor is on is marked.
+    // With one monitor, or all in the same space, nothing but the `*` shows.
+    let elsewhere: BTreeSet<&str> = screens
+        .into_iter()
+        .flatten()
+        .filter(|screen| !screen.focused)
+        .map(|screen| screen.shows.space())
+        .collect();
     let id_width = rows.iter().map(|r| r.id.len()).max().unwrap_or(0);
     let width = rows
         .iter()
@@ -515,7 +655,13 @@ fn format_rows(rows: &[Row]) -> String {
         .unwrap_or(0);
     let mut out = String::new();
     for row in rows {
-        let marker = if row.active { '*' } else { ' ' };
+        let marker = if row.active {
+            '*'
+        } else if elsewhere.contains(row.id.as_str()) {
+            '·'
+        } else {
+            ' '
+        };
         let windows = match row.windows {
             Some(1) => "1 window".to_string(),
             Some(n) => format!("{n} windows"),
@@ -562,5 +708,35 @@ mod tests {
         let place = |id| store.get(id).unwrap().order;
         assert!(place("s3") < place("s1") && place("s1") < place("s2"));
         assert!(place("s2") <= 30, "{}", place("s2"));
+    }
+
+    #[test]
+    fn keeps_a_moved_space_among_its_group() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let groups = [space_session::GroupReport::new("rex", "hal-1")];
+        let group_of = HashMap::from([("r1", "rex.hal-1"), ("r2", "rex.hal-1")]);
+        // This computer's a and b, then hal-1's r1 and r2.
+        let order = ids(&["a", "b", "r1", "r2"]);
+
+        // Moved past hal-1's spaces, a stops at the end of this computer's.
+        let past = moved(order.clone(), "a".to_string(), 9);
+        assert_eq!(
+            keep_groups(past, &group_of, &groups),
+            ids(&["b", "a", "r1", "r2"])
+        );
+
+        // Moved to the top, r2 stops at the start of hal-1's.
+        let top = moved(order.clone(), "r2".to_string(), 0);
+        assert_eq!(
+            keep_groups(top, &group_of, &groups),
+            ids(&["a", "b", "r2", "r1"])
+        );
+
+        // Within its group, a move stands.
+        let within = moved(order, "b".to_string(), 0);
+        assert_eq!(
+            keep_groups(within, &group_of, &groups),
+            ids(&["b", "a", "r1", "r2"])
+        );
     }
 }

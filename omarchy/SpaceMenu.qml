@@ -12,7 +12,8 @@ import "Spaces.mjs" as Spaces
 // it, change its icon, or close it (Spaces.rowActions); or a tab's, where you
 // right-clicked it on the bar: name it, move it to another space, which
 // MovePicker.qml picks in the menu's place, or close it, which asks first when
-// it has windows (Spaces.tabActions). The sidebar is
+// it has windows (Spaces.tabActions); or a sidebar group's, with the items its
+// provider reports (Spaces.groupActions). The sidebar is
 // drawn under the windows, so the menu gets a surface of its own above them,
 // covering the screen while it is open: a click anywhere outside the card
 // closes it, as does Escape. Up and Down (or j and k) move through it, and
@@ -91,8 +92,9 @@ PanelWindow {
       var at = root.controller ? root.controller.menuY : 0
       return at + height + root.edge <= root.height ? at : Math.max(root.edge, at - height)
     }
-    // A tab's has only short labels, with nothing to say beside them.
-    width: Style.space(root.controller && root.controller.menuTabFor ? 170 : 240)
+    // A tab's or a group's has only short labels, with nothing to say beside
+    // them.
+    width: Style.space(root.controller && (root.controller.menuTabFor || root.controller.menuGroupFor) ? 170 : 240)
     height: items.implicitHeight + contentTopInset + contentBottomInset
     color: Commons.Color.popups.background
     borderSpec: root.borderSpec

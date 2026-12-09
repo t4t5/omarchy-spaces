@@ -394,6 +394,11 @@ end
 
 local next_tab, prev_tab = run("tab next"), run("tab prev")
 
+-- The space `n` places down the sidebar, `home` being 0.
+local function go_to_space(n)
+  return "space go --nth " .. math.max(0, math.floor(tonumber(n) or 0))
+end
+
 -- Omarchy's workspace keys (default/hypr/bindings/tiling.lua), for tabs. Its
 -- own next and previous go through every space's, as they are all workspaces.
 local function bind_tab_keys()
@@ -597,8 +602,10 @@ local M = {
   find_space = find_space,
 
   new_space = run("new"),
+  close_space = run("close"),
   next_space = run("next"),
   prev_space = run("prev"),
+  go_to_space = go_to_space,
   rename_space = shell_call("renameSpace"),
 
   new_tab = run("tab new"),
@@ -618,6 +625,15 @@ local M = {
   -- For `space` alone (src/hypr.rs).
   internal = { sync = sync, show = show_tab },
 }
+
+-- The sidebar's "Add a host" dialog (omarchy/AddHost.qml) is a window rather
+-- than a layer above the windows, so what the provider asks meanwhile, such as
+-- a password manager approving a key, comes up on top of it.
+hl.window_rule({
+  match = { class = "^org\\.quickshell$", title = "^Add a host$" },
+  float = true,
+  center = true,
+})
 
 -- A glassy bar (double-click it to cycle opaque, glassy, clear) has Hyprland
 -- blur what is behind it. The sidebar follows the bar's look, so blur behind

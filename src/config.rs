@@ -7,8 +7,8 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
 use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer};
 
 use crate::paths;
 
@@ -19,26 +19,73 @@ type Unknown = BTreeMap<String, IgnoredAny>;
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// What runs inside new terminals (`space shell`).
+    pub terminal: Terminal,
     /// What comes back after a restart (`space restore`).
     pub restore: Restore,
     /// The sounds when an agent needs you (`sound.rs`).
     pub sounds: Sounds,
+    /// What a new space opens with (`space new`).
+    pub new_space: OnNew,
+    /// What a new tab opens with (`space tab new`).
+    pub new_tab: OnNew,
     #[serde(flatten)]
     unknown: Unknown,
 }
 
-/// `[restore]`: whether the plugin restores on start, and what comes back.
+/// `[new_space]` and `[new_tab]`: a command to run in place of the terminal
+/// that a new space or tab opens with.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct OnNew {
+    /// `None` opens the terminal as always. A command is run by `sh -c` in the
+    /// space's folder, with `SPACE_ID`, `SPACE_DIR` and `SPACE_TAB` set, and
+    /// `""` opens nothing at all, an empty space or tab.
+    pub command: Option<String>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+/// `[terminal]`: what runs inside new terminals (`space shell`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Terminal {
+    /// A command your shell runs through, such as `["space", "rex", "shell"]`
+    /// or `["ssh", "-t", "hal-1"]`. It gets no arguments for a plain terminal
+    /// (start your shell there), and `-- <argv...>` for a command to run in
+    /// that shell. Skipped by `--exec` and by restores that resume a command.
+    #[serde(deserialize_with = "deserialize_wrapper")]
+    pub wrapper: Option<Vec<String>>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+fn deserialize_wrapper<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    let argv: Option<Vec<String>> = Option::deserialize(deserializer)?;
+    if let Some(ref argv) = argv
+        && argv.first().is_none_or(|arg| arg.trim().is_empty())
+    {
+        return Err(serde::de::Error::custom(
+            "terminal.wrapper must be a non-empty command array (e.g. [\"space\", \"rex\", \"shell\"])",
+        ));
+    }
+    Ok(argv)
+}
+
+/// `[restore]`: whether your spaces open again after a restart. What comes back
+/// isn't configurable: everything that can.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Restore {
     /// Whether the plugin opens your last spaces again after a restart. `space
-    /// restore` does either way.
-    pub auto: bool,
-    /// Whether a restart picks up the agents' conversations again.
-    pub agents: bool,
-    /// Whether a restart opens the browser's windows again, and so whether
-    /// what they hold is saved.
-    pub browsers: bool,
+    /// restore` does either way. 0.4.0 called it `auto`.
+    #[serde(alias = "auto")]
+    pub enabled: bool,
+    /// The programs a restart opens again in the terminals that were running
+    /// them, as their command names (`nvim`), without what they were given.
+    pub programs: Vec<String>,
     #[serde(flatten)]
     unknown: Unknown,
 }
@@ -46,9 +93,20 @@ pub struct Restore {
 impl Default for Restore {
     fn default() -> Self {
         Self {
-            auto: true,
-            agents: true,
-            browsers: true,
+            enabled: true,
+            programs: [
+                "nvim",
+                "vim",
+                "hx",
+                "lazygit",
+                "lazydocker",
+                "btop",
+                "htop",
+                "top",
+                "yazi",
+            ]
+            .map(String::from)
+            .to_vec(),
             unknown: Unknown::new(),
         }
     }
@@ -104,8 +162,11 @@ impl Config {
     fn unknown(&self) -> Vec<String> {
         [
             ("", &self.unknown),
+            ("terminal.", &self.terminal.unknown),
             ("restore.", &self.restore.unknown),
             ("sounds.", &self.sounds.unknown),
+            ("new_space.", &self.new_space.unknown),
+            ("new_tab.", &self.new_tab.unknown),
         ]
         .into_iter()
         .flat_map(|(table, unknown)| unknown.keys().map(move |key| format!("{table}{key}")))
@@ -129,19 +190,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::load_from(&dir.path().join("config.toml")).unwrap();
         let restore = config.restore;
-        assert!(restore.auto && restore.agents && restore.browsers);
+        assert!(restore.enabled);
         assert!(!config.sounds.enabled, "no new noises unless you ask");
+        assert_eq!(config.terminal.wrapper, None);
+    }
+
+    #[test]
+    fn reads_terminal_wrapper() {
+        let config = read("[terminal]\nwrapper = [\"space\", \"rex\", \"shell\"]\n").unwrap();
+        assert_eq!(
+            config.terminal.wrapper,
+            Some(vec!["space".into(), "rex".into(), "shell".into()])
+        );
+        assert!(read("[terminal]\nwrapper = []\n").is_err());
+        assert!(read("[terminal]\nwrapper = [\"\"]\n").is_err());
+        assert!(read("[terminal]\nwrapper = \"space-rex\"\n").is_err());
     }
 
     #[test]
     fn reads_restore() {
-        let restore = read("[restore]\nbrowsers = false\n").unwrap().restore;
-        assert!(restore.auto && restore.agents && !restore.browsers);
-
-        let restore = read("[restore]\nauto = false\nagents = false\n")
-            .unwrap()
-            .restore;
-        assert!(!restore.auto && !restore.agents && restore.browsers);
+        let config = read("[restore]\nenabled = false\n").unwrap();
+        assert!(!config.restore.enabled);
+        let config = read("[restore]\nauto = false\n").unwrap();
+        assert!(!config.restore.enabled, "0.4.0's name still works");
+        assert!(config.unknown().is_empty());
+        let config = read("[restore]\nprograms = [\"lazygit\"]\n").unwrap();
+        assert_eq!(config.restore.programs, ["lazygit"]);
+        assert!(
+            Config::default()
+                .restore
+                .programs
+                .contains(&"nvim".to_string())
+        );
     }
 
     #[test]
@@ -155,19 +235,53 @@ mod tests {
     }
 
     #[test]
+    fn reads_what_a_new_space_or_tab_opens_with() {
+        let config = read("").unwrap();
+        assert_eq!(config.new_space.command, None, "unset opens the terminal");
+        assert_eq!(config.new_tab.command, None);
+
+        let config = read(
+            "[new_space]\ncommand = \"space terminal -- claude\"\n\
+             [new_tab]\ncommand = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.new_space.command.as_deref(),
+            Some("space terminal -- claude")
+        );
+        assert_eq!(
+            config.new_tab.command.as_deref(),
+            Some(""),
+            "empty is not unset"
+        );
+
+        let config = read("[new_tab]\ncmd = \"x\"\n").unwrap();
+        assert_eq!(config.new_tab.command, None);
+        assert_eq!(config.unknown(), ["new_tab.cmd"]);
+        assert!(read("[new_space]\ncommand = 3\n").is_err());
+    }
+
+    #[test]
     fn unknown_settings_leave_the_others_be() {
         let config = read(
             "roots = [\"~/dev\"]\n\
-             [restore]\nbrowsers = false\napps = true\n\
+             [terminal]\nfont = \"mono\"\n\
+             [restore]\nenabled = false\nbrowsers = false\n\
              [sounds]\nenabled = true\nbell = { a = 1.5 }\n\
              [icons]\nsize = 2\n",
         )
         .unwrap();
-        assert!(!config.restore.browsers && config.restore.auto);
+        assert!(!config.restore.enabled);
         assert!(config.sounds.enabled);
         assert_eq!(
             config.unknown(),
-            ["icons", "roots", "restore.apps", "sounds.bell"]
+            [
+                "icons",
+                "roots",
+                "terminal.font",
+                "restore.browsers",
+                "sounds.bell",
+            ]
         );
 
         // A value of the wrong kind is still a mistake.

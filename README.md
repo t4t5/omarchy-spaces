@@ -19,9 +19,9 @@ You need Omarchy 4.5 or newer.
 omarchy plugin add https://github.com/t4t5/omarchy-spaces.git --enable
 ```
 
-As it first starts, the plugin downloads the `space` command it runs on into `~/.local/bin`, from this repository's GitHub release. [What gets installed](docs/guide/install.md#what-gets-installed) lists everything it sets up.
+When it first starts, the plugin downloads the `space` command into `~/.local/bin`.
 
-**2. Add the recommended key bindings** to your `~/.config/hypr/bindings.lua` file (at the end):
+**2. Add the basic key bindings** to your `~/.config/hypr/bindings.lua` file (at the end):
 
 ```lua
 if package.searchpath("hypr.omarchy-spaces", package.path) then
@@ -33,7 +33,7 @@ if package.searchpath("hypr.omarchy-spaces", package.path) then
 end
 ```
 
-Rebinding <kbd>Super</kbd> <kbd>Return</kbd> to `spaces.terminal()` opens new terminals in your current folder (or the space's folder on an empty tab) and runs them through `space shell`, so OSC 7501 [agent status](docs/guide/agent-status.md) works across workspaces in every terminal (Foot, Ghostty, Alacritty, and Kitty). If `space` is ever missing, it falls back to Omarchy's default terminal.
+Using `spaces.terminal()` opens new terminals through `space shell`, so [agent status](docs/guide/agent-status.md) works across workspaces in every terminal.
 
 For advanced workflows, check out [all the key bindings you can add](docs/guide/keys.md).
 
@@ -43,7 +43,7 @@ For advanced workflows, check out [all the key bindings you can add](docs/guide/
 - <kbd>Super</kbd> <kbd>1</kbd>–<kbd>0</kbd> goes to a tab. Click **+** to open a new one.
 - Right-click a space or a tab to rename or close it.
 
-Your regular workspaces are still there, in the `home` space.
+For persistent sessions, you can hook up your Spaces to [Rex](docs/guide/rex.md) or [Herdr](docs/guide/herdr.md) and follow your terminals from the companion apps.
 
 For everything else, check out the [docs](docs/README.md).
 

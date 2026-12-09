@@ -15,6 +15,11 @@ use crate::name::{self, HOME};
 /// process ancestry can't be matched to a Hyprland window.
 pub const SPACE_ID_ENV: &str = "SPACE_ID";
 
+/// Set, with `SPACE_DIR` and `SPACE_ID`, on the command that `[new_space]` or
+/// `[new_tab]` runs: the new tab's id (`s1:2`) and its space's folder.
+pub const SPACE_TAB_ENV: &str = "SPACE_TAB";
+pub const SPACE_DIR_ENV: &str = "SPACE_DIR";
+
 /// How the caller's location was determined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -92,7 +97,10 @@ pub(crate) fn from_ancestors(
     if let Some(live) = live {
         for &pid in chain {
             for (space, terminals) in &live.terminals {
-                if let Some(terminal) = terminals.iter().find(|t| t.shell.pid == pid) {
+                if let Some(terminal) = terminals
+                    .iter()
+                    .find(|t| t.shell.pid == pid || t.shell.inner_pid == Some(pid))
+                {
                     return Some(Caller {
                         space: space.clone(),
                         tab_key: (terminal.tab > 0).then_some(terminal.tab),
@@ -153,6 +161,7 @@ mod tests {
             space: space.into(),
             tab: Some(tab),
             class: "terminal".into(),
+            title: String::new(),
             rect: Rect::default(),
             floating: false,
             fullscreen: 0,
@@ -192,12 +201,18 @@ mod tests {
                 address: "0x4".into(),
                 tab: 2,
                 pid: 400,
+                title: String::new(),
                 shell: Shell {
                     pid: 450,
+                    inner_pid: Some(7777),
+                    session: None,
                     folder: Folder::here("/p"),
+                    folder_source: crate::terminal::FolderSource::Local,
+                    checkout: None,
                     program: None,
                     agent: None,
                     conversation: None,
+                    restore: None,
                 },
             }],
         );
@@ -214,6 +229,12 @@ mod tests {
         assert_eq!(shared.space, "s4");
         assert_eq!(shared.tab_key, Some(2));
         assert_eq!(shared.window.as_deref(), Some("0x4"));
+
+        // Attached provider inner shell PID matches via `inner_pid`.
+        let attached_child = from_ancestors(&[8888, 7777, 1], &snapshot, Some(&live)).unwrap();
+        assert_eq!(attached_child.space, "s4");
+        assert_eq!(attached_child.tab_key, Some(2));
+        assert_eq!(attached_child.window.as_deref(), Some("0x4"));
 
         // Multi-window server without a matching shell PID doesn't guess.
         assert_eq!(from_ancestors(&[999, 400], &snapshot, Some(&live)), None);

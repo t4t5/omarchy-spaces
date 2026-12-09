@@ -1,6 +1,6 @@
 //! The spaces that were up, saved so `space restore` can open them again
-//! after a restart. `space watch` writes `session.json`; unlike
-//! `spaces.json`, it isn't pruned the moment Hyprland drops a space.
+//! after a restart: their windows, which `spaces.json` doesn't keep. `space
+//! watch` writes `session.json`.
 //!
 //! Logging out closes every window, which looks just like closing every
 //! space. So what's new is saved at once (`SETTLE`), but what's gone only
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use space_session::Restore;
 
 use crate::agent::Conversation;
 use crate::browser::Browser;
@@ -119,36 +120,76 @@ pub struct Window {
     pub fullscreen: u8,
 }
 
-/// What kind of window was saved: `"terminal": { ... }` or `"browser": { ... }`.
+/// What kind of window was saved: `"terminal": { ... }`, `"browser": { ... }`,
+/// or `"app": { ... }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WindowKind {
     Terminal(Terminal),
     Browser(Browser),
+    App(App),
 }
 
-/// A terminal window's folder and any agent conversation in it.
+/// Any other app's window: its class, the desktop entry its class names (if
+/// any), and any `restore` command its process reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct App {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub class: String,
+    /// The desktop entry its class names, if any: the fallback command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// The `restore` its process reported in `windows/<pid>.json`, if any.
+    #[serde(
+        default,
+        deserialize_with = "space_session::deserialize_restore",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restore: Option<Restore>,
+}
+
+/// A terminal window's folder, what it was running, any agent conversation
+/// in it, and any self-declared or OSC 7577 restore command.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Terminal {
     #[serde(flatten)]
     pub folder: Option<Folder>,
-    /// The agent's conversation in it.
+    /// The program in its foreground (`nvim`), opened again if the config
+    /// names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    /// The agent's conversation in it (fallback when no `restore` command is
+    /// reported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<Conversation>,
+    /// How `space restore` brings it back, as its window reported.
+    #[serde(
+        default,
+        deserialize_with = "space_session::deserialize_restore",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restore: Option<Restore>,
 }
 
 impl Window {
     pub fn terminal(&self) -> Option<&Terminal> {
         match &self.kind {
             WindowKind::Terminal(terminal) => Some(terminal),
-            WindowKind::Browser(_) => None,
+            _ => None,
         }
     }
 
     pub fn browser(&self) -> Option<&Browser> {
         match &self.kind {
             WindowKind::Browser(browser) => Some(browser),
-            WindowKind::Terminal(_) => None,
+            _ => None,
+        }
+    }
+
+    pub fn app(&self) -> Option<&App> {
+        match &self.kind {
+            WindowKind::App(app) => Some(app),
+            _ => None,
         }
     }
 }
@@ -166,7 +207,8 @@ impl Session {
         })
     }
 
-    /// What can go away: its windows, and the conversations in them.
+    /// What can go away: its windows, and the conversations or restore commands
+    /// in them.
     fn parts(&self) -> HashSet<String> {
         self.spaces
             .iter()
@@ -176,7 +218,12 @@ impl Session {
                     .terminal()
                     .and_then(|t| t.conversation.as_ref())
                     .map(|c| format!("{} {}", w.address, c.agent));
-                [Some(w.address.clone()), talk]
+                let restore = w
+                    .terminal()
+                    .and_then(|t| t.restore.as_ref())
+                    .or_else(|| w.app().and_then(|a| a.restore.as_ref()))
+                    .map(|_| format!("{} restore", w.address));
+                [Some(w.address.clone()), talk, restore]
             })
             .flatten()
             .collect()
@@ -527,7 +574,7 @@ mod tests {
                         tab: 1,
                         kind: WindowKind::Terminal(Terminal {
                             folder: Some(Folder::here(folder)),
-                            conversation: None,
+                            ..Default::default()
                         }),
                         address: format!("0x{folder}"),
                         floating: None,
@@ -591,7 +638,7 @@ mod tests {
             let mut now = session("a", &["/x"]);
             now.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
                 folder: Some(Folder::here(format!("/x/{}", secs / 2))),
-                conversation: None,
+                ..Default::default()
             });
             saver.update(now, at(secs)).unwrap();
         }
@@ -614,6 +661,7 @@ mod tests {
                 id: "id".into(),
                 folder: "/x".into(),
             }),
+            ..Default::default()
         });
         saver.update(talking.clone(), at(0)).unwrap();
         saver.update(talking.clone(), at(1)).unwrap();
@@ -670,6 +718,40 @@ mod tests {
             {"tab":1,"terminal":{"folder":"/x"},"address":"0x/x"}]}]}"#;
         fs::write(&path, saved).unwrap();
         assert_eq!(read(&path).unwrap(), Some(session("a", &["/x"])));
+
+        let mut with_restore = session("a", &["/srv/app"]);
+        with_restore.spaces[0].windows[0].kind = WindowKind::Terminal(Terminal {
+            folder: Some(Folder::here("/srv/app")),
+            restore: Some(Restore {
+                argv: vec!["space-rex".into(), "attach".into(), "tok-1".into()],
+                in_shell: true,
+                cwd: Some("/srv/app".into()),
+            }),
+            ..Default::default()
+        });
+        write(&path, &with_restore).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(with_restore));
+
+        // A `restore` of another shape is dropped, and the window still reads.
+        let saved = r#"{"version":1,"instance":"a","spaces":[{"windows":[
+            {"tab":1,"terminal":{"folder":"/x","restore":["space-rex","attach"]},"address":"0x/x"}]}]}"#;
+        fs::write(&path, saved).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(session("a", &["/x"])));
+
+        // Non-terminal apps serialize class, optional entry, and optional restore,
+        // and `parts()` tracks `App.restore` for the `KEPT` debounce.
+        let mut with_app = session("a", &["/x"]);
+        with_app.spaces[0].windows[0].kind = WindowKind::App(App {
+            class: "org.pwmt.zathura".into(),
+            entry: Some("org.pwmt.zathura".into()),
+            restore: Some(Restore::new(vec![
+                "/home/u/.local/bin/zathura-resume".into(),
+                "/docs/a.pdf".into(),
+            ])),
+        });
+        write(&path, &with_app).unwrap();
+        assert_eq!(read(&path).unwrap(), Some(with_app.clone()));
+        assert!(with_app.parts().contains("0x/x restore"));
     }
 
     #[test]

@@ -7,6 +7,8 @@ just install   # build `space` into ~/.cargo/bin
 just setup     # link and enable the plugin, and load the Hyprland part
 just uninstall # undo both, to try the real install; `just setup` brings back what was saved
 just install-unreleased # after adding the real plugin: give it a `space` built here, while there's no release to download
+just rex-install   # build `space-rex` into ~/.cargo/bin, beside `space`, and turn on its daemon
+just rex-uninstall # stop the daemon and remove `space-rex` and its unit
 just reload    # after changing the plugin; the shell doesn't reload it by itself
 just stress    # go between your spaces quickly, and check that what shows keeps up
 just glyphs    # make the icon picker's glyphs again, for a newer Nerd Fonts
@@ -17,7 +19,7 @@ just glyphs    # make the icon picker's glyphs again, for a newer Nerd Fonts
 ## Tests
 
 ```sh
-cargo test
+cargo test --workspace
 node --test omarchy/tests/*.test.mjs
 lua hypr/tests/keys.lua
 ```

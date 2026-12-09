@@ -29,9 +29,53 @@ jobs:
       # Hyprland's Lua is 5.5, which Ubuntu doesn't have; the syntax is the same.
       - name: Install Lua
         run: sudo apt-get update && sudo apt-get install -y lua5.4
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: Check standalone crate boundaries
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const { execFileSync } = require("child_process");
+
+            const meta = JSON.parse(
+              execFileSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+                encoding: "utf8",
+              }),
+            );
+            const cratesRoot = path.resolve(meta.workspace_root, "crates") + path.sep;
+            const forbiddenNames = new Set(
+              meta.packages
+                .filter((p) => !path.resolve(p.manifest_path).startsWith(cratesRoot))
+                .map((p) => p.name),
+            );
+            const standalone = meta.packages.filter((p) =>
+              path.resolve(p.manifest_path).startsWith(cratesRoot),
+            );
+
+            for (const pkg of standalone) {
+              const dir = path.dirname(pkg.manifest_path);
+              for (const required of ["README.md", "LICENSE"]) {
+                if (!fs.existsSync(path.join(dir, required))) {
+                  throw new Error(`${pkg.name} is missing ${required}`);
+                }
+              }
+              for (const dep of pkg.dependencies) {
+                if (forbiddenNames.has(dep.name)) {
+                  throw new Error(`${pkg.name} must not depend on workspace crate ${dep.name}`);
+                }
+                if (dep.path && !path.resolve(dep.path).startsWith(cratesRoot)) {
+                  throw new Error(`${pkg.name} has path dependency outside crates/: ${dep.path}`);
+                }
+              }
+              execFileSync(
+                "cargo",
+                ["check", "-p", pkg.name, "--no-default-features", "--locked"],
+                { stdio: "inherit" },
+              );
+            }
+          '
       - run: node --test omarchy/tests/*.test.mjs
       - run: luac5.4 -p hypr/omarchy-spaces.lua
       - run: lua5.4 hypr/tests/keys.lua

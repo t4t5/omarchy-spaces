@@ -8,11 +8,13 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use super::space::{neighbour, switch};
+use super::space::neighbour;
 use super::{
-    SpaceTarget, focus, forget, fresh_key, hold_tabs, live_selector, moved, open_terminal_then,
-    remember, resolve_dir, session_selector, session_workspace, take_turn, target_space,
+    SpaceTarget, focus, focus_with, forget, fresh_key, hold_tabs, live_selector, moved,
+    open_terminal_then, opens_with, remember, resolve_dir, run_on_new, session_selector,
+    session_workspace, take_turn, target_space,
 };
+use crate::config::Config;
 use crate::context;
 use crate::hypr::{self, Hypr};
 use crate::layout;
@@ -47,6 +49,7 @@ pub struct NewTabOptions {
     pub name: Option<String>,
     pub silent: bool,
     pub json: bool,
+    pub exec: bool,
     pub command: Vec<String>,
 }
 
@@ -71,6 +74,9 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
         Some(dir) => Some(resolve_dir(dir)?),
         None => None,
     };
+    if opts.exec && opts.command.is_empty() {
+        bail!("--exec requires a command after --");
+    }
     if !opts.command.is_empty() {
         crate::shell::encode_run(&opts.command)?;
     }
@@ -106,14 +112,21 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
                 None => live::here_folder(&hypr)?,
             };
             let env = [(context::SPACE_ID_ENV, HOME)];
-            let window =
-                open_terminal_then(&hypr, &dir, &key.to_string(), &env, &opts.command, || {
+            let window = open_terminal_then(
+                &hypr,
+                &dir,
+                &key.to_string(),
+                &env,
+                &opts.command,
+                opts.exec,
+                || {
                     if opts.silent {
                         Ok(())
                     } else {
                         focus(&hypr, HOME, key)
                     }
-                })?;
+                },
+            )?;
             (Some(dir), window)
         } else {
             if here.key() != Some(key) {
@@ -183,18 +196,50 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
         Ok((space.clone(), new_tab_in(&strip, taken)?))
     })?;
     let workspace = name::workspace_name(&space, key);
-    let env = [(context::SPACE_ID_ENV, space.as_str())];
-    let window = open_terminal_then(&hypr, &dir, &workspace, &env, &opts.command, || {
-        if opts.silent {
-            return Ok(());
-        }
+    // `[new_tab]`: a command in place of the terminal. Nothing opens a window
+    // until it does, so you go to the tab first, empty until then.
+    let on_new = opens_with(
+        Config::load_or_default().new_tab.command,
+        &opts.command,
+        opts.silent,
+    );
+    let window = if on_new.is_some() {
         if here.space() != space
             && let Some(left_at) = here.key()
         {
             remember(here.space(), left_at);
         }
-        focus(&hypr, &space, key)
-    })?;
+        focus(&hypr, &space, key)?;
+        // Released as soon as it's live, though no window is on it yet. Two
+        // quick presses of new tab can then pick the same empty tab: the second
+        // reuses it (`allow_reuse_active`) and runs the command there again.
+        // That is what a second press does with an empty tab already, and
+        // keeping the tab reserved until a window shows up would hold up
+        // every tab after an empty one, so it is accepted.
+        reserve::release(&paths::reserved_dir(), &workspace);
+        None
+    } else {
+        let env = [(context::SPACE_ID_ENV, space.as_str())];
+        open_terminal_then(
+            &hypr,
+            &dir,
+            &workspace,
+            &env,
+            &opts.command,
+            opts.exec,
+            || {
+                if opts.silent {
+                    return Ok(());
+                }
+                if here.space() != space
+                    && let Some(left_at) = here.key()
+                {
+                    remember(here.space(), left_at);
+                }
+                focus(&hypr, &space, key)
+            },
+        )?
+    };
     if !opts.silent {
         remember(&space, key);
     }
@@ -202,6 +247,16 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
         let mut store = Store::lock(&paths::state_dir())?;
         store.entry(&space).tabs.insert(key, name);
         store.save()?;
+    }
+    if let Some(command) = &on_new {
+        run_on_new(
+            &hypr,
+            command,
+            &dir,
+            &workspace,
+            &space,
+            &name::tab_id(&space, key),
+        )?;
     }
     if opts.json {
         let workspaces = hypr.workspaces().unwrap_or_default();
@@ -230,8 +285,9 @@ pub fn new_tab_cmd(opts: NewTabOptions) -> Result<()> {
     Ok(())
 }
 
-/// `space tab go <n>`, `next` and `prev`: a tab of the active space.
-pub fn go_to_tab(target: Target) -> Result<()> {
+/// `space tab go <n>`, `next` and `prev`: a tab of the active space, leaving
+/// the pointer where it is when `no_warp`.
+pub fn go_to_tab(target: Target, no_warp: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let _turn = matches!(target, Target::Next | Target::Prev)
         .then(take_turn)
@@ -254,13 +310,14 @@ pub fn go_to_tab(target: Target) -> Result<()> {
         return Ok(());
     }
 
-    focus(&hypr, space, key)?;
+    focus_with(&hypr, space, key, no_warp)?;
     remember(space, key);
     Ok(())
 }
 
-/// `space tab go <id>`: a tab of any space, on whichever monitor it is.
-pub fn go_to_named_tab(tab: String) -> Result<()> {
+/// `space tab go <id>`: a tab of any space, on whichever monitor it is,
+/// leaving the pointer where it is when `no_warp`.
+pub fn go_to_named_tab(tab: String, no_warp: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let (rows, seen) = live::load_rows(Some(&hypr))?;
     let active = hypr.active_workspace()?;
@@ -274,7 +331,12 @@ pub fn go_to_named_tab(tab: String) -> Result<()> {
     {
         remember(here.space(), left_at);
     }
-    hypr.dispatch(&hypr::focus_workspace(&live_selector(&hypr, &id, key)))?;
+    let expr = hypr::focus_workspace(&live_selector(&hypr, &id, key));
+    if no_warp {
+        hypr.dispatch_no_warp(&expr)?;
+    } else {
+        hypr.dispatch(&expr)?;
+    }
     remember(&id, key);
     Ok(())
 }
@@ -560,8 +622,8 @@ pub fn rename_tab(tab: Option<String>, new_name: String) -> Result<()> {
 
 /// `space tab close [tab]`: closes every window on a tab, the one you
 /// are on by default, which ends it. If you are on it, you go to the next
-/// of the space's tabs with windows, else the one before, and closing its
-/// only tab ends the space. `home` doesn't end: you stay on its last tab.
+/// of the space's tabs with windows, else the one before. Closing its only
+/// tab leaves you on it, empty: the space stays until it's closed.
 pub fn close_tab(tab: Option<String>) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let _tabs = hold_tabs()?;
@@ -849,48 +911,22 @@ impl MovingTab {
 
 /// Has the monitor showing a space's tab that is ending, on the workspace
 /// `from`, go on to its next tab there with windows, else the one before.
-/// With none left there, it stays, empty, as long as the space has windows on
-/// another monitor. With none on any, the space ends and you go back to the
-/// space you were in before it, or `home`, whose own last tab you stay on.
-/// `focused` says whether that monitor is the one you are on.
+/// With none left there, it stays, empty, as closing a tab doesn't close its
+/// space. `focused` says whether that monitor is the one you are on.
 fn leave_tab(hypr: &Hypr, id: &str, key: u8, from: &hypr::Workspace, focused: bool) -> Result<()> {
     let workspaces = hypr.workspaces()?;
-    if let Some(next) = tab_beside(&workspaces, id, key, from) {
-        if focused {
-            focus(hypr, id, next)?;
-            remember(id, next);
-        } else if let Some(next) = workspaces
-            .iter()
-            .find(|ws| is_tab(id, next, ws.id, &ws.name))
-        {
-            hypr.eval(&hypr::show_workspace(&next.name))?;
-        }
+    let Some(next) = tab_beside(&workspaces, id, key, from) else {
         return Ok(());
-    }
-    let elsewhere = |ws: &hypr::Workspace| {
-        ws.windows > 0
-            && !is_tab(id, key, ws.id, &ws.name)
-            && name::locate(ws.id, &ws.name).space() == id
     };
-    if id == HOME || workspaces.iter().any(elsewhere) {
-        return Ok(());
-    }
-
-    let snapshot = live::snapshot(hypr)?;
-    let others: BTreeSet<&str> = snapshot
-        .space_windows
+    if focused {
+        focus(hypr, id, next)?;
+        remember(id, next);
+    } else if let Some(next) = workspaces
         .iter()
-        .map(|w| w.space.as_str())
-        .filter(|space| *space != id)
-        .collect();
-    let to = Last::load(&paths::state_dir())?
-        .latest_except(id, |s| s == HOME || others.contains(s))
-        .unwrap_or(HOME)
-        .to_string();
-    switch(hypr, &to)?;
-    // The space is gone (switching noted where you left it): nothing to go
-    // back to.
-    forget(id);
+        .find(|ws| is_tab(id, next, ws.id, &ws.name))
+    {
+        hypr.eval(&hypr::show_workspace(&next.name))?;
+    }
     Ok(())
 }
 

@@ -1,13 +1,13 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, widgetWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
   { name: "eDP-1", space: "s1", tab: "s1:2", refresh: 120, tiled: true, tabs: [
     { id: "s1:1", slot: 1, label: "server", named: true, status: "waiting", windows: 2, active: false },
-    { id: "s1:2", slot: 2, label: "claude", named: false, status: null, windows: 1, active: true },
+    { id: "s1:2", slot: 2, label: "claude", named: false, status: null, windows: 1, apps: [{ class: "kitty", program: "nvim" }, 7, { class: "firefox" }], active: true },
   ] },
   { name: "DP-1", space: "s1", tab: "s1:11", refresh: 60, tiled: false, tabs: [
     { id: "s1:11", slot: 1, label: "", named: false, status: null, windows: 0, active: true },
@@ -26,7 +26,7 @@ test("parses a line of space watch", () => {
   const state = parseState(line(JSON.parse(json)))
   assert.equal(state.space, "0.1.0")
   assert.equal(state.focused, "eDP-1")
-  assert.deepEqual(state.monitors[0].tabs[1], { id: "s1:2", slot: 2, label: "claude", named: false, status: "", windows: 1, active: true })
+  assert.deepEqual(state.monitors[0].tabs[1], { id: "s1:2", slot: 2, label: "claude", named: false, status: "", windows: 1, apps: [{ class: "kitty", program: "nvim" }, { class: "firefox", program: "" }], active: true })
   assert.deepEqual(state.monitors.map((m) => [m.name, m.space, m.tab, m.refresh, m.tiled]), [["eDP-1", "s1", "s1:2", 120, true], ["DP-1", "s1", "s1:11", 60, false]])
   const rows = state.spaces
   assert.equal(rows.length, 4)
@@ -207,6 +207,96 @@ test("shares the bar's room between tabs, short ones whole", () => {
   assert.equal(fairCap([], 10), Infinity)
 })
 
+test("progressively compresses tabs before overflowing into scroll", () => {
+  const opts = { normalPadding: 12, compactPadding: 6, minLabelRoom: 30 }
+  const tabs = [
+    { natural: 70, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 110, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 110, compact: 30, canDropLabel: true, active: true, editing: false },
+  ]
+  // Stage 0: fits at normalPadding (290 + 3*24 = 362).
+  assert.deepEqual(tabLayout(tabs, 400, opts), {
+    padding: 12,
+    widths: [94, 134, 134],
+    showLabels: [true, true, true],
+    overflow: false,
+  })
+  assert.deepEqual(tabLayout(tabs, Infinity, opts), {
+    padding: 12,
+    widths: [94, 134, 134],
+    showLabels: [true, true, true],
+    overflow: false,
+  })
+
+  // Stage 1a: tighter padding alone keeps all titles whole (290 + 3*12 = 326 <= 344 < 362).
+  const tightPad = tabLayout(tabs, 344, opts)
+  assert.equal(tightPad.padding, 9)
+  assert.deepEqual(tightPad.widths, [88, 128, 128])
+  assert.deepEqual(tightPad.showLabels, [true, true, true])
+  assert.equal(tightPad.overflow, false)
+
+  // Stage 1b: fair eliding over label room while every label stays >= minLabelRoom.
+  // contentRoom = 276 - 36 = 240; compacts = 90; extraRoom = 150.
+  // extras = [40, 80, 80] -> fairCap([40, 80, 80], 150) = 55 (>= 30).
+  const elided = tabLayout(tabs, 276, opts)
+  assert.equal(elided.padding, 6)
+  assert.deepEqual(elided.widths, [82, 97, 97])
+  assert.deepEqual(elided.showLabels, [true, true, true])
+  assert.equal(elided.overflow, false)
+
+  // Stage 2 (active keeps title): contentRoom = 216 - 36 = 180; compacts = 90; extraRoom = 90.
+  // Stage 1b would give [30, 30, 30] — still >= 30! Push tighter: room = 200 -> contentRoom = 164 -> extraRoom = 74 -> extraCap = 24.67 < 30.
+  // Inactive tabs drop labels to compact (30), active gets 30 + 74 = 104 (full natural is 110).
+  const activeKept = tabLayout(tabs, 200, opts)
+  assert.equal(activeKept.padding, 6)
+  assert.deepEqual(activeKept.widths, [42, 42, 116])
+  assert.deepEqual(activeKept.showLabels, [false, false, true])
+  assert.equal(activeKept.overflow, false)
+
+  // Stage 2 (even active drops title): room = 140 -> contentRoom = 104 -> spare = 14 < 30.
+  const allCompact = tabLayout(tabs, 140, opts)
+  assert.equal(allCompact.padding, 6)
+  assert.deepEqual(allCompact.widths, [42, 42, 42])
+  assert.deepEqual(allCompact.showLabels, [false, false, false])
+  assert.equal(allCompact.overflow, false)
+
+  // Stage 3 (overflow): room = 100 < 3 * 42 = 126 -> keep compact widths, flag overflow.
+  const overflowed = tabLayout(tabs, 100, opts)
+  assert.equal(overflowed.padding, 6)
+  assert.deepEqual(overflowed.widths, [42, 42, 42])
+  assert.deepEqual(overflowed.showLabels, [false, false, false])
+  assert.equal(overflowed.overflow, true)
+
+  // Short labels below minLabelRoom that aren't truncated stay in Stage 1b.
+  const withShort = [
+    { natural: 45, compact: 30, canDropLabel: true, active: false, editing: false }, // 15px full label ("go")
+    { natural: 110, compact: 30, canDropLabel: true, active: true, editing: false },
+  ]
+  const shortKept = tabLayout(withShort, 150, opts)
+  // contentRoom = 126, compacts = 60, extraRoom = 66, extras = [15, 80] -> extraCap = 51 (>= 30).
+  assert.deepEqual(shortKept.showLabels, [true, true])
+  assert.equal(shortKept.widths[0], 57, "short full label stays intact")
+  assert.equal(shortKept.widths[1], 93, "long label elides cleanly")
+
+  // Editing tab always keeps its full width even under extreme crowding.
+  const withEdit = [
+    { natural: 90, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 140, compact: 30, canDropLabel: true, active: true, editing: true },
+  ]
+  const edited = tabLayout(withEdit, 120, opts)
+  assert.equal(edited.widths[1], 152, "editing tab keeps natural + 2*compactPadding")
+  assert.equal(edited.overflow, true)
+})
+
+test("scrolls the tab strip just enough to keep the active tab in view", () => {
+  assert.equal(scrollIntoView(40, 200, 180, 100, 40, 16), 0, "no scroll when content fits")
+  assert.equal(scrollIntoView(50, 200, 400, 100, 40, 16), 50, "already visible with margin")
+  assert.equal(scrollIntoView(0, 200, 400, 220, 40, 16), 76, "scrolls right to reveal tab plus fade margin")
+  assert.equal(scrollIntoView(150, 200, 400, 100, 40, 16), 84, "scrolls left to reveal tab plus fade margin")
+  assert.equal(scrollIntoView(0, 200, 400, 360, 40, 16), 200, "clamps at max scroll")
+  assert.equal(scrollIntoView(100, 200, 400, 0, 40, 16), 0, "clamps at zero")
+})
+
 test("eases along a cubic Bézier as Hyprland does", () => {
   const linear = [0, 0, 1, 1]
   assert.ok(Math.abs(ease(linear, 0.25) - 0.25) < 1e-9)
@@ -265,7 +355,7 @@ test("reads a bar widget entry", () => {
 })
 
 test("reads the tabs slot from its two keys", () => {
-  const own = { shown: true, settings: {}, widget: null, misplaced: false }
+  const own = { shown: true, settings: {}, tabWidgets: [], widget: null, misplaced: false }
   assert.deepEqual(tabsSlot(null), own)
   assert.deepEqual(tabsSlot({}), own)
   assert.deepEqual(tabsSlot({ tabs: null }), own, "null is unset")
@@ -273,6 +363,15 @@ test("reads the tabs slot from its two keys", () => {
   assert.deepEqual(tabsSlot({ tabs: false, tabsWidget: "io.github.someone.tabs" }),
     { ...own, shown: false, widget: { id: "io.github.someone.tabs", settings: {} } }, "tabsWidget wins over tabs: false")
   assert.deepEqual(tabsSlot({ tabs: { numerals: ["一"], labels: false } }), { ...own, settings: { numerals: ["一"], labels: false } })
+  assert.deepEqual(
+    tabsSlot({ tabs: { widgets: [{ id: "tab-icons", type: "qml", max: 3 }, "io.github.someone.badge", { source: "~/Icons.qml" }, "com.t4t5.spaces", { nothing: true }] } }, "com.t4t5.spaces").tabWidgets,
+    [
+      { id: "tab-icons", settings: { type: "qml", max: 3 } },
+      { id: "io.github.someone.badge", settings: {} },
+      { id: "", settings: { source: "~/Icons.qml" } },
+    ]
+  )
+  assert.deepEqual(tabsSlot({ tabs: { widgets: "tab-icons" } }).tabWidgets, [], "widgets is a list")
   assert.deepEqual(tabsSlot({ tabsWidget: "io.github.someone.tabs" }), { ...own, widget: { id: "io.github.someone.tabs", settings: {} } })
   assert.deepEqual(tabsSlot({ tabsWidget: { source: "~/Tabs.qml", compact: true } }),
     { ...own, widget: { id: "", settings: { source: "~/Tabs.qml", compact: true } } })
@@ -310,9 +409,10 @@ test("numbers tabs with custom numerals", () => {
 })
 
 test("hands widgets in a slot a space and tabs of their own", () => {
-  const term = { address: "0x1a", tab: "s1:2", folder: "/home/u/tax", program: "claude", label: "claude", status: "waiting" }
+  const rawTerm = { address: "0x1a", tab: "s1:2", folder: "/home/u/tax", program: "claude", label: "claude", title: "✳ Fix tax", status: "waiting", status_changed_at: 5000 }
+  const term = { address: "0x1a", tab: "s1:2", folder: "/home/u/tax", program: "claude", label: "claude", title: "✳ Fix tax", status: "waiting", statusChangedAt: 5000 }
   const state = parseState(line([
-    { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", windows: 3, active: true, left_at: 1000, terminals: [term] },
+    { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", windows: 3, active: true, left_at: 1000, terminals: [rawTerm] },
     { id: "s2", status: "bogus" },
   ]))
   assert.deepEqual(publicSpace(state, "s1"), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", terminals: [term] })
@@ -320,17 +420,25 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   assert.deepEqual(publicSpace(EMPTY, "s9"), { id: "s9", label: "s9", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before it's in spaces")
   assert.deepEqual(publicSpace(EMPTY, ""), { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before space watch")
   assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
-  assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", status: "" })
+  assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", title: "", status: "", statusChangedAt: 0 })
 
-  const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, active: true, pid: 99 })
-  assert.deepEqual(tab, { id: "s1:2", slot: 2, label: "claude", named: false, status: "working", active: true })
-  assert.deepEqual(publicTab({ id: "s1:1", status: "bogus" }), { id: "s1:1", slot: 0, label: "", named: false, status: "", active: false })
+  const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, apps: [{ class: "kitty" }], active: true, pid: 99 })
+  assert.deepEqual(tab, { id: "s1:2", slot: 2, label: "claude", named: false, status: "working", apps: [{ class: "kitty", program: "" }], active: true })
+  assert.deepEqual(publicTab({ id: "s1:1", status: "bogus" }), { id: "s1:1", slot: 0, label: "", named: false, status: "", apps: [], active: false })
+  // QML Repeater passes arrays as Qt sequence objects where Array.isArray is false.
+  const qtApps = { 0: { class: "kitty", program: "nvim" }, 1: { class: "firefox" }, length: 2 }
+  assert.deepEqual(publicTab({ id: "s1:3", apps: qtApps }).apps, [
+    { class: "kitty", program: "nvim" },
+    { class: "firefox", program: "" },
+  ])
+  assert.equal(sumWidths([16, 0, 20, 12], 4), 56)
+  assert.equal(sumWidths([0, 0], 4), 0)
 })
 
-test("reads the sidebar's settings and space widgets from barConfig", () => {
+test("reads the sidebar's settings, blocks and space widgets from barConfig", () => {
   const barConfig = {
     layout: {
-      left: [{ id: "com.t4t5.spaces", sidebar: { width: 260, space: { widgets: [
+      left: [{ id: "com.t4t5.spaces", sidebar: { width: 260, widgets: ["spaces", { id: "my-agents", type: "qml", maxHeight: 200 }, "search", "com.t4t5.spaces"], space: { widgets: [
         { id: "space-git", type: "qml" },
         "io.github.someone.pr",
         { source: "~/Widget.qml", compact: true },
@@ -342,19 +450,71 @@ test("reads the sidebar's settings and space widgets from barConfig", () => {
   const settings = pluginSettings(barConfig, "com.t4t5.spaces")
   assert.deepEqual(sidebarSlot(settings, "com.t4t5.spaces"), {
     width: 260,
-    widgets: [
+    blocks: [
+      { id: "spaces", settings: {} },
+      { id: "my-agents", settings: { type: "qml", maxHeight: 200 } },
+      { id: "search", settings: {} },
+    ],
+    spaceWidgets: [
       { id: "space-git", settings: { type: "qml" } },
       { id: "io.github.someone.pr", settings: {} },
       { id: "", settings: { source: "~/Widget.qml", compact: true } },
     ],
+    tooltips: true,
     misplaced: false,
   })
   assert.deepEqual(sidebarSlot(pluginSettings({ layout: { left: ["com.t4t5.spaces"] } }, "com.t4t5.spaces"), "com.t4t5.spaces"),
-    { width: 0, widgets: [], misplaced: false })
-  assert.deepEqual(sidebarSlot({ sidebar: { space: { widgets: "space-git" } } }).widgets, [], "widgets is a list")
+    { width: 0, blocks: [{ id: "header", settings: {} }, { id: "spaces", settings: {} }, { id: "search", settings: {} }], spaceWidgets: [], tooltips: true, misplaced: false })
+  assert.deepEqual(sidebarSlot({ sidebar: { space: { widgets: "space-git" } } }).spaceWidgets, [], "widgets is a list")
+  assert.deepEqual(sidebarSlot({ sidebar: { widgets: [] } }).blocks, [], "explicit empty block list")
   assert.equal(sidebarSlot({ sidebar: "io.github.someone.sidebar" }).misplaced, true)
   assert.equal(sidebarSlot({ sidebar: { source: "~/Sidebar.qml" } }).misplaced, true)
   assert.equal(sidebarSlot({ sidebar: { width: -10 } }).width, 0)
+  assert.equal(sidebarSlot({ sidebar: { tooltips: false } }).tooltips, false)
+  assert.equal(sidebarSlot({ sidebar: { tooltips: "no" } }).tooltips, true, "only false turns them off")
+
+  assert.equal(isBuiltinSidebarBlock({ id: "search", settings: {} }), true)
+  assert.equal(isBuiltinSidebarBlock({ id: "search", settings: { type: "qml" } }), false, "a module of yours by the same id")
+  assert.equal(isBuiltinSidebarBlock({ id: "search", settings: { source: "~/Search.qml" } }), false)
+  assert.equal(isBuiltinSidebarBlock({ id: "my-nav", settings: {} }), false)
+})
+
+test("lays out vertical sidebar blocks with fixed, intrinsic, hidden and weighted sizes", () => {
+  // The spaces (weight 1), a widget (intrinsic 120) and the search (fixed 36), in 500, 8 apart
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 1, natural: 0, height: 0 },
+      { shown: true, weight: 0, natural: 120, height: 0 },
+      { shown: true, weight: 0, natural: 0, height: 36 },
+    ], 500, 8),
+    [328, 120, 36],
+  )
+  // A hidden widget takes no height and no gap
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 1, natural: 0, height: 0 },
+      { shown: false, weight: 0, natural: 120, height: 0 },
+      { shown: true, weight: 0, natural: 0, height: 36 },
+    ], 500, 8),
+    [456, 0, 36],
+  )
+  // Fractional maxHeight caps a tall intrinsic block
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 1, natural: 0, height: 0 },
+      { shown: true, weight: 0, natural: 400, height: 0, maxHeight: 0.4 },
+      { shown: true, weight: 0, natural: 0, height: 40 },
+    ], 516, 8),
+    [260, 200, 40],
+  )
+  // Two weighted blocks share remaining room proportionally
+  assert.deepEqual(
+    sidebarBlockHeights([
+      { shown: true, weight: 2, natural: 0, height: 0 },
+      { shown: true, weight: 1, natural: 0, height: 0 },
+    ], 308, 8),
+    [200, 100],
+  )
 })
 
 test("shares a line between a space's widgets", () => {
@@ -370,7 +530,7 @@ test("offers rename, an icon and close, saying why close doesn't apply", () => {
   const close = (row) => actions(row).find((a) => a[0] === "close")
   assert.deepEqual(rowActions(rows[0]), [], "home has none")
   assert.deepEqual(actions(rows[1]), [["rename", true, ""], ["icon", true, ""], ["close", true, "3 windows"]])
-  assert.deepEqual(close(rows[2]), ["close", false, "No windows"])
+  assert.deepEqual(close(rows[2]), ["close", true, "No windows"], "an empty space stays until closed")
   assert.equal(close({ id: "s4", windows: 1 })[2], "1 window")
   assert.equal(close(rows[3])[1], false, "no count without Hyprland")
   assert.deepEqual(rowActions(rows[1]).map((a) => a.separatorBefore), [false, false, true])
@@ -391,8 +551,9 @@ test("offers to rename, move or close a tab", () => {
   assert.equal(moves(tab(1, 1, true), false), false, "nowhere to move it")
   assert.deepEqual(closes("home", [tab(1, 2, true)]), ["close-tab", true], "its windows")
   assert.deepEqual(closes("home", [tab(1, 0, true), tab(2, 1, false)]), ["close-tab", true], "another to go to")
-  assert.deepEqual(closes("home", [tab(1, 0, true)]), ["close-tab", false], "home doesn't end")
-  assert.deepEqual(closes("s1", [tab(1, 0, true)]), ["close-tab", true], "a space does")
+  assert.deepEqual(closes("home", [tab(1, 0, true)]), ["close-tab", false], "nowhere to go")
+  assert.deepEqual(closes("s1", [tab(1, 0, true)]), ["close-tab", false], "nor does a space end")
+  assert.deepEqual(closes("s1", [tab(1, 0, true), tab(2, 1, false)]), ["close-tab", true], "another to go to")
   assert.deepEqual(closes("s1", [tab(1, 0, false)]), ["close-tab", false], "empty, shown on another monitor")
   assert.deepEqual(tabActions(null, { space: "s1", tabs: [] }), [], "the tab has gone")
 })
@@ -591,4 +752,171 @@ test("parses window drag commands, Hyprland cursorpos, and screen coordinates", 
   assert.deepEqual(screenAtPoint(screens, 20, 100), { name: "eDP-1", x: 20, y: 100 })
   assert.deepEqual(screenAtPoint(screens, -1900, 50), { name: "DP-1", x: 20, y: 50 })
   assert.equal(screenAtPoint(screens, 2000, 50), null)
+})
+
+test("parses sidebar groups, collapses sections, flattens search, and bounds drag within a group", () => {
+  const state = parseState(line([
+    { id: "home", label: "home" },
+    { id: "s1", label: "app" },
+    { id: "s2", label: "api", meta: { group: "rex.hal-1" } },
+    { id: "s3", label: "worker", meta: { group: "rex.hal-1" } },
+    { id: "s4", label: "orphan", meta: { group: "rex.old-box" } },
+  ], {
+    groups: [
+      {
+        id: "rex.hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"],
+        actions: [
+          { label: "Remove host", icon: "\u{f01b4}", command: ["/bin/space-rex", "host", "rm", "hal-1"] },
+          { label: "No command", command: [] },
+          { command: ["true"] },
+        ],
+      },
+      { id: "rex.vps", label: "VPS", online: true, new_command: ["/bin/space-rex", "new", "vps"] },
+      { id: "rex.sleepy", label: "Sleepy", online: false, status: "offline", new_command: ["/bin/space-rex", "new", "sleepy"] },
+    ],
+  }))
+  assert.equal(state.groups.length, 3)
+  assert.equal(hasGroups(state.spaces, state.groups), true)
+  assert.equal(hasGroups([{ id: "home", meta: {} }], []), false)
+  assert.equal(spaceGroup({ id: "home", meta: { group: "rex.hal-1" } }), "")
+  assert.equal(hasGroups([{ id: "home", meta: { group: "rex.hal-1" } }], []), false)
+  assert.equal(spaceGroup(state.spaces[2]), "rex.hal-1")
+  // A group's label defaults to the name in its id, without its provider's.
+  assert.equal(groupId("rex", "nas.local"), "rex.nas.local")
+  assert.equal(groupId("rex", ""), "")
+  assert.equal(groupName("rex.nas.local"), "nas.local")
+  assert.equal(groupName("work"), "work")
+  assert.equal(parseState(line([], { groups: [{ id: "rex.vps" }] })).groups[0].label, "vps")
+
+  // A group's menu: its valid reported items, run by index; none when it
+  // reports none, or no provider reports it.
+  assert.deepEqual(groupActions(state.groups[0]).map((a) => [a.id, a.label, a.icon, a.command]), [
+    ["group:0", "Remove host", "\u{f01b4}", ["/bin/space-rex", "host", "rm", "hal-1"]],
+  ])
+  assert.deepEqual(groupActions(state.groups[1]), [])
+  assert.deepEqual(groupActions(null), [])
+
+  // Ungrouped mode produces plain space items only.
+  const flat = sidebarItems([{ id: "home", label: "home", meta: {} }, { id: "s1", label: "app", meta: {} }], [], [], "")
+  assert.deepEqual(flat.map((x) => [x.kind, x.row.id]), [["space", "home"], ["space", "s1"]])
+
+  // Grouped mode adds headers, empty "+ New space there" for online empty groups, and fallback header for orphan group.
+  const items = sidebarItems(state.spaces, state.groups, [], "")
+  assert.deepEqual(items.map((x) => x.key), [
+    "group:local",
+    "space:home",
+    "space:s1",
+    "group:rex.hal-1",
+    "space:s2",
+    "space:s3",
+    "group:rex.vps",
+    "empty:rex.vps",
+    "group:rex.sleepy",
+    "group:rex.old-box",
+    "space:s4",
+  ])
+  assert.deepEqual(sidebarSpaces(items).map((r) => r.id), ["home", "s1", "s2", "s3", "s4"])
+  assert.equal(items.find((x) => x.key === "group:rex.old-box").label, "old-box")
+  assert.equal(itemIndexOfSpace(items, "s2"), 4)
+
+  // Drag bounds stay within each group and never include `home`.
+  assert.equal(groupDragBounds(items, 0), null, "header not draggable")
+  assert.equal(groupDragBounds(items, 1), null, "home not draggable")
+  assert.deepEqual(groupDragBounds(items, 2), { min: 2, max: 2 }, "only one non-home local space")
+  assert.deepEqual(groupDragBounds(items, 4), { min: 4, max: 5 }, "hal-1 spaces stay in hal-1")
+  assert.equal(dropIndexInBounds(4, -500, 30, 4, 5), 4)
+  assert.equal(dropIndexInBounds(4, 500, 30, 4, 5), 5)
+
+  // Collapsing a group hides its spaces; searching finds them anyway.
+  const folded = sidebarItems(state.spaces, state.groups, ["rex.hal-1"], "")
+  assert.deepEqual(sidebarSpaces(folded).map((r) => r.id), ["home", "s1", "s4"])
+  const searched = sidebarItems(state.spaces, state.groups, ["rex.hal-1"], "api")
+  assert.deepEqual(searched.map((x) => [x.kind, x.row.id]), [["space", "s2"]])
+
+  // Collapsed groups file round-trip handles local ("") via __local__.
+  const encoded = formatCollapsedGroups(["", "rex.hal-1"])
+  assert.deepEqual(parseCollapsedGroups(encoded), ["", "rex.hal-1"])
+})
+
+test("sidebar groups follow the spaces' order rather than reordering them", () => {
+  const row = (id, group, active) => ({ id, label: id, active: !!active, meta: group ? { group } : {} })
+  const groups = [
+    { id: "rex.vps", label: "VPS", online: true, newCommand: ["space-rex", "new", "vps"] },
+    { id: "rex.hal-1", label: "HAL-1", online: true, newCommand: ["space-rex", "new", "hal-1"] },
+  ]
+
+  // As Spaces lists them: this computer's, then hal-1's (vps has none yet).
+  const rows = [row("home"), row("a"), row("r1", "rex.hal-1"), row("r2", "rex.hal-1", true)]
+  const items = sidebarItems(rows, groups, [], "")
+  assert.deepEqual(items.map((x) => x.key), [
+    "group:local", "space:home", "space:a",
+    "group:rex.vps", "empty:rex.vps",
+    "group:rex.hal-1", "space:r1", "space:r2",
+  ])
+  // The spaces shown are exactly the spaces' own order, which keys follow.
+  assert.deepEqual(sidebarSpaces(items).map((r) => r.id), rows.map((r) => r.id))
+
+  // Should a list ever not keep a group together, the sidebar still shows it
+  // in its order, with a header each time the group changes.
+  const split = sidebarItems([row("home"), row("r1", "rex.hal-1"), row("a")], [groups[1]], [], "")
+  assert.deepEqual(split.map((x) => x.key), [
+    "group:local", "space:home", "group:rex.hal-1", "space:r1", "group:local#1", "space:a",
+  ])
+  assert.deepEqual(sidebarSpaces(split).map((r) => r.id), ["home", "r1", "a"])
+
+  // A folded group hides all its spaces, even the one you're in.
+  const folded = sidebarItems(rows, groups, ["rex.hal-1"], "")
+  assert.deepEqual(folded.slice(-1).map((x) => x.key), ["group:rex.hal-1"])
+  assert.equal(folded[folded.length - 1].count, 2)
+})
+
+test("adds hosts through the providers that offer it", () => {
+  const state = parseState(JSON.stringify({ version: 2, space: "0.1.0", monitors: [], spaces: [], providers: [
+    { id: "a", label: "", hosts: { add: [] } },
+    {
+      id: "rex",
+      label: "Rex",
+      hosts: {
+        add: ["/bin/space-rex", "host", "add", "--check"],
+        discover: ["/bin/space-rex", "host", "discover"],
+        // Unknown fields, such as interface text, are left out.
+        placeholder: "user@host",
+      },
+    },
+    { hosts: { add: ["x"] } },
+  ] }))
+  assert.deepEqual(state.providers, [{
+    id: "rex",
+    label: "Rex",
+    hosts: {
+      add: ["/bin/space-rex", "host", "add", "--check"],
+      discover: ["/bin/space-rex", "host", "discover"],
+    },
+  }])
+  assert.deepEqual(hostProviders(state).map((p) => p.id), ["rex"])
+  assert.deepEqual(hostProviders(EMPTY), [])
+  assert.deepEqual(parseState(JSON.stringify({ version: 2, monitors: [], spaces: [] })).providers, [])
+
+  assert.deepEqual(parseDiscoveredHosts(JSON.stringify([
+    { name: "example.com", target: "example.com", detail: "git@example.com" },
+    { name: "nas", detail: "nas.local:2222" },
+    { name: "vps" },
+    { detail: "nobody" },
+  ])), [
+    { name: "example.com", target: "example.com", detail: "git@example.com" },
+    { name: "nas", target: "nas", detail: "nas.local:2222" },
+    { name: "vps", target: "vps", detail: "" },
+  ])
+  assert.deepEqual(parseDiscoveredHosts("not json"), [])
+
+  assert.equal(addedName("vps\n"), "vps")
+  assert.equal(addedName("note\n nas.local \n\n"), "nas.local")
+  assert.equal(addedName(""), "")
+
+  const cmd = ["/usr/bin/space-rex", "host", "add", "--check"]
+  assert.equal(addFailure("warning\nspace-rex: Rex isn't running on vps. Run `rex server install` there.\n", cmd),
+    "Rex isn't running on vps. Run `rex server install` there.")
+  assert.equal(addFailure("", cmd), "Couldn't add it.")
+  assert.equal(suggestedCommand("Run `ssh -p 2222 me@nas` in a terminal, then `x`."), "ssh -p 2222 me@nas")
+  assert.equal(suggestedCommand("Couldn't reach vps."), "")
 })

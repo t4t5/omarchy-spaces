@@ -1,10 +1,16 @@
-//! Window-level commands: `window tab` and `window send`.
+//! Window-level commands: `window ls`, `window go`, `window tab`, and `window send`.
+
+use std::collections::HashMap;
+use std::io::Write;
 
 use anyhow::Result;
+use serde::Serialize;
+use space_session::Handle;
 
 use super::space::{landing_tab, neighbour};
 use super::{SpaceTarget, forget, hold_tabs, remember, selector, take_turn};
 use crate::hypr::{self, Hypr};
+use crate::list;
 use crate::live;
 use crate::monitors::{Blocks, Strip};
 use crate::name::{self, HOME, Location};
@@ -169,6 +175,158 @@ pub fn send_window(target: SpaceTarget, silent: bool, window: Option<&str>) -> R
         } else {
             forget(left);
         }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct WindowList {
+    version: u32,
+    windows: Vec<WindowItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct WindowItem {
+    address: String,
+    space: String,
+    space_label: String,
+    tab: Option<String>,
+    slot: Option<u8>,
+    monitor: Option<String>,
+    class: String,
+    title: String,
+    focused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<Handle>,
+}
+
+/// `space window ls [--json]`: every window across spaces (`home` included),
+/// the focused one marked. Windows on special workspaces aren't listed.
+pub fn list_windows(json: bool) -> Result<()> {
+    let hypr = Hypr::from_env()?;
+    let (rows, seen) = live::load_rows(Some(&hypr))?;
+    let (snapshot, live) = seen.expect("read from Hyprland");
+    let focused = hypr.active_window_address().ok().flatten();
+    let spaces = list::list(&rows, Some((&snapshot, &live))).spaces;
+
+    let mut windows = Vec::new();
+    for space in &spaces {
+        let tab_info: HashMap<&str, (usize, Option<u8>, &str)> = space
+            .tabs
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| (tab.id.as_str(), (index, tab.slot, tab.monitor.as_str())))
+            .collect();
+        let mut space_windows: Vec<(Option<usize>, WindowItem)> = snapshot
+            .windows_of(&space.id)
+            .into_iter()
+            .map(|w| {
+                let tab = w.tab.map(|key| name::tab_id(&space.id, key));
+                let meta = tab.as_deref().and_then(|id| tab_info.get(id)).copied();
+                let order = meta.map(|(index, _, _)| index);
+                let item = WindowItem {
+                    address: w.address.clone(),
+                    space: space.id.clone(),
+                    space_label: space.label.clone(),
+                    tab,
+                    slot: meta.and_then(|(_, slot, _)| slot),
+                    monitor: meta.map(|(_, _, monitor)| monitor.to_string()),
+                    class: w.class.clone(),
+                    title: w.title.clone(),
+                    focused: focused
+                        .as_deref()
+                        .is_some_and(|addr| addr.eq_ignore_ascii_case(&w.address)),
+                    session: live.session_of(&w.address).cloned(),
+                };
+                (order, item)
+            })
+            .collect();
+        space_windows.sort_by(|a, b| (a.0, &a.1.address).cmp(&(b.0, &b.1.address)));
+        windows.extend(space_windows.into_iter().map(|(_, item)| item));
+    }
+
+    let mut out = std::io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(
+            &mut out,
+            &WindowList {
+                version: 1,
+                windows,
+            },
+        )?;
+        writeln!(out)?;
+    } else {
+        write!(out, "{}", format_windows(&windows))?;
+    }
+    Ok(())
+}
+
+fn format_windows(windows: &[WindowItem]) -> String {
+    let addr_width = windows.iter().map(|w| w.address.len()).max().unwrap_or(0);
+    let space_width = windows
+        .iter()
+        .map(|w| w.space_label.chars().count())
+        .max()
+        .unwrap_or(0);
+    let tab_labels: Vec<String> = windows
+        .iter()
+        .map(|w| match w.slot {
+            Some(slot) => format!("tab {slot}"),
+            None => "-".to_string(),
+        })
+        .collect();
+    let tab_width = tab_labels.iter().map(String::len).max().unwrap_or(0);
+    let class_width = windows
+        .iter()
+        .map(|w| w.class.chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (window, tab) in windows.iter().zip(&tab_labels) {
+        let marker = if window.focused { '*' } else { ' ' };
+        let line = format!(
+            "{marker} {:addr_width$}  {:space_width$}  {:tab_width$}  {:class_width$}  {}",
+            window.address, window.space_label, tab, window.class, window.title
+        );
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// `space window go <address>`: goes to the window at `address`, on its
+/// space and its tab, on whichever monitor that is, and focuses it. The tab
+/// is the one the window is on, not the one you last left the space on. It does
+/// nothing if the window is gone.
+pub fn go_to_window(address: &str) -> Result<()> {
+    let hypr = Hypr::from_env()?;
+    let clients = hypr.clients()?;
+    let Some(client) = clients
+        .iter()
+        .find(|client| client.address.eq_ignore_ascii_case(address))
+    else {
+        return Ok(());
+    };
+    if client.workspace.name.is_empty() || client.workspace.name.starts_with("special:") {
+        if client.workspace.name.starts_with("special:") {
+            hypr.dispatch(&hypr::focus_window(&client.address))?;
+        }
+        return Ok(());
+    }
+    let target = name::locate(client.workspace.id, &client.workspace.name);
+    let active = hypr.active_workspace()?;
+    let here = name::locate(active.id, &active.name);
+    // Where you leave the space you are in, as going to a tab does.
+    if here.space() != target.space()
+        && let Some(left_at) = here.key()
+    {
+        remember(here.space(), left_at);
+    }
+    hypr.dispatch(&hypr::focus_window(&client.address))?;
+    if let Some(key) = target.key() {
+        remember(target.space(), key);
     }
     Ok(())
 }

@@ -26,6 +26,7 @@ local function tabs(space, count)
 end
 hl = {
   on = function() end,
+  window_rule = function() end,
   dsp = dispatcher(),
   dispatch = function(action)
     dispatched[#dispatched + 1] = action
@@ -92,8 +93,12 @@ end
 
 -- `space`'s commands.
 equal(spaces.new_space(), "space new")
+equal(spaces.close_space(), "space close")
 equal(spaces.next_space(), "space next")
 equal(spaces.prev_space(), "space prev")
+equal(spaces.go_to_space(0), "space go --nth 0")
+equal(spaces.go_to_space(3), "space go --nth 3")
+equal(spaces.go_to_space(-1), "space go --nth 0")
 equal(spaces.new_tab(), "space tab new")
 equal(spaces.next_tab(), "space tab next")
 equal(spaces.prev_tab(), "space tab prev")

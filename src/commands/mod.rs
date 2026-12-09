@@ -9,19 +9,21 @@ pub mod window;
 
 pub use crate::restore::restore;
 pub use space::{
-    NewOptions, close, current, go, icon, ls, meta_get, meta_rm, meta_set, new, rename, reorder,
-    step,
+    NewOptions, close, current, go, go_nth, icon, ls, meta_get, meta_rm, meta_set, new, rename,
+    reorder, step,
 };
 pub use status::{StatusTarget, status_clear, status_set};
 pub use tab::{
     NewTabOptions, Target, close_tab, go_to_named_tab, go_to_tab, new_tab_cmd, rename_tab,
     renumber, reorder_tab, send_tab,
 };
-pub use window::{send_window, window_to_tab};
+pub use window::{go_to_window, list_windows, send_window, window_to_tab};
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use serde::Serialize;
 
 use crate::context;
 use crate::hypr::{self, Hypr};
@@ -58,40 +60,199 @@ impl SpaceTarget {
     }
 }
 
-/// `space terminal [-s <space>] [-- <cmd...>]`: a terminal in the folder you
-/// are in, or the target space's, so an empty tab opens on its folder rather
-/// than home.
-pub fn open_terminal(space: Option<String>, run: Vec<String>) -> Result<()> {
-    let encoded_run = if run.is_empty() {
+/// Options for `space terminal`.
+#[derive(Debug, Default)]
+pub struct TerminalOptions {
+    pub space: Option<String>,
+    pub beside: Option<String>,
+    pub silent: bool,
+    pub json: bool,
+    pub exec: bool,
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreatedTerminal {
+    version: u32,
+    space: String,
+    tab: Option<String>,
+    dir: PathBuf,
+    window: Option<String>,
+}
+
+/// `space terminal [-s <space> | --beside <window>] [--silent] [--json] [--exec] [-- <cmd...>]`:
+/// opens a terminal in the folder you are in, the target space's, or beside an
+/// existing window on its tab.
+pub fn open_terminal(opts: TerminalOptions) -> Result<()> {
+    if opts.exec && opts.command.is_empty() {
+        bail!("--exec requires a command after --");
+    }
+    let encoded_run = if opts.command.is_empty() {
         None
     } else {
-        Some(shell::encode_run(&run)?)
+        Some(shell::encode_run(&opts.command)?)
     };
-    let (dir, space_id) = match Hypr::from_env() {
-        Ok(hypr) => match space {
-            Some(target) => {
-                let (rows, _) = live::load_rows(Some(&hypr))?;
-                let id = live::resolve(&rows, &target)?;
-                let dir = live::space_folder(&hypr, &id)?;
-                (dir, Some(id))
-            }
-            None => live::caller_folder(&hypr)?,
-        },
-        Err(e) if space.is_some() => return Err(e),
-        Err(_) => (paths::home(), None),
-    };
-    let mut env: Vec<(&str, &str)> = Vec::new();
-    if let Some(id) = space_id.as_deref() {
-        env.push((context::SPACE_ID_ENV, id));
-    }
-    let command = match encoded_run.as_deref() {
-        Some(encoded) => {
-            env.push((shell::RUN, encoded));
-            launch::resuming_terminal()
+
+    if opts.beside.is_none() && !opts.silent && !opts.json {
+        let (dir, space_id) = match Hypr::from_env() {
+            Ok(hypr) => match opts.space {
+                Some(target) => {
+                    let (rows, _) = live::load_rows(Some(&hypr))?;
+                    let id = live::resolve(&rows, &target)?;
+                    let dir = live::space_folder(&hypr, &id)?;
+                    (dir, Some(id))
+                }
+                None => live::caller_folder(&hypr)?,
+            },
+            Err(e) if opts.space.is_some() => return Err(e),
+            Err(_) => (paths::home(), None),
+        };
+        let dir = terminal::launch_dir(Some(&dir), opts.exec);
+        let mut env: Vec<(&str, &str)> = Vec::new();
+        if let Some(id) = space_id.as_deref() {
+            env.push((context::SPACE_ID_ENV, id));
         }
-        None => launch::terminal(),
-    };
-    terminal::launch_env(&command, &dir, &env)
+        let command = match encoded_run.as_deref() {
+            Some(encoded) => {
+                env.push((shell::RUN, encoded));
+                if opts.exec {
+                    launch::exec_terminal()
+                } else {
+                    launch::in_shell_terminal()
+                }
+            }
+            None => launch::terminal(),
+        };
+        return terminal::launch_env(&command, &dir, &env);
+    }
+
+    let hypr = Hypr::from_env()?;
+    let active = hypr.active_workspace()?;
+    let here = name::locate(active.id, &active.name);
+
+    let (space_id, tab_key, workspace, dir, focus_before) =
+        if let Some(beside) = opts.beside.as_deref() {
+            let clients = hypr.clients()?;
+            let Some(client) = clients
+                .iter()
+                .find(|c| c.address.eq_ignore_ascii_case(beside))
+            else {
+                bail!("no window '{beside}'");
+            };
+            if client.workspace.name.is_empty() || client.workspace.name.starts_with("special:") {
+                bail!("window '{}' isn't on a space tab", client.address);
+            }
+            let loc = name::locate(client.workspace.id, &client.workspace.name);
+            let space_id = loc.space().to_string();
+            let tab_key = loc.key();
+            let workspace = client.workspace.name.clone();
+            let window_dir = terminal::places(&clients)
+                .get(&client.address)
+                .and_then(|place| terminal::shell_folder(*place))
+                .map(|folder| folder.path().to_path_buf())
+                .filter(|dir| dir.is_dir());
+            let dir = match window_dir {
+                Some(dir) => dir,
+                None if space_id != HOME => live::space_folder(&hypr, &space_id)?,
+                None => live::here_folder(&hypr)?,
+            };
+            let focus_before =
+                (!opts.silent && workspace == active.name).then(|| client.address.clone());
+            (space_id, tab_key, workspace, dir, focus_before)
+        } else if let Some(target) = opts.space.as_deref() {
+            let (rows, _) = live::load_rows(Some(&hypr))?;
+            let space_id = live::resolve(&rows, target)?;
+            let dir = live::space_folder(&hypr, &space_id)?;
+            let (tab_key, workspace) = if here.space() == space_id {
+                (here.key(), active.name.clone())
+            } else {
+                let last = Last::load(&paths::state_dir())?;
+                let key = space::landing_tab(&hypr, &last, &active, &space_id)?;
+                (Some(key), session_workspace(&space_id, key))
+            };
+            (space_id, tab_key, workspace, dir, None)
+        } else {
+            let (snapshot, live) = live::inspect(&hypr)?;
+            if let Some(caller) = context::resolve(&snapshot, Some(&live)) {
+                let dir = match caller.window.as_deref().and_then(|window| {
+                    live.terminals
+                        .get(&caller.space)
+                        .and_then(|list| list.iter().find(|t| t.address == window))
+                        .and_then(|t| t.shell.launch_folder())
+                        .map(Path::to_path_buf)
+                }) {
+                    Some(dir) => dir,
+                    None => live::space_folder(&hypr, &caller.space)?,
+                };
+                let (tab_key, workspace) = if let Some(key) = caller.tab_key {
+                    (Some(key), session_workspace(&caller.space, key))
+                } else if here.space() == caller.space {
+                    (here.key(), active.name.clone())
+                } else {
+                    let last = Last::load(&paths::state_dir())?;
+                    let key = space::landing_tab(&hypr, &last, &active, &caller.space)?;
+                    (Some(key), session_workspace(&caller.space, key))
+                };
+                (caller.space, tab_key, workspace, dir, None)
+            } else {
+                let dir = live::here_folder(&hypr)?;
+                (
+                    here.space().to_string(),
+                    here.key(),
+                    active.name.clone(),
+                    dir,
+                    None,
+                )
+            }
+        };
+
+    let dir = terminal::launch_dir(Some(&dir), opts.exec);
+    if let Some(addr) = focus_before {
+        let _ = hypr.dispatch(&hypr::focus_window(&addr));
+    }
+    let env = [(context::SPACE_ID_ENV, space_id.as_str())];
+    let window = open_terminal_then(
+        &hypr,
+        &dir,
+        &workspace,
+        &env,
+        &opts.command,
+        opts.exec,
+        || {
+            if opts.silent || workspace == active.name {
+                return Ok(());
+            }
+            if here.space() != space_id
+                && let Some(left_at) = here.key()
+            {
+                remember(here.space(), left_at);
+            }
+            if let Some(key) = tab_key {
+                focus(&hypr, &space_id, key)?;
+                remember(&space_id, key);
+                Ok(())
+            } else {
+                let on = hypr::selector_for(&hypr.workspaces().unwrap_or_default(), &workspace);
+                hypr.dispatch(&hypr::focus_workspace(&on))
+            }
+        },
+    )?;
+
+    if opts.json {
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer_pretty(
+            &mut out,
+            &CreatedTerminal {
+                version: 1,
+                tab: tab_key.map(|key| name::tab_id(&space_id, key)),
+                space: space_id,
+                dir,
+                window,
+            },
+        )?;
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 /// Resolves an optional space argument: explicit target, else the caller's
@@ -145,6 +306,62 @@ pub(crate) fn fresh_space(hypr: &Hypr, key: u8, had: Option<&str>) -> Result<Str
     Ok(id)
 }
 
+/// The command from `[new_space]` or `[new_tab]` to open a new space or tab
+/// with, in place of the terminal. A command of your own (`-- <cmd...>`, so
+/// `--exec` too) wins over it, and so does `--silent`: a tab with no window
+/// yet only lasts while you are on it, so it has to be gone to.
+pub(super) fn opens_with(
+    configured: Option<String>,
+    given: &[String],
+    silent: bool,
+) -> Option<String> {
+    configured.filter(|_| given.is_empty() && !silent)
+}
+
+/// Runs what a new space or tab opens with, in the space's folder with
+/// `SPACE_ID`, `SPACE_DIR` (the folder it opens in) and `SPACE_TAB` set. An
+/// empty command opens nothing: it is for an empty space or tab.
+///
+/// You are on `workspace` by now, so it is live and saved. Hyprland runs the
+/// command, with an exec rule that places the windows it starts itself on
+/// `workspace`, even if you leave at once, and it is the command's parent, so
+/// nothing waits for its output. The rule leaves their animations be: nothing
+/// waits for them to turn them back on, as `open_terminal_then` does. Without
+/// exec rules, it is run on its own, and its windows open where you are.
+pub(super) fn run_on_new(
+    hypr: &Hypr,
+    command: &str,
+    dir: &Path,
+    workspace: &str,
+    space: &str,
+    tab: &str,
+) -> Result<()> {
+    if command.trim().is_empty() {
+        return Ok(());
+    }
+    let here = dir.to_string_lossy();
+    let env = [
+        (context::SPACE_ID_ENV, space),
+        (context::SPACE_DIR_ENV, here.as_ref()),
+        (context::SPACE_TAB_ENV, tab),
+    ];
+    // A shell of its own, so that a `&` in the command doesn't leave the
+    // folder and the variables behind.
+    let run = terminal::command_in(
+        &format!("exec sh -c {}", terminal::shell_quote(command)),
+        dir,
+        &env,
+    );
+    let on = hypr::selector_for(&hypr.workspaces().unwrap_or_default(), workspace);
+    if hypr
+        .dispatch(&hypr::exec_animated_on(&run, &format!("{on} silent")))
+        .is_err()
+    {
+        terminal::launch_env(command, dir, &env)?;
+    }
+    Ok(())
+}
+
 /// Opens a terminal in `dir` on `workspace` (a space's tab) while you stay
 /// where you are, then goes there with `arrive` once its window is up, so you
 /// never see the tab empty. Hyprland places it by an exec rule, which follows
@@ -158,23 +375,32 @@ pub(super) fn open_terminal_then(
     workspace: &str,
     env: &[(&str, &str)],
     run: &[String],
+    exec: bool,
     arrive: impl FnOnce() -> Result<()>,
 ) -> Result<Option<String>> {
+    if exec && run.is_empty() {
+        bail!("--exec requires a command after --");
+    }
     let encoded_run = if run.is_empty() {
         None
     } else {
         Some(shell::encode_run(run)?)
     };
+    let dir = terminal::launch_dir(Some(dir), exec);
     let mut full_env = env.to_vec();
     let launcher = match encoded_run.as_deref() {
         Some(encoded) => {
             full_env.push((shell::RUN, encoded));
-            launch::resuming_terminal()
+            if exec {
+                launch::exec_terminal()
+            } else {
+                launch::in_shell_terminal()
+            }
         }
         None => launch::terminal(),
     };
     let events = hypr.events().ok();
-    let command = terminal::command_in(&launcher, dir, &full_env);
+    let command = terminal::command_in(&launcher, &dir, &full_env);
     let on = hypr::selector_for(&hypr.workspaces().unwrap_or_default(), workspace);
     let placed = hypr
         .dispatch(&hypr::exec_on(&command, &format!("{on} silent")))
@@ -183,7 +409,7 @@ pub(super) fn open_terminal_then(
         (true, Some(events)) => wait_for_window(&events, workspace, OPEN_TIMEOUT, |_| true),
         (true, None) => None,
         (false, _) => {
-            terminal::launch_env(&launcher, dir, &full_env)?;
+            terminal::launch_env(&launcher, &dir, &full_env)?;
             None
         }
     };
@@ -208,19 +434,40 @@ pub(crate) fn wait_for_window(
     timeout: std::time::Duration,
     ours: impl Fn(&str) -> bool,
 ) -> Option<String> {
+    wait_for_window_or_abort(events, workspace, timeout, ours, || false)
+}
+
+/// Like `wait_for_window`, stopping early when `abort` returns `true`
+/// (checked periodically while waiting for Hyprland events).
+pub(crate) fn wait_for_window_or_abort(
+    events: &std::sync::mpsc::Receiver<String>,
+    workspace: &str,
+    timeout: std::time::Duration,
+    ours: impl Fn(&str) -> bool,
+    abort: impl Fn() -> bool,
+) -> Option<String> {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(50);
     let deadline = std::time::Instant::now() + timeout;
     while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
-        let event = events.recv_timeout(left).ok()?;
-        if let Some(data) = event.strip_prefix("openwindow>>") {
-            let mut fields = data.split(',');
-            if let (Some(address), Some(on)) = (fields.next(), fields.next())
-                && on == workspace
-            {
-                let address = format!("0x{}", address.trim_start_matches("0x"));
-                if ours(&address) {
-                    return Some(address);
+        if abort() {
+            return None;
+        }
+        match events.recv_timeout(left.min(POLL)) {
+            Ok(event) => {
+                if let Some(data) = event.strip_prefix("openwindow>>") {
+                    let mut fields = data.split(',');
+                    if let (Some(address), Some(on)) = (fields.next(), fields.next())
+                        && on == workspace
+                    {
+                        let address = format!("0x{}", address.trim_start_matches("0x"));
+                        if ours(&address) {
+                            return Some(address);
+                        }
+                    }
                 }
             }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
     None
@@ -252,12 +499,24 @@ pub(super) fn moved<T: PartialEq>(mut order: Vec<T>, item: T, index: usize) -> V
 /// Focuses a space's tab. In `home`, that is Omarchy's own workspace on the
 /// focused monitor, or the plain workspace outside Omarchy.
 pub(super) fn focus(hypr: &Hypr, space: &str, key: u8) -> Result<()> {
+    focus_with(hypr, space, key, false)
+}
+
+/// Like `focus`, leaving the pointer where it is when `no_warp`.
+pub(super) fn focus_with(hypr: &Hypr, space: &str, key: u8, no_warp: bool) -> Result<()> {
+    let dispatch = |expression: &str| {
+        if no_warp {
+            hypr.dispatch_no_warp(expression)
+        } else {
+            hypr.dispatch(expression)
+        }
+    };
     if space == HOME {
-        hypr.dispatch(&format!("o.workspaces.focus({})", name::slot_of(key)))
-            .or_else(|_| hypr.dispatch(&hypr::focus_workspace(&key.to_string())))
+        dispatch(&format!("o.workspaces.focus({})", name::slot_of(key)))
+            .or_else(|_| dispatch(&hypr::focus_workspace(&key.to_string())))
     } else {
         let selector = selector(&hypr.workspaces()?, space, key);
-        hypr.dispatch(&hypr::focus_workspace(&selector))
+        dispatch(&hypr::focus_workspace(&selector))
     }
 }
 

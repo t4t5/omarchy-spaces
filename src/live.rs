@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+use space_session::GroupReport;
 
 use crate::browser;
 use crate::context;
@@ -16,6 +17,7 @@ use crate::layout::Rect;
 use crate::monitors::Blocks;
 use crate::name::{self, HOME, Location};
 use crate::paths;
+use crate::placeholder;
 use crate::spaces::{self, Store};
 use crate::state::{self, Last};
 use crate::status::{self, Status};
@@ -29,6 +31,7 @@ pub(crate) struct Terminal {
     /// The tab it's on; 0 for a `home` workspace that has no number.
     pub tab: u8,
     pub pid: u32,
+    pub title: String,
     pub shell: terminal::Shell,
 }
 
@@ -43,6 +46,7 @@ pub(crate) struct SpaceWindow {
     /// The tab it's on, by its key.
     pub tab: Option<u8>,
     pub class: String,
+    pub title: String,
     pub rect: Rect,
     pub floating: bool,
     pub fullscreen: u8,
@@ -102,6 +106,8 @@ pub(crate) struct Live {
     windows: BTreeMap<String, u32>,
     workspaces: BTreeMap<String, BTreeSet<u8>>,
     pub terminals: BTreeMap<String, Vec<Terminal>>,
+    /// Non-terminal windows' own reports (`windows/<pid>.json`), by address.
+    pub window_reports: HashMap<String, space_session::WindowReport>,
     /// Every window's address, by space.
     addresses: BTreeMap<String, Vec<String>>,
     /// External status reports attached to non-terminal windows, by address.
@@ -162,6 +168,9 @@ impl Live {
         for list in self.terminals.values() {
             for t in list {
                 by_shell_pid.insert(t.shell.pid, t.address.clone());
+                if let Some(inner) = t.shell.inner_pid {
+                    by_shell_pid.insert(inner, t.address.clone());
+                }
             }
         }
         let mut by_client_pid: HashMap<u32, String> = HashMap::new();
@@ -286,6 +295,18 @@ impl Live {
             .chain(self.space_agents.values_mut())
     }
 
+    /// The provider session a window reports, terminal or not.
+    pub fn session_of(&self, address: &str) -> Option<&space_session::Handle> {
+        for list in self.terminals.values() {
+            if let Some(t) = list.iter().find(|t| t.address == address) {
+                return t.shell.session.as_ref();
+            }
+        }
+        self.window_reports
+            .get(address)
+            .and_then(|r| r.session.as_ref())
+    }
+
     /// The spaces Hyprland has, `home` aside.
     pub fn spaces(&self) -> BTreeSet<String> {
         space_ids(&self.workspaces, &self.windows)
@@ -311,6 +332,18 @@ impl Snapshot {
     /// The spaces Hyprland has, `home` aside.
     pub fn spaces(&self) -> BTreeSet<String> {
         space_ids(&self.workspaces, &self.windows)
+    }
+
+    /// A space's windows, `home`'s included, by tab and then address, so that
+    /// the same windows are always listed in the same order.
+    pub fn windows_of(&self, space: &str) -> Vec<&SpaceWindow> {
+        let mut windows: Vec<&SpaceWindow> = self
+            .space_windows
+            .iter()
+            .filter(|window| window.space == space)
+            .collect();
+        windows.sort_by(|a, b| (a.tab, &a.address).cmp(&(b.tab, &b.address)));
+        windows
     }
 
     #[cfg(test)]
@@ -383,6 +416,9 @@ pub(crate) fn snapshot(hypr: &Hypr) -> Result<Snapshot> {
     }
     let mut whose = terminal::places(&clients);
     for client in clients {
+        if placeholder::is_placeholder(&client.class, &client.title) {
+            continue;
+        }
         if let Ok(pid) = u32::try_from(client.pid) {
             snapshot.browser_windows.push(browser::Window {
                 address: client.address.clone(),
@@ -408,6 +444,7 @@ pub(crate) fn snapshot(hypr: &Hypr) -> Result<Snapshot> {
                 space: location.space().to_string(),
                 tab: location.key(),
                 class: client.class,
+                title: client.title,
                 rect: Rect {
                     x: client.at.0,
                     y: client.at.1,
@@ -439,12 +476,15 @@ fn group_bar(hypr: &Hypr) -> i32 {
 }
 
 /// Makes the live view from a snapshot, with `shell` saying which windows
-/// are terminals, which folder each one's shell is in and what it runs.
-pub(crate) fn live_from(
+/// are terminals, which folder each one's shell is in and what it runs, and
+/// `report` reading `windows/<pid>.json` for non-terminal windows.
+pub(crate) fn live_from_with_reports(
     snapshot: &Snapshot,
     mut shell: impl FnMut(&SpaceWindow) -> Option<terminal::Shell>,
+    mut report: impl FnMut(&SpaceWindow) -> Option<space_session::WindowReport>,
 ) -> Live {
     let mut terminals: BTreeMap<String, Vec<Terminal>> = BTreeMap::new();
+    let mut window_reports: HashMap<String, space_session::WindowReport> = HashMap::new();
     let mut addresses: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for window in &snapshot.space_windows {
         addresses
@@ -459,8 +499,11 @@ pub(crate) fn live_from(
                     address: window.address.clone(),
                     tab: window.tab.unwrap_or(0),
                     pid: window.place.pid,
+                    title: window.title.clone(),
                     shell,
                 });
+        } else if let Some(rep) = report(window) {
+            window_reports.insert(window.address.clone(), rep);
         }
     }
     // Oldest first, as far as Hyprland lets us tell: by tab, then process.
@@ -472,6 +515,7 @@ pub(crate) fn live_from(
         windows: snapshot.windows.clone(),
         workspaces: snapshot.workspaces.clone(),
         terminals,
+        window_reports,
         addresses,
         window_agents: HashMap::new(),
         space_agents: BTreeMap::new(),
@@ -485,7 +529,11 @@ pub(crate) type Seen = (Snapshot, Live);
 
 pub(crate) fn inspect(hypr: &Hypr) -> Result<Seen> {
     let snapshot = snapshot(hypr)?;
-    let mut live = live_from(&snapshot, |window| terminal::shell(window.place, None));
+    let mut live = live_from_with_reports(
+        &snapshot,
+        |window| terminal::shell(window.place, None),
+        |window| terminal::window_report(window.place),
+    );
     let mut kitty = kitty::Reader::default();
     let mut seen_pids = HashSet::new();
     for w in &snapshot.space_windows {
@@ -559,8 +607,12 @@ pub struct TerminalRow {
     pub program: Option<String>,
     /// What its tab shows: the program, or else the folder's name.
     pub label: String,
+    /// The window's live title from Hyprland.
+    pub title: String,
     /// What the agent in it is doing, if one reports it and isn't idle.
     pub status: Option<Status>,
+    /// The opaque session handle reported by this terminal, if attached.
+    pub session: Option<space_session::Handle>,
 }
 
 impl TerminalRow {
@@ -571,15 +623,22 @@ impl TerminalRow {
             folder: t.shell.folder.clone(),
             program: t.shell.program.clone(),
             label: t.shell.label(),
+            title: t.title.clone(),
             status: live.statuses.get(&t.address).copied(),
+            session: t.shell.session.clone(),
         }
     }
 }
 
 /// Brings what the store knows about a space up to date with its terminals,
 /// and says what to call it and where it is. A space follows one terminal,
-/// its first, for as long as that window lives, then the next oldest; with
-/// none left it keeps the last folder it saw.
+/// its first, for as long as that window lives, then the next oldest, and is
+/// named after it; with none left it keeps the last folder it saw.
+///
+/// Its folder is where its new local terminals open, so a remote session's
+/// folder never replaces one on this computer: the followed terminal's folder
+/// counts when it's local, else the first local terminal's. A remote folder
+/// fills in only while the space has no local one, to keep its name.
 fn describe(
     id: &str,
     entry: &mut spaces::Entry,
@@ -590,14 +649,39 @@ fn describe(
         .as_ref()
         .and_then(|anchor| terminals.iter().find(|t| &t.address == anchor))
         .or_else(|| terminals.first());
-    if let Some(terminal) = followed {
-        entry.anchor = Some(terminal.address.clone());
-        entry.folder = Some(terminal.shell.folder.clone());
-    } else {
-        entry.anchor = None;
-    }
-    let folder = entry.folder.as_ref().map(Folder::checkout);
-    let label = match (&entry.name, &folder) {
+    entry.anchor = followed.map(|t| t.address.clone());
+    let local = followed
+        .filter(|t| is_local(t))
+        .or_else(|| terminals.iter().find(|t| is_local(t)));
+    let remote = followed
+        .filter(|t| t.shell.folder_source == terminal::FolderSource::Remote)
+        .or_else(|| {
+            terminals
+                .iter()
+                .find(|t| t.shell.folder_source == terminal::FolderSource::Remote)
+        });
+    let folder = match (local, remote) {
+        (Some(local), _) => {
+            entry.folder = Some(local.shell.folder.clone());
+            Some(named_after(local))
+        }
+        (None, Some(remote)) if !entry.folder.as_ref().is_some_and(|f| f.path().is_dir()) => {
+            let named = named_after(remote);
+            entry.folder = Some(named.clone());
+            Some(named)
+        }
+        _ => entry.folder.as_ref().map(Folder::checkout),
+    };
+    let label_folder = followed
+        .filter(|t| t.shell.folder_source != terminal::FolderSource::Fallback)
+        .map(named_after)
+        .or_else(|| folder.clone())
+        .or_else(|| {
+            followed
+                .filter(|t| t.shell.session.is_none())
+                .map(named_after)
+        });
+    let label = match (&entry.name, label_folder) {
         (Some(name), _) => name.clone(),
         (None, Some(folder)) => folder.name(),
         (None, None) => id.to_string(),
@@ -605,45 +689,67 @@ fn describe(
     (label, folder)
 }
 
-/// Every space: `home` first, then the rest in the order they were made.
-/// Without `live` (no Hyprland), the spaces the store remembers. Updates the
-/// store: new spaces, the terminals they follow, and gone ones pruned.
-pub(crate) fn rows(store: &mut Store, live: Option<&Live>, last: &Last) -> Vec<Row> {
-    let ids: Vec<String> = match live {
-        Some(live) => {
-            let spaces = live.spaces();
-            store.prune(&spaces);
-            for id in &spaces {
-                let open = live.workspaces.get(id);
-                let entry = store.entry(id);
-                if entry.order == 0 {
-                    entry.order = state::now();
-                }
-                // A tab's name goes with its tab.
-                entry
-                    .tabs
-                    .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
+/// Whether a terminal's folder is a real local directory on this computer
+/// (not a remote path or a fallback launch cwd while a provider starts up).
+fn is_local(terminal: &Terminal) -> bool {
+    terminal.shell.folder_source == terminal::FolderSource::Local
+}
+
+/// The folder a terminal names its space after: the checkout it reports, else
+/// the checkout its folder is in.
+fn named_after(terminal: &Terminal) -> Folder {
+    terminal
+        .shell
+        .checkout
+        .clone()
+        .unwrap_or_else(|| terminal.shell.folder.checkout())
+}
+
+/// Every space: `home` first, then the rest by group (see [`group_rank`])
+/// and, within a group, in their places. Those Hyprland has and those the
+/// store remembers, which stay when their last window goes, until they're
+/// closed. Updates the store: new spaces, the terminals they follow, and
+/// closed ones gone.
+pub(crate) fn rows(
+    store: &mut Store,
+    live: Option<&Live>,
+    last: &Last,
+    groups: &[GroupReport],
+) -> Vec<Row> {
+    if let Some(live) = live {
+        let spaces = live.spaces();
+        // One being closed ends once its windows have.
+        store
+            .spaces
+            .retain(|id, entry| !entry.closing || spaces.contains(id));
+        for id in spaces {
+            let entry = store.entry(&id);
+            if entry.order == 0 {
+                entry.order = state::now();
             }
-            if let Some(home) = store.spaces.get_mut(HOME) {
-                let open = live.workspaces.get(HOME);
-                home.tabs
-                    .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
-            }
-            let mut ids: Vec<String> = spaces.into_iter().collect();
-            ids.sort_by_key(|id| (store.get(id).map_or(0, |e| e.order), id.clone()));
-            ids
         }
-        None => {
-            let mut ids: Vec<String> = store
-                .spaces
-                .keys()
-                .filter(|id| *id != HOME)
-                .cloned()
-                .collect();
-            ids.sort_by_key(|id| (store.get(id).map_or(0, |e| e.order), id.clone()));
-            ids
+        // A tab's name goes with its tab.
+        for (id, entry) in store.spaces.iter_mut() {
+            let open = live.workspaces.get(id);
+            entry
+                .tabs
+                .retain(|tab, _| open.is_some_and(|open| open.contains(tab)));
         }
-    };
+    }
+    let mut ids: Vec<String> = store
+        .spaces
+        .keys()
+        .filter(|id| *id != HOME)
+        .cloned()
+        .collect();
+    ids.sort_by_cached_key(|id| {
+        let entry = store.get(id);
+        (
+            group_rank(entry.and_then(|e| group_of(&e.meta)), groups),
+            entry.map_or(0, |e| e.order),
+            id.clone(),
+        )
+    });
 
     let row = |id: &str,
                label: String,
@@ -719,6 +825,33 @@ pub(crate) fn rows(store: &mut Store, live: Option<&Live>, last: &Last) -> Vec<R
     out
 }
 
+/// The space `meta` key that puts a space in a sidebar group, such as a
+/// remote machine's (`groups/<id>.json`).
+pub(crate) const GROUP_META: &str = "group";
+
+/// The group a space's `meta` puts it in, or `None` for this computer's.
+pub(crate) fn group_of(meta: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
+    meta.get(GROUP_META)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+}
+
+/// Where a group comes among the spaces, so each group's spaces sit together
+/// and every list of them (the sidebar, `space next`, `space go --nth`)
+/// agrees: this computer's first, then the groups providers report, in
+/// their order (`groups`, as `list_live_groups` sorts them), then groups no
+/// provider reports, by id.
+pub(crate) fn group_rank(group: Option<&str>, groups: &[GroupReport]) -> (u8, usize, String) {
+    match group {
+        None => (0, 0, String::new()),
+        Some(id) => match groups.iter().position(|g| g.id == id) {
+            Some(at) => (1, at, String::new()),
+            None => (2, 0, id.to_string()),
+        },
+    }
+}
+
 /// Reads the spaces and saves what changed about them. A failure to save is
 /// only a warning: the list itself is right.
 pub(crate) fn load_rows(hypr: Option<&Hypr>) -> Result<(Vec<Row>, Option<Seen>)> {
@@ -738,14 +871,20 @@ pub(crate) fn lock_rows(hypr: Option<&Hypr>) -> Result<(Store, Vec<Row>, Option<
             None => None,
         };
         let mut store = Store::lock(&state_dir)?;
-        // Another command changed the spaces meanwhile, perhaps adding one
-        // that `live` is too old to have, which it would then prune.
+        // Another command changed the spaces meanwhile, perhaps naming a tab
+        // that `live` is too old to have, whose name it would then drop.
         if store.spaces != known {
             known = store.spaces;
             continue;
         }
         let last = Last::load(&state_dir)?;
-        let rows = rows(&mut store, live.as_ref().map(|(_, live)| live), &last);
+        let groups = space_session::list_live_groups(&paths::groups_dir(), false);
+        let rows = rows(
+            &mut store,
+            live.as_ref().map(|(_, live)| live),
+            &last,
+            &groups,
+        );
         if let Err(e) = store.save() {
             eprintln!("space: warning: {e:#}");
         }
@@ -790,6 +929,7 @@ pub(crate) fn here_folder(hypr: &Hypr) -> Result<PathBuf> {
     if let Some(address) = hypr.active_window_address()?
         && let Some(place) = terminal::places(&hypr.clients()?).get(&address)
         && let Some(folder) = terminal::shell_folder(*place)
+        && folder.path().is_dir()
     {
         return Ok(folder.path().to_path_buf());
     }
@@ -814,8 +954,7 @@ pub(crate) fn caller_folder(hypr: &Hypr) -> Result<(PathBuf, Option<String>)> {
                 .terminals
                 .get(&caller.space)
                 .and_then(|list| list.iter().find(|t| &t.address == window))
-                .map(|t| t.shell.folder.path())
-                .filter(|dir| dir.is_dir())
+                .and_then(|t| t.shell.launch_folder())
         {
             return Ok((dir.to_path_buf(), Some(caller.space)));
         }
@@ -850,12 +989,18 @@ mod tests {
             address: address.into(),
             tab,
             pid,
+            title: String::new(),
             shell: terminal::Shell {
                 pid: 1,
+                inner_pid: None,
+                session: None,
                 folder: Folder::here(cwd),
+                folder_source: terminal::FolderSource::Local,
+                checkout: None,
                 program: None,
                 agent: None,
                 conversation: None,
+                restore: None,
             },
         }
     }
@@ -909,6 +1054,111 @@ mod tests {
         // A name you give wins over the folder.
         entry.name = Some("Japanese".into());
         assert_eq!(describe("s1", &mut entry, &terminals).0, "Japanese");
+
+        // A self-reported checkout root names a remote space without probing local `.git`.
+        let mut remote_entry = spaces::Entry::default();
+        let mut remote = terminal("0xr", 1, 30, "/srv/remote-api/src");
+        remote.shell.session = Some(space_session::Handle {
+            provider: "rex".into(),
+            token: "hal-1:t1".into(),
+        });
+        remote.shell.folder_source = terminal::FolderSource::Remote;
+        remote.shell.checkout = Some(Folder::here("/srv/remote-api"));
+        let (label, folder) = describe("s2", &mut remote_entry, std::slice::from_ref(&remote));
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here("/srv/remote-api")));
+        assert_eq!(remote_entry.folder, Some(Folder::here("/srv/remote-api")));
+        // With its window closed, it keeps that name.
+        assert_eq!(describe("s2", &mut remote_entry, &[]).0, "remote-api");
+
+        // While reconnecting (no `folder`/`checkout` reported yet, fallback cwd
+        // is an existing local dir), a restoring remote space keeps its saved
+        // remote folder and name instead of getting overwritten by `$HOME` or
+        // the launch dir.
+        let mut connecting = terminal("0xr", 1, 30, notes_s);
+        connecting.shell.session = remote.shell.session.clone();
+        connecting.shell.folder_source = terminal::FolderSource::Fallback;
+        let (label, folder) = describe("s2", &mut remote_entry, std::slice::from_ref(&connecting));
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here("/srv/remote-api")));
+        assert_eq!(remote_entry.folder, Some(Folder::here("/srv/remote-api")));
+
+        // On a brand-new `--exec` space, neither an unattached direct-exec
+        // process nor an attached startup state with `folder: None` stamps its
+        // local launch cwd onto `entry.folder`, so the remote folder takes over
+        // cleanly as soon as the provider reports it.
+        let mut fresh_remote = spaces::Entry::default();
+        let mut pre_attach = terminal("0xp", 1, 31, notes_s);
+        pre_attach.shell.folder_source = terminal::FolderSource::Fallback;
+        let (label, folder) = describe("s3", &mut fresh_remote, std::slice::from_ref(&pre_attach));
+        assert_eq!(label, "notes");
+        assert_eq!(folder, None);
+        assert_eq!(fresh_remote.folder, None);
+
+        let (label, folder) = describe("s3", &mut fresh_remote, std::slice::from_ref(&connecting));
+        assert_eq!(label, "s3");
+        assert_eq!(folder, None);
+        assert_eq!(fresh_remote.folder, None);
+
+        let (label, folder) = describe("s3", &mut fresh_remote, std::slice::from_ref(&remote));
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here("/srv/remote-api")));
+        assert_eq!(fresh_remote.folder, Some(Folder::here("/srv/remote-api")));
+
+        // A local terminal added later takes over the folder, so new local
+        // terminals open there, while the remote session it follows still
+        // names it.
+        let local = terminal("0xl", 2, 40, notes_s);
+        let (label, folder) = describe("s2", &mut remote_entry, &[remote.clone(), local]);
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here(notes_s)));
+        assert_eq!(remote_entry.folder, Some(Folder::here(notes_s)));
+        assert_eq!(remote_entry.anchor.as_deref(), Some("0xr"));
+
+        // Once the space has a local folder, a remote session alone no longer
+        // replaces it.
+        let (label, folder) = describe("s2", &mut remote_entry, &[remote]);
+        assert_eq!(label, "remote-api");
+        assert_eq!(folder, Some(Folder::here(notes_s)));
+        assert_eq!(remote_entry.folder, Some(Folder::here(notes_s)));
+    }
+
+    #[test]
+    fn keeps_each_groups_spaces_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::load(dir.path()).unwrap();
+        let spaces = [
+            ("s1", 10, None),
+            ("s2", 20, Some("rex.hal-1")),
+            ("s3", 30, None),
+            ("s4", 40, Some("rex.old-box")),
+            ("s5", 50, Some("rex.vps")),
+            ("s6", 60, Some("rex.hal-1")),
+        ];
+        for (id, order, group) in spaces {
+            let entry = store.entry(id);
+            entry.order = order;
+            entry.name = Some(id.to_string());
+            if let Some(group) = group {
+                entry
+                    .meta
+                    .insert(GROUP_META.into(), serde_json::json!(group));
+            }
+        }
+        // As `list_live_groups` sorts them; old-box isn't reported.
+        let groups = [
+            GroupReport::new("rex", "vps"),
+            GroupReport::new("rex", "hal-1"),
+        ];
+        let last = Last::load(dir.path()).unwrap();
+        let rows = rows(&mut store, None, &last, &groups);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["home", "s1", "s3", "s5", "s2", "s6", "s4"]);
+
+        // With no group reported, groups still keep together, by id.
+        let rows = super::rows(&mut store, None, &last, &[]);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["home", "s1", "s3", "s2", "s6", "s4", "s5"]);
     }
 
     fn row(id: &str, label: &str) -> Row {

@@ -1,7 +1,9 @@
 #!/bin/bash
 
 # Installs the `space` command that goes with this checkout of the plugin, from
-# its GitHub release, into ~/.local/bin.
+# its GitHub release, into ~/.local/bin. Session providers (`space-rex` and
+# `space-herdr`) come with it, along with their systemd user units, which only
+# you turn on.
 #
 #   --update              only if this script installed the current binary and
 #                         its version differs from the plugin's
@@ -40,6 +42,7 @@ esac
 bin="$HOME/.local/bin"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-spaces"
 marker="$state/installed"
+units="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
 replaced="$state/bar"
 
 # Whether a plugin is on: for a widget, on the bar.
@@ -141,12 +144,37 @@ for file in "$archive" "$archive.sha256"; do
 done
 (cd "$tmp" && sha256sum --quiet --check "$archive.sha256") ||
   fail "$archive isn't what the release says it is. Nothing was changed"
-tar -xzf "$tmp/$archive" -C "$tmp" space
+tar -xzf "$tmp/$archive" -C "$tmp"
+[[ -f $tmp/space ]] || fail "$archive has no space binary"
+mkdir -p "$state"
+
+# Bundled session providers beside `space`, when the release carries them and
+# none of your own is there. Any daemon you turned on goes on with the new one.
+install_provider() {
+  local name=$1
+  local prog="space-$name"
+  local unit="$prog.service"
+  local prov_marker="$state/installed-$name"
+  if [[ -f $tmp/$prog && -f $tmp/$unit ]] &&
+    { [[ ! -e $bin/$prog ]] ||
+      [[ -f $prov_marker && $(sha256sum "$bin/$prog" | awk '{print $1}') == "$(<"$prov_marker")" ]]; }; then
+    install -Dm755 "$tmp/$prog" "$bin/.$prog.$$"
+    mv "$bin/.$prog.$$" "$bin/$prog"
+    sha256sum "$bin/$prog" | awk '{print $1}' >"$prov_marker.tmp.$$"
+    mv "$prov_marker.tmp.$$" "$prov_marker"
+    install -Dm644 "$tmp/$unit" "$units/$unit"
+    if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+      systemctl --user daemon-reload && systemctl --user restart "$unit" || true
+    fi
+  fi
+}
+
+install_provider rex
+install_provider herdr
 
 # In one step, so that nothing runs half of it.
 install -Dm755 "$tmp/space" "$bin/.space.$$"
 mv "$bin/.space.$$" "$bin/space"
-mkdir -p "$state"
 sha256sum "$bin/space" | awk '{print $1}' >"$marker.tmp.$$"
 mv "$marker.tmp.$$" "$marker"
 echo "Installed space $version into $bin"

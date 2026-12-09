@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::hypr::lua_string;
+use crate::hypr::{self, lua_string};
 
 /// Where a window is, in Hyprland's logical pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,21 +184,37 @@ pub struct Tab {
     pub fullscreen: BTreeMap<String, &'static str>,
     /// The window to leave with the tab's focus.
     pub focused: Option<String>,
+    /// Windows to move first, each to a workspace by its selector: onto the
+    /// tab, or away from it.
+    pub moves: Vec<(String, String)>,
+    /// A monitor to move the tab to once its windows are on it, by the tab's
+    /// selector.
+    pub monitor: Option<(String, String)>,
+    /// Windows placed without their animation, to animate again once the tab
+    /// has been drawn as it is.
+    pub animate: Vec<String>,
+    /// Windows that opened moments ago, to resize and size back once the tab
+    /// has settled. One arranged before it has answered its first sizes can
+    /// be left showing only part of itself until its size changes again.
+    pub refresh: Vec<String>,
 }
 
 impl Tab {
     /// Whether opening its windows has made all of it already.
     pub fn is_plain(&self) -> bool {
         let one = self.tiles.as_ref().is_none_or(|t| t.windows().len() < 2);
-        one && self.floating.is_empty() && self.fullscreen.is_empty()
+        one && self.floating.is_empty()
+            && self.fullscreen.is_empty()
+            && self.moves.is_empty()
+            && self.monitor.is_none()
     }
 
-    /// The Lua that makes it, for Hyprland's `eval`. Its windows float first
-    /// and are tiled again one by one, each splitting a given one. It leaves
-    /// you, and the cursor, where you were. Animations are off meanwhile, so
-    /// going to the tab and back isn't seen. What it notes about where you
-    /// were is copied: a workspace it leaves empty goes, and then its object
-    /// has nothing.
+    /// The Lua that makes it, for Hyprland's `eval`. Its windows are moved
+    /// first, then float and are tiled again one by one, each splitting a
+    /// given one. It leaves you, and the cursor, where you were. Animations
+    /// are off meanwhile, so going to the tab and back isn't seen. What it
+    /// notes about where you were is copied: a workspace it leaves empty goes,
+    /// and then its object has nothing.
     pub fn script(&self) -> String {
         let mut lua = String::from(
             "local before, at = hl.get_active_window(), hl.get_active_workspace()\n\
@@ -225,6 +241,20 @@ impl Tab {
              hl.config({ animations = { enabled = false } })\n\
              local ok, err = pcall(function()\n",
         );
+        for (address, workspace) in &self.moves {
+            lua.push_str(&format!(
+                "go(hl.dsp.window.move({{ workspace = {}, follow = false, window = {} }}))\n",
+                lua_string(workspace),
+                window(address)
+            ));
+        }
+        if let Some((workspace, monitor)) = &self.monitor {
+            lua.push_str(&format!(
+                "go(hl.dsp.workspace.move({{ workspace = {}, monitor = {} }}))\n",
+                lua_string(workspace),
+                lua_string(monitor)
+            ));
+        }
         if let Some(tiles) = self.tiles.as_ref().filter(|t| t.windows().len() > 1) {
             for address in tiles.windows() {
                 lua.push_str(&format!("float({}, \"set\")\n", window(address)));
@@ -271,6 +301,23 @@ impl Tab {
              if not ok then error(err) end\n\
              if not back then error(why) end\n",
         );
+        if !self.animate.is_empty() || !self.refresh.is_empty() {
+            lua.push_str("hl.timer(function()\n");
+            // Pseudotiling and back gives a tiled window a passing size, and
+            // its tile again, leaving the layout as it was.
+            for address in &self.refresh {
+                let pseudo = format!(
+                    "go(hl.dsp.window.pseudo({{ window = {} }}))\n",
+                    window(address)
+                );
+                lua.push_str(&pseudo);
+                lua.push_str(&pseudo);
+            }
+            for address in &self.animate {
+                lua.push_str(&format!("go({})\n", hypr::animate_again(address)));
+            }
+            lua.push_str("end, { timeout = 500, type = \"oneshot\" })\n");
+        }
         lua
     }
 }
@@ -438,6 +485,7 @@ mod tests {
             floating: [("0xe".to_string(), rect(1, 2, 300, 200))].into(),
             fullscreen: [("0xb".to_string(), "maximized")].into(),
             focused: Some("0xb".into()),
+            ..Default::default()
         };
         let script = tab.script();
         let order = [
@@ -452,6 +500,39 @@ mod tests {
         ];
         let found: Vec<usize> = order.iter().map(|o| script.find(o).expect(o)).collect();
         assert!(found.is_sorted(), "{script}");
+        assert!(!script.contains("hl.timer("), "nothing to animate again");
+    }
+
+    #[test]
+    fn animates_windows_again_once_drawn() {
+        let tab = Tab {
+            moves: vec![("0xa".into(), "name:s1:1".into())],
+            animate: vec!["0xa".into()],
+            ..Default::default()
+        };
+        let script = tab.script();
+        let timer = script.find("hl.timer(function()").expect(&script);
+        let again = script.find(r#"prop = "no_anim", value = "false", window = "address:0xa""#);
+        assert!(again.expect(&script) > timer, "{script}");
+    }
+
+    #[test]
+    fn refreshes_new_windows_once_settled() {
+        let tab = Tab {
+            moves: vec![("0xa".into(), "name:s1:1".into())],
+            animate: vec!["0xa".into()],
+            refresh: vec!["0xa".into()],
+            ..Default::default()
+        };
+        let script = tab.script();
+        let timer = script.find("hl.timer(function()").expect(&script);
+        let pseudo = r#"go(hl.dsp.window.pseudo({ window = "address:0xa" }))"#;
+        let first = script.find(pseudo).expect(&script);
+        let again = script
+            .find(r#"prop = "no_anim", value = "false""#)
+            .expect(&script);
+        assert!(timer < first && first < again, "{script}");
+        assert_eq!(script.matches(pseudo).count(), 2, "on and off again");
     }
 
     #[test]
@@ -463,5 +544,8 @@ mod tests {
         assert!(tab.is_plain());
         tab.fullscreen.insert("0xa".into(), "fullscreen");
         assert!(!tab.is_plain());
+        tab.fullscreen.clear();
+        tab.moves.push(("0xa".into(), "name:s1:1".into()));
+        assert!(!tab.is_plain(), "it has to be moved there");
     }
 }
