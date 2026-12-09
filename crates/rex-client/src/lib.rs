@@ -21,7 +21,7 @@ pub use data::{
 pub use endpoint::{Endpoint, discover_socket, parse_socket_address};
 pub use error::{Error, InvalidEndpoint, Result};
 pub use event::{BlockEvent, Event, PerformRequest, SessionEvent};
-pub use ssh::{ssh_login, ssh_refusal};
+pub use ssh::{ssh_command, ssh_login, ssh_refusal};
 pub use types::{
     ApiError, BlockProcess, NewSession, ProcessInfo, ProgramStatusRecord, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,

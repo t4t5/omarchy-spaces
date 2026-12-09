@@ -367,6 +367,21 @@ pub fn exec_local_shell(run: &[String]) -> Result<()> {
     Err(command.exec()).context("can't start local shell")
 }
 
+/// Replaces the current process with `argv`, run in `cwd` (or here) with its
+/// stdin closed: a provider's `exec` (`meta.exec`) for a space on this
+/// computer. Its exit code becomes this process's.
+pub fn exec_here(cwd: Option<&Path>, argv: &[String]) -> Result<()> {
+    let Some((program, args)) = argv.split_first() else {
+        bail!("give a command to run, after `--`");
+    };
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    Err(command.exec()).with_context(|| format!("can't run `{program}`"))
+}
+
 /// Builds an argv that runs `command` as the foreground job of the user's
 /// interactive shell (`shell`), then leaves an interactive shell open when it
 /// exits. Arguments are passed as positional parameters so no argument is ever

@@ -21,6 +21,12 @@ use crate::protocol::Handle;
 /// General Spaces sidebar group metadata key (`space.meta["group"]`).
 pub const GROUP_META_KEY: &str = "group";
 
+/// Space metadata key holding how to run a command where a remote space lives
+/// (`space.meta["exec"]`): an argv prefix that takes `[--cwd <dir>] --
+/// <cmd...>` after it, such as `["space", "herdr", "exec", "box"]`. Absent for
+/// spaces on this computer. Spaces never reads it; scripts do.
+pub const EXEC_META_KEY: &str = "exec";
+
 fn null_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -457,6 +463,13 @@ pub fn rename_tab(tab: &str, name: &str) -> Result<()> {
 
 pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {
     let _ = run_space(&["meta", "set", "-s", space, key, value])?;
+    Ok(())
+}
+
+/// Sets `key` to a JSON value, rather than to a string as [`set_meta`] does.
+pub fn set_meta_json(space: &str, key: &str, value: &serde_json::Value) -> Result<()> {
+    let value = value.to_string();
+    let _ = run_space(&["meta", "set", "-s", space, key, &value, "--json"])?;
     Ok(())
 }
 

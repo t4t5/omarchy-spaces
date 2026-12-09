@@ -17,6 +17,26 @@ pub fn host_group(host: &str) -> String {
     space_session::group_id(PROVIDER_ID, host)
 }
 
+/// How to run a command on remote Rex host `host`, for a space's `meta.exec`.
+pub fn host_exec(host: &str) -> serde_json::Value {
+    serde_json::json!(["space", PROVIDER_ID, "exec", host])
+}
+
+/// Puts a space on remote Rex host `host`: its `rex.host`, sidebar group and
+/// `exec`.
+pub fn tag_host(space_id: &str, host: &str) {
+    let _ = set_meta(space_id, REX_HOST_META_KEY, host);
+    let _ = set_meta(space_id, GROUP_META_KEY, &host_group(host));
+    let _ = set_meta_json(space_id, EXEC_META_KEY, &host_exec(host));
+}
+
+/// Takes a space off its remote Rex host (see [`tag_host`]).
+pub fn untag_host(space_id: &str) {
+    let _ = remove_meta(space_id, REX_HOST_META_KEY);
+    let _ = remove_meta(space_id, GROUP_META_KEY);
+    let _ = remove_meta(space_id, EXEC_META_KEY);
+}
+
 pub fn rex_session(space: &SpaceInfo) -> Option<&str> {
     space.meta_str(REX_SESSION_META_KEY)
 }

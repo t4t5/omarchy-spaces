@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
@@ -200,20 +200,34 @@ pub fn shell(args: ShellArgs) -> Result<()> {
 pub fn new_space(
     session: Option<String>,
     machine: Option<&str>,
+    dir: Option<PathBuf>,
     name: Option<&str>,
     silent: bool,
+    json: bool,
 ) -> Result<()> {
     let machine = machine.filter(|m| !m.is_empty());
-    let local_dir = if machine.is_some() {
+    let dir = dir.filter(|d| !d.as_os_str().is_empty());
+    let terminal_cwd = match (machine, dir) {
+        (Some(_), explicit) => explicit,
+        (None, Some(explicit)) => Some(if explicit.is_relative() {
+            env::current_dir()
+                .map(|cwd| cwd.join(&explicit))
+                .unwrap_or(explicit)
+        } else {
+            explicit
+        }),
+        (None, None) => env::current_dir().ok(),
+    };
+    let local_space_dir = if machine.is_some() {
         None
     } else {
-        env::current_dir().ok()
+        terminal_cwd.as_deref()
     };
 
     let mut client = HcClient::connect(session.clone())?;
     let address = client
         .run_terminal(&RunOptions {
-            cwd: local_dir.clone(),
+            cwd: terminal_cwd.clone(),
             on: machine.map(String::from),
             ..RunOptions::default()
         })
@@ -223,20 +237,29 @@ pub fn new_space(
         })?;
 
     let attach_argv = restore_argv(&address, session.as_deref());
-    let created = spaces::new_space(local_dir.as_deref(), name, silent, &attach_argv)?;
+    let created = spaces::new_space(local_space_dir, name, silent, &attach_argv)?;
 
     let herdr_space_id = doc::default_herdr_space_id(&created.id);
     let space_label = name
         .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            terminal_cwd
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+        })
         .or(machine)
         .unwrap_or("");
-    let folder = local_dir
+    let folder = terminal_cwd
         .as_deref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
     spaces::tag_space(&created.id, &herdr_space_id, machine);
 
+    let created_id = created.id.clone();
+    let created_tab = created.tab.clone();
     let mut extra_labels = BTreeMap::new();
     extra_labels.insert(LABEL_SPACE.into(), created.id);
     if !space_label.is_empty() {
@@ -254,6 +277,20 @@ pub fn new_space(
         },
         extra_labels,
     );
+
+    if json {
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(
+            &mut out,
+            &serde_json::json!({
+                "version": 1,
+                "id": created_id,
+                "tab": created_tab,
+                "terminal": address,
+            }),
+        )?;
+        writeln!(out)?;
+    }
 
     Ok(())
 }
@@ -591,6 +628,31 @@ pub fn machine_rm(session: Option<String>, name: &str) -> Result<()> {
     remove_group_report(&groups_dir(), &spaces::machine_group(name));
     println!("Removed machine '{name}'");
     Ok(())
+}
+
+/// Most `hc exec` allows a command (10 minutes), so a slow `git worktree add`
+/// or build isn't cut off at its default of 60 seconds.
+const EXEC_TIMEOUT_SECS: &str = "600";
+
+/// `space herdr exec`: runs `command` on remote `hc` machine `machine` through
+/// `hc exec`, or here without one, and exits with its code.
+pub fn exec(
+    session: Option<String>,
+    machine: Option<&str>,
+    cwd: Option<&Path>,
+    command: &[String],
+) -> Result<()> {
+    let Some(machine) = machine.filter(|m| !m.is_empty()) else {
+        return space_session::exec_here(cwd, command);
+    };
+    let mut hc = hc::hc_command(session.as_deref());
+    hc.args(["exec", "--timeout", EXEC_TIMEOUT_SECS, "--on", machine]);
+    if let Some(cwd) = cwd {
+        hc.arg("--cwd").arg(cwd);
+    }
+    hc.arg("--").args(command).stdin(Stdio::null());
+    Err(std::os::unix::process::CommandExt::exec(&mut hc))
+        .with_context(|| format!("can't run `{}`", hc::hc_bin().display()))
 }
 
 pub fn machine_ls(session: Option<String>, json_output: bool) -> Result<()> {

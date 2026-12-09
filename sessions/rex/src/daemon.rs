@@ -42,7 +42,8 @@ use crate::config::{
 };
 use crate::rex::{self, LiveBlock, RexEvent, UndoCloser};
 use crate::spaces::{
-    self, GROUP_META_KEY, REX_HOST_META_KEY, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo,
+    self, EXEC_META_KEY, GROUP_META_KEY, REX_HOST_META_KEY, REX_SESSION_META_KEY, SpaceEvent,
+    SpaceInfo,
 };
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
@@ -1200,6 +1201,9 @@ impl Reconciler {
                     GROUP_META_KEY.into(),
                     serde_json::json!(spaces::host_group(host)),
                 );
+                space
+                    .meta
+                    .insert(EXEC_META_KEY.into(), spaces::host_exec(host));
             }
         }
     }
@@ -1871,12 +1875,7 @@ fn execute_action(
                 Ok(created) => {
                     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &block.session_id);
                     if let Some(ref host) = target.host {
-                        let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
-                        let _ = spaces::set_meta(
-                            &created.id,
-                            GROUP_META_KEY,
-                            &spaces::host_group(host),
-                        );
+                        spaces::tag_host(&created.id, host);
                     }
                     reconciler.note_adopted(&block.session_id, &created.id);
                     true
@@ -1938,8 +1937,7 @@ fn execute_action(
                 eprintln!("space-rex: failed to set meta on {space_id}: {err:#}");
             }
             if let Some(ref host) = target.host {
-                let _ = spaces::set_meta(&space_id, REX_HOST_META_KEY, host);
-                let _ = spaces::set_meta(&space_id, GROUP_META_KEY, &spaces::host_group(host));
+                spaces::tag_host(&space_id, host);
             }
             false
         }
@@ -2008,12 +2006,7 @@ fn execute_action(
                         let _ = spaces::set_meta(&dest_space_id, REX_SESSION_META_KEY, &new_sid);
                     }
                     if let Some(ref host) = target.host {
-                        let _ = spaces::set_meta(&dest_space_id, REX_HOST_META_KEY, host);
-                        let _ = spaces::set_meta(
-                            &dest_space_id,
-                            GROUP_META_KEY,
-                            &spaces::host_group(host),
-                        );
+                        spaces::tag_host(&dest_space_id, host);
                     }
                     reconciler.note_transferred(&block_id, &dest_space_id, &new_sid);
                     true
@@ -2053,8 +2046,7 @@ fn execute_action(
                 eprintln!("space-rex: failed to unlink {space_id}: {err:#}");
             }
             if target.host.is_some() {
-                let _ = spaces::remove_meta(&space_id, REX_HOST_META_KEY);
-                let _ = spaces::remove_meta(&space_id, GROUP_META_KEY);
+                spaces::untag_host(&space_id);
             }
             false
         }

@@ -54,7 +54,8 @@ To turn it off, take `[terminal] wrapper` out of `config.toml` and run `systemct
 ```sh
 space herdr [--session NAME] ls [--json]
 space herdr [--session NAME] attach [t7|name|machine/t7] [--close-on-hangup] [--no-reconnect]
-space herdr [--session NAME] new [MACHINE] [--name NAME] [--silent]
+space herdr [--session NAME] new [MACHINE] [--dir DIR] [--name NAME] [--silent] [--json]
+space herdr [--session NAME] exec [MACHINE] [--cwd DIR] -- <cmd...>
 space herdr [--session NAME] shell [--machine MACHINE] [-- <cmd...>]
 space herdr [--session NAME] machine add [TARGET] [--name NAME] [--via CMD] [--remote-session S] [--install] [--temp] [--check]
 space herdr [--session NAME] machine login <NAME>
