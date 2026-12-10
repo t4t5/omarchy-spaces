@@ -75,10 +75,10 @@ chmod 700 "$DEMO_RT"
 [[ -e "$REAL_HOME/.local/state/omarchy/current/theme" ]] && \
   ln -s "$REAL_HOME/.local/state/omarchy/current/theme" "$DEMO_HOME/.local/state/omarchy/current/theme"
 
-DEMO_BG="$DEMO_HOME/.local/state/omarchy/current/plain-bg.png"
 if [[ -n "$WALLPAPER" ]]; then
-  ln -s "$(readlink -f "$WALLPAPER")" "$DEMO_BG"
+  DEMO_BG=$(readlink -f "$WALLPAPER")
 else
+  DEMO_BG="$DEMO_HOME/.local/state/omarchy/current/plain-bg.png"
   BG_HEX=$(sed -n 's/^[[:space:]]*background[[:space:]]*=[[:space:]]*"\(#[^"]*\)"/\1/p' \
     "$REAL_HOME/.local/state/omarchy/current/theme/colors.toml" 2>/dev/null | head -n1)
   BG_HEX="${BG_HEX:-#1a1b26}"
@@ -223,6 +223,9 @@ $CURSOR_LUA
 
 hl.monitor({ output = "HEADLESS-1", mode = "$MODE", position = "0x0", scale = $SCALE })
 hl.monitor({ output = "WAYLAND-1", disabled = true })
+
+-- Keep windows 100% opaque so wallpapers never bleed through demo terminals.
+o.window(".*", { opacity = "1.0 override 1.0 override" })
 LUA
 
 # Write helper library that scenarios can source via `source "$DEMO_HELPERS"`.
@@ -261,7 +264,7 @@ restart_shell() {
     quickshell -p "$OMARCHY_PATH/shell" >"$LOG_DIR/qs.log" 2>&1 &
   echo $! > "$DEMO_RT/qs.pid"
   for _ in $(seq 60); do
-    omarchy-shell -q shell ping >/dev/null 2>&1 && break
+    omarchy-shell shell ping >/dev/null 2>&1 && break
     sleep 0.2
   done
   sleep 1.2
