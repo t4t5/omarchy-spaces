@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Git worktrees for a space's repository, each in a space of its own, on this
+# computer or on the remote Herdr or Rex host the space is on. Meant for
+# `[[menu.space]]` in `~/.config/omarchy-spaces/config.toml`, and works from a
+# terminal too.
+#
+# Usage:
+#   space-worktree [branch [base]]   check out a worktree in a new space (asks for the branch)
+#   space-worktree open              go to one of the repository's worktrees, opening a space for it
+#   space-worktree rm [-f|--force]   close this space and remove its worktree
+#
+# It runs git where the space is, through the space's `meta.exec` when it's on
+# another machine. Run space-git too, to nest worktree spaces under their
+# repository's. Needs git, jq and space (and omarchy-menu-input and
+# omarchy-menu-select to ask).
+set -euo pipefail
+
+die() {
+  local msg=$1
+  printf 'space-worktree: %s\n' "$msg" >&2
+  if [[ ! -t 2 ]] && command -v notify-send >/dev/null 2>&1; then
+    notify-send --app-name=Spaces "Worktree" "$msg" >/dev/null 2>&1 || true
+  fi
+  exit 1
+}
+
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+# Runs script $2 with `sh -c` in folder $1, on the space's machine, with the
+# rest as its arguments. `prefix` is the space's `meta.exec`, or null.
+there() {
+  local dir=$1 script=$2 argv
+  shift 2
+  if [[ $prefix == null ]]; then
+    (cd "$dir" && sh -c "$script" space-worktree "$@")
+  else
+    mapfile -t argv < <(jq -r '.[]' <<<"$prefix")
+    "${argv[@]}" --cwd "$dir" -- sh -c "$script" space-worktree "$@"
+  fi
+}
+
+# Fails with the last line a failed step printed, else with $1.
+fail() {
+  local msg
+  msg=$(awk 'NF { line = $0 } END { print line }' "$err_file")
+  die "${msg:-$1}"
+}
+
+# Opens a new space on worktree $1, where the space is.
+open_space() {
+  local path=$1 new_cmd created new_id
+  case "$where" in
+    local) new_cmd=(space new "$path" --json) ;;
+    herdr:*) new_cmd=(space herdr new "${where#herdr:}" --dir "$path" --json) ;;
+    rex:*) new_cmd=(space rex new "${where#rex:}" --dir "$path" --json) ;;
+    *) die "can't open a space on this space's machine" ;;
+  esac
+  created=$("${new_cmd[@]}" 2>"$err_file") || fail "couldn't open a space"
+  new_id=$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)
+  # A branch (nf-md-source_branch), as space-git nests it under the repository.
+  [[ -n $new_id ]] && space icon "$new_id" "󰘬" >/dev/null 2>&1 || true
+}
+
+# Called by `rm`, apart from the space it closes: closes space $1, then
+# removes worktree $2 from main checkout $3, by force when $4 is 1.
+if [[ ${1:-} == __finish-rm ]]; then
+  space_id=$2 top=$3 main=$4 force=$5 prefix=$6
+  err_file=$(mktemp)
+  trap 'rm -f "$err_file"' EXIT
+  space close "$space_id" >/dev/null 2>&1 || true
+  # Its terminals end as it closes: let them before their folder goes.
+  sleep 1
+  there "$main" 'if [ "$2" = 1 ]; then git worktree remove --force "$1"; else git worktree remove "$1"; fi' \
+    "$top" "$force" 2>"$err_file" >/dev/null || fail "couldn't remove the worktree"
+  exit 0
+fi
+
+action=new
+force=0
+branch=""
+base=""
+case "${1:-}" in
+  rm)
+    action=rm
+    shift
+    while (($#)); do
+      case "$1" in
+        -f | --force) force=1 ;;
+        *) die "unknown option: $1" ;;
+      esac
+      shift
+    done
+    ;;
+  open) action=open ;;
+  -h | --help)
+    sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"
+    exit 0
+    ;;
+  *)
+    branch=${1:-}
+    base=${2:-}
+    ;;
+esac
+
+space_id=${SPACE_ID:-$(space current 2>/dev/null || true)}
+[[ -n $space_id && $space_id != "home" ]] || die "run this on a space, not home"
+spaces=$(space ls --json)
+row=$(jq -c --arg id "$space_id" '.spaces[] | select(.id == $id)' <<<"$spaces")
+[[ -n $row ]] || die "there's no space $space_id"
+space_dir=${SPACE_DIR:-$(jq -r '.folder // empty' <<<"$row")}
+[[ -n $space_dir ]] || die "this space has no folder"
+prefix=$(jq -c '.meta.exec // null' <<<"$row")
+group=$(jq -r '.meta.group // ""' <<<"$row")
+# Where a new space for a worktree opens: here, or on the space's host.
+where=local
+if [[ $prefix != null ]]; then
+  where=$(jq -r '
+    if .meta["herdr.machine"] then "herdr:\(.meta["herdr.machine"])"
+    elif .meta["rex.host"] then "rex:\(.meta["rex.host"])"
+    else "unknown" end' <<<"$row")
+fi
+
+err_file=$(mktemp)
+trap 'rm -f "$err_file"' EXIT
+
+if [[ $action == rm ]]; then
+  # Everything that would stop the removal, before the space closes.
+  check='set -eu
+top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "Not a git repository: $PWD" >&2; exit 1; }
+[ "$(git rev-parse --path-format=absolute --git-dir)" != "$(git rev-parse --path-format=absolute --git-common-dir)" ] ||
+  { echo "This is the repository'\''s main checkout, not a worktree" >&2; exit 1; }
+list=$(git worktree list --porcelain)
+if printf "%s\n" "$list" | awk -v t="worktree $top" '\''$0 == t { f = 1; next } /^$/ { f = 0 } f && /^locked/ { found = 1 } END { exit !found }'\''; then
+  echo "This worktree is locked" >&2; exit 1
+fi
+if [ "$1" != 1 ] && [ -n "$(git --no-optional-locks status --porcelain | head -c1)" ]; then
+  echo "It has changes: pass --force to remove it anyway" >&2; exit 1
+fi
+printf "%s\n" "$top"
+printf "%s\n" "$list" | sed -n "1s/^worktree //p"'
+  out=$(there "$space_dir" "$check" "$force" 2>"$err_file") || fail "can't remove this worktree"
+  mapfile -t lines <<<"$out"
+  # Apart from this process, which may be running in a terminal of the space
+  # it closes.
+  setsid -f "$0" __finish-rm "$space_id" "${lines[0]}" "${lines[1]}" "$force" "$prefix" \
+    </dev/null >/dev/null 2>&1
+  exit 0
+fi
+
+if [[ $action == open ]]; then
+  list=$(there "$space_dir" 'git worktree list --porcelain' 2>"$err_file") ||
+    fail "not a git repository"
+  # Each checkout as `path<TAB>branch`, the main one first.
+  checkouts=$(awk '
+    /^worktree / { path = substr($0, 10); branch = "detached"; skip = 0 }
+    /^branch / { branch = substr($0, 8); sub("^refs/heads/", "", branch) }
+    /^(bare|prunable)/ { skip = 1 }
+    /^$/ { if (path != "" && !skip) print path "\t" branch; path = "" }
+    END { if (path != "" && !skip) print path "\t" branch }' <<<"$list")
+  options=()
+  while IFS=$'\t' read -r path name; do
+    [[ -n $path ]] && options+=("$name  ${path/#$HOME/\~}")
+  done <<<"$checkouts"
+  ((${#options[@]})) || die "no worktrees here"
+  picked=$(omarchy-menu-select "Worktree" "${options[@]}" -- --width 560) || exit 0
+  for i in "${!options[@]}"; do
+    [[ ${options[$i]} == "$picked" ]] || continue
+    path=$(sed -n "$((i + 1))p" <<<"$checkouts" | cut -f1)
+    # The space already on it, in this space's group, if there is one.
+    open=$(jq -r --arg path "$path" --arg group "$group" '
+      [.spaces[] | select(.id != "home" and (.meta.group // "") == $group)
+        | select(.folder == $path or ((.folder // "") | startswith($path + "/")))][0].id // empty' <<<"$spaces")
+    if [[ -n $open ]]; then
+      exec space go "$open"
+    fi
+    open_space "$path"
+    exit 0
+  done
+  exit 0
+fi
+
+if [[ -z $branch ]]; then
+  if [[ -t 0 ]]; then
+    read -rp "New worktree branch: " branch || exit 0
+  elif command -v omarchy-menu-input >/dev/null 2>&1; then
+    branch=$(omarchy-menu-input "New worktree branch" --width 420) || exit 0
+  else
+    die "give a branch name (omarchy-menu-input not found)"
+  fi
+fi
+branch=${branch#"${branch%%[![:space:]]*}"}
+branch=${branch%"${branch##*[![:space:]]}"}
+[[ -n $branch ]] || exit 0
+
+# Checks out `$1` in a worktree beside the others, a new branch from here
+# (or from `$2`) unless it exists, and prints its folder.
+add='set -eu
+branch=$1 base=$2 root=${3:-$HOME/.worktrees}
+git rev-parse --git-dir >/dev/null 2>&1 || { echo "Not a git repository: $PWD" >&2; exit 1; }
+git check-ref-format --branch "$branch" >/dev/null 2>&1 || { echo "Not a branch name: $branch" >&2; exit 1; }
+main=$(git worktree list --porcelain | sed -n "1s/^worktree //p")
+path="$root/$(basename "$main")/$(printf "%s" "$branch" | tr / -)"
+if [ ! -d "$path" ]; then
+  mkdir -p "$(dirname "$path")"
+  if git rev-parse -q --verify "refs/heads/$branch" >/dev/null || git rev-parse -q --verify "refs/remotes/origin/$branch" >/dev/null; then
+    git worktree add "$path" "$branch" >&2
+  else
+    git worktree add -b "$branch" "$path" "${base:-HEAD}" >&2
+  fi
+fi
+printf "%s\n" "$path"'
+wt_path=$(there "$space_dir" "$add" "$branch" "$base" "${SPACE_WORKTREE_DIR:-}" 2>"$err_file") ||
+  fail "couldn't add the worktree"
+[[ -n $wt_path ]] || die "couldn't tell where the worktree is"
+open_space "$wt_path"

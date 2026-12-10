@@ -1,39 +1,151 @@
 #!/usr/bin/env bash
-# Keeps each space's git branch in its metadata, as `git`: `{ branch, dirty }`,
-# for the space-git widget to show. It looks again as soon as something changes
-# in a space's git directory (a commit, checkout, staging or fetch), and every
-# few seconds besides, for edits to files. It writes only what changed.
+# Keeps each space's git state in its metadata, as `git`: `{ branch, dirty,
+# repo, linked }`, for the space-git widget to show and for scripts and menu
+# entries (`when = "meta.git.linked"`) to read. `repo` is the repository's git
+# folder, shared by all its worktrees, and `linked` says the space is on a
+# linked worktree rather than the main checkout.
+#
+# A space on a linked worktree is nested under the space on its repository's
+# main checkout, when there is one in the same group (`meta.parent`). A parent
+# you set yourself is left alone.
+#
+# It looks again as soon as something changes in a local space's git folder
+# (a commit, checkout, staging or fetch), and every few seconds besides, for
+# edits to files. A remote space (one with `meta.exec`) is read on its machine
+# when it's new, then every 30 seconds. It writes only what changed. It needs
+# `jq`.
 set -u
 
+remote_every=30
+last_remote=0
+
+# Run in a space's folder, on its machine: the worktree's git folder, the
+# repository's, the branch, and whether there are changes. Fails outside git.
+read_git='git rev-parse --path-format=absolute --git-dir --git-common-dir 2>/dev/null || exit 1
+git symbolic-ref --short -q HEAD 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || exit 1
+# --no-optional-locks: without it, `git status` can rewrite the index and
+# wake the wait below.
+if [ -n "$(git --no-optional-locks status --porcelain 2>/dev/null | head -c1)" ]; then echo true; else echo false; fi'
+
+# What `read_git` prints for folder $1, run through the `meta.exec` prefix $2
+# (a JSON array, or null on this computer).
+git_in() {
+  local dir=$1 prefix=$2 argv
+  if [[ $prefix == null ]]; then
+    (cd "$dir" 2>/dev/null && sh -c "$read_git")
+  else
+    mapfile -t argv < <(jq -r '.[]' <<<"$prefix")
+    timeout 20 "${argv[@]}" --cwd "$dir" -- sh -c "$read_git" 2>/dev/null
+  fi
+}
+
 while true; do
-  rows=$(space ls --json | jq -c '.spaces[] | select(.folder) | [.id, .folder, (.meta.git // null)]')
+  now=$(date +%s)
+  remote_due=false
+  if ((now - last_remote >= remote_every)); then
+    remote_due=true
+    last_remote=$now
+  fi
+
+  rows=$(space ls --json | jq -c '.spaces[] | select(.id != "home")
+    | { id, folder: (.folder // ""), exec: (.meta.exec // null), group: (.meta.group // ""),
+        parent: (.meta.parent // ""), git: (.meta.git // null) }')
+
+  # Each space's git state, without `nested_under`, by id, and the local git
+  # folders to wait on.
+  declare -A state=()
+  watch=()
   while IFS= read -r row; do
-    [ -n "$row" ] || continue
-    id=$(jq -r '.[0]' <<<"$row")
-    dir=$(jq -r '.[1]' <<<"$row")
-    old=$(jq -c '.[2]' <<<"$row")
-    new=null
-    if branch=$(git -C "$dir" symbolic-ref --short -q HEAD 2>/dev/null || git -C "$dir" rev-parse --short HEAD 2>/dev/null); then
-      dirty=false
-      # --no-optional-locks: without it, `git status` can rewrite the index
-      # and wake the wait below.
-      [ -n "$(git --no-optional-locks -C "$dir" status --porcelain 2>/dev/null | head -c1)" ] && dirty=true
-      new=$(jq -cn --arg branch "$branch" --argjson dirty "$dirty" '{branch: $branch, dirty: $dirty}')
+    [[ -n $row ]] || continue
+    id=$(jq -r '.id' <<<"$row")
+    dir=$(jq -r '.folder' <<<"$row")
+    prefix=$(jq -c '.exec' <<<"$row")
+    old=$(jq -c '.git' <<<"$row")
+    # No folder, or a remote machine's space that doesn't say how to reach
+    # it (from before its provider set `meta.exec`): nothing to read here.
+    if [[ -z $dir || ($prefix == null && $(jq -r '.group' <<<"$row") != "") ]]; then
+      state[$id]=null
+      continue
     fi
-    [ "$new" = "$old" ] && continue
-    if [ "$new" = null ]; then
+    # A remote space keeps what it had between its turns.
+    if [[ $prefix != null && $remote_due == false && $old != null ]]; then
+      state[$id]=$(jq -c 'del(.nested_under)' <<<"$old")
+      continue
+    fi
+    if ! out=$(git_in "$dir" "$prefix"); then
+      # Unreachable, or not in git: a remote space keeps what it had.
+      if [[ $prefix != null && $old != null ]]; then
+        state[$id]=$(jq -c 'del(.nested_under)' <<<"$old")
+      else
+        state[$id]=null
+      fi
+      continue
+    fi
+    mapfile -t lines <<<"$out"
+    git_dir=${lines[0]:-} repo=${lines[1]:-} branch=${lines[2]:-} dirty=${lines[3]:-false}
+    state[$id]=$(jq -cn --arg branch "$branch" --argjson dirty "$dirty" --arg repo "$repo" \
+      --argjson linked "$([[ $git_dir != "$repo" ]] && echo true || echo false)" \
+      '{ branch: $branch, dirty: $dirty, repo: $repo, linked: $linked }')
+    [[ $prefix == null ]] && watch+=("$git_dir" "$repo")
+  done <<<"$rows"
+
+  # The first space on each repository's main checkout, by group and repo.
+  declare -A main=()
+  while IFS= read -r row; do
+    [[ -n $row ]] || continue
+    id=$(jq -r '.id' <<<"$row")
+    [[ ${state[$id]:-null} == null ]] && continue
+    key=$(jq -r --argjson git "${state[$id]}" '"\(.group)|\($git.repo)"' <<<"$row")
+    if [[ $(jq -r '.linked' <<<"${state[$id]}") == false && -z ${main[$key]:-} ]]; then
+      main[$key]=$id
+    fi
+  done <<<"$rows"
+
+  while IFS= read -r row; do
+    [[ -n $row ]] || continue
+    id=$(jq -r '.id' <<<"$row")
+    git=${state[$id]:-null}
+    old=$(jq -c '.git' <<<"$row")
+    parent=$(jq -r '.parent' <<<"$row")
+    mine=$(jq -r '.git.nested_under // ""' <<<"$row")
+
+    # The space it belongs under: its repository's main checkout's.
+    want=""
+    if [[ $git != null && $(jq -r '.linked' <<<"$git") == true ]]; then
+      key=$(jq -r --argjson git "$git" '"\(.group)|\($git.repo)"' <<<"$row")
+      want=${main[$key]:-}
+      [[ $want == "$id" ]] && want=""
+    fi
+
+    # Only a parent this script set, or none, is this script's to change.
+    if [[ -z $parent || $parent == "$mine" ]]; then
+      if [[ -n $want && $want != "$parent" ]]; then
+        space meta set -s "$id" parent "$want" >/dev/null
+      elif [[ -z $want && -n $parent ]]; then
+        space meta rm -s "$id" parent >/dev/null
+      fi
+      nested=$want
+    else
+      nested=""
+    fi
+
+    new=$git
+    if [[ $git != null && -n $nested ]]; then
+      new=$(jq -c --arg nested "$nested" '. + { nested_under: $nested }' <<<"$git")
+    fi
+    [[ $new == "$old" ]] && continue
+    if [[ $new == null ]]; then
       space meta rm -s "$id" git >/dev/null
     else
       space meta set -s "$id" git "$new" --json >/dev/null
     fi
   done <<<"$rows"
+  unset state main
 
-  # Wait for a change in any space's git directory, or 5 seconds. Should
+  # Wait for a change in any local space's git folder, or 5 seconds. Should
   # inotifywait fail (it exits 2 for the timeout), sleep instead, rather than
   # spin.
-  mapfile -t dirs < <(jq -r '.[1]' <<<"$rows" | while IFS= read -r dir; do
-    [ -n "$dir" ] && git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null
-  done | sort -u)
+  mapfile -t dirs < <(printf '%s\n' "${watch[@]}" | sort -u | grep -v '^$')
   if ((${#dirs[@]})); then
     inotifywait -qq -t 5 -e close_write,moved_to,create,delete "${dirs[@]}" ||
       { [ $? -eq 2 ] || sleep 5; }

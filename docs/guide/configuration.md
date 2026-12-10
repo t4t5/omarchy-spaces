@@ -98,6 +98,8 @@ Picking an entry closes the menu and runs its command with `sh -c`, on its own, 
 
 The command runs in `SPACE_DIR`, or in `$HOME` for a remote space or a folder that's gone.
 
+[`examples/space-worktree`](../../examples/space-worktree) uses them for git worktrees, on spaces here and on remote hosts.
+
 ## Terminal
 
 Spaces opens the terminal you chose in Omarchy (`omarchy default terminal`).
