@@ -127,3 +127,13 @@ reload:
 # Go between spaces quickly, here, and check that the sidebar and bars keep up
 stress rounds="20":
     python3 scripts/stress.py {{rounds}}
+
+# Preview README as GitHub renders it (dark by default; `just readme-preview light`)
+readme-preview theme="dark":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.readme-preview.html
+    # Export next to the README so relative image paths keep working.
+    uvx grip --export --quiet --user "$(gh api user --jq .login)" --pass "$(gh auth token)" README.md "$out"
+    sed -i 's|<html lang="en">|<html lang="en" data-color-mode="{{theme}}" data-{{theme}}-theme="{{theme}}">|' "$out"
+    xdg-open "$out"
