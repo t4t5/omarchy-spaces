@@ -1,6 +1,6 @@
 # Omarchy Spaces
 
-https://github.com/user-attachments/assets/a5224997-2818-4034-8d8d-f8fe7e01aecd
+https://github.com/user-attachments/assets/6ef726cf-e43f-447a-a307-3944adb40aa4
 
 Inspired by multiplexer apps like Rex and Herdr, but for your whole desktop:
 
