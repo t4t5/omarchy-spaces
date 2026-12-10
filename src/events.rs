@@ -518,6 +518,9 @@ fn space_changed_fields(prev: &Space, next: &Space) -> Vec<&'static str> {
     if prev.meta != next.meta {
         changed.push("meta");
     }
+    if prev.parent != next.parent {
+        changed.push("parent");
+    }
     if prev.folder != next.folder {
         changed.push("folder");
     }
@@ -702,6 +705,7 @@ mod tests {
             named: false,
             icon: None,
             meta: BTreeMap::new(),
+            parent: None,
             folder: Some(Folder::here("/p/app")),
             active,
             windows: Some(vec![Window {
@@ -818,6 +822,19 @@ mod tests {
         assert_eq!(snapshot["restoring"], true);
         let line = serde_json::to_value(Payload::RestoreFinished).unwrap();
         assert_eq!(line, serde_json::json!({"type": "restore.finished"}));
+    }
+
+    #[test]
+    fn emits_parent_changed_when_a_spaces_nesting_does() {
+        let before = state("s1", "s1:1", vec![space("s1", "app", true)]);
+        let mut s1 = space("s1", "app", true);
+        s1.parent = Some("s2".into());
+        let events = diff(&before, &state("s1", "s1:1", vec![s1]));
+        let Payload::SpaceChanged { changed, space } = &events[0] else {
+            panic!("expected space.changed");
+        };
+        assert_eq!(changed, &["parent"]);
+        assert_eq!(space.parent.as_deref(), Some("s2"));
     }
 
     #[test]

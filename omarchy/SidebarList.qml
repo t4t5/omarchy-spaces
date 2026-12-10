@@ -384,6 +384,20 @@ Item {
           readonly property bool isEmpty: kind === "empty"
           readonly property bool isSpace: kind === "space"
           readonly property var row: isSpace ? modelData.row : null
+          // Nested under the space above (Spaces nests one level).
+          readonly property bool nested: isSpace && Number(modelData.depth) > 0
+          readonly property bool bareNestedIcon: nested && !!icon && !imageIcon
+          // Collapsed, every space centres its badge on the rail. Expanded, a
+          // nested one lines its badge up with its parent's name, its own
+          // name just after it.
+          readonly property real collapsedBadgeX: (root.slot - root.badgeSize) / 2
+          readonly property real expandedBadgeW: bareNestedIcon ? Math.round(root.badgeSize * 0.58) : root.badgeSize
+          readonly property real expandedBadgeX: nested ? root.textX : collapsedBadgeX
+          readonly property real badgeX: collapsedBadgeX + (expandedBadgeX - collapsedBadgeX) * root.expansion
+          readonly property real badgeW: root.badgeSize + (expandedBadgeW - root.badgeSize) * root.expansion
+          readonly property real labelLeft: nested
+            ? root.textX + (expandedBadgeX + expandedBadgeW + Style.spacing.xs - root.textX) * root.expansion
+            : root.textX
           readonly property int groupTopGap: isGroup && !modelData.first ? Style.spacing.xs : 0
 
           readonly property bool selected: isSpace && !!row && row.id === root.sidebar.selectedSpaceId
@@ -661,15 +675,18 @@ Item {
 
             // Its badge: two letters on a tint of its colour, or the icon you
             // picked for it, a glyph in its colour or an emoji; a house for
-            // home, which is no folder's.
+            // home, which is no folder's. A nested space's glyph or emoji
+            // drops its tint as the sidebar expands, to sit beside its name.
             Rectangle {
               id: badge
-              x: (root.slot - width) / 2
+              x: entryItem.badgeX
               anchors.verticalCenter: parent.verticalCenter
-              width: root.badgeSize
+              width: entryItem.badgeW
               height: root.badgeSize
               radius: root.sidebar.badgeRadius
-              color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b, entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
+              color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b,
+                (entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
+                * (entryItem.bareNestedIcon ? (1 - root.expansion) : 1))
               opacity: !!entryItem.row && entryItem.row.active ? 1 : 1 - 0.45 * (1 - root.expansion)
 
               // The space you're in, on the rail: bordered in the theme's
@@ -706,8 +723,9 @@ Item {
                 anchors.fill: parent
                 // A house (nf-md-home_outline).
                 text: entryItem.home ? "\u{f06a1}" : (!entryItem.imageIcon && entryItem.icon) || Spaces.monogram(entryItem.row ? entryItem.row.label : "")
-                color: entryItem.hue
-                opacity: entryItem.home ? 0.8 : 1
+                color: entryItem.bareNestedIcon && root.expansion > 0.5 ? root.foreground : entryItem.hue
+                opacity: entryItem.home ? 0.8
+                  : (entryItem.bareNestedIcon && root.expansion > 0.5 ? (!!entryItem.row && entryItem.row.active ? 0.85 : 0.55) : 1)
                 font.family: root.fontFamily
                 font.pixelSize: entryItem.home ? Style.font.icon
                   : letters ? Math.round(root.badgeSize * 0.42)
@@ -730,7 +748,7 @@ Item {
             // Its name, centred, or above its widgets when any of them shows.
             Item {
               anchors.fill: parent
-              anchors.leftMargin: root.textX
+              anchors.leftMargin: entryItem.labelLeft
               anchors.rightMargin: Style.spacing.rowPaddingX
               opacity: root.textShown
 
@@ -876,7 +894,9 @@ Item {
                 }
                 if (!entryItem.dragged) return
                 root.dragDy = dy
-                root.dragTo = Spaces.dropIndexInBounds(entryItem.index, dy, root.pitch, root.dragMin, root.dragMax)
+                var items = root.sidebar.shownItems
+                root.dragTo = Spaces.snapDrop(items, entryItem.index,
+                  Spaces.dropIndexInBounds(entryItem.index, dy, root.pitch, root.dragMin, root.dragMax))
               }
               onReleased: {
                 if (!entryItem.dragged) return

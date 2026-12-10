@@ -48,6 +48,9 @@ pub(crate) struct Space {
     pub icon: Option<String>,
     /// Opaque external metadata attached to the space.
     pub meta: BTreeMap<String, serde_json::Value>,
+    /// The space it's nested under, right above it (`meta.parent`, when that
+    /// counts). `null` at the top.
+    pub parent: Option<String>,
     /// The checkout (or folder) its terminal is in. `null` for `home`, and
     /// for a space that never had a terminal.
     #[serde(flatten, serialize_with = "folder::or_null")]
@@ -146,6 +149,7 @@ fn space(row: &Row, hyprland: Option<(&Snapshot, &Live)>) -> Space {
         named: row.named,
         icon: row.icon.clone(),
         meta: row.meta.clone(),
+        parent: row.parent.clone(),
         folder: row.folder.clone(),
         active: row.active,
         windows: hyprland.map(|(snapshot, live)| windows_of(row, snapshot, live)),
