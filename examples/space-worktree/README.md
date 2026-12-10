@@ -33,4 +33,4 @@ command = "space-worktree rm"
 
 Right-click a space whose folder is in a git repository, here or on a remote host, and pick **New worktree…**. From a space's terminal, `space-worktree feat/login` and `space-worktree rm` do the same.
 
-A space opened for a worktree goes under the repository's within a few seconds, once space-git reads it.
+A space opened for a worktree goes under the repository's at once: space-worktree sets its `parent`, and space-git keeps it there, as it's where space-git would put it.

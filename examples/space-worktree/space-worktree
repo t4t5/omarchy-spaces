@@ -46,7 +46,8 @@ fail() {
 }
 
 # Goes to the space already on worktree $1 (in this space's group), or opens a
-# new space on it. Sets the branch icon when $2 is 1 (a linked worktree).
+# new space on it. When $2 is 1 (a linked worktree), puts the new space under
+# the repository's and gives it the branch icon.
 go_or_open() {
   local path=$1 linked=${2:-1} open new_cmd created new_id
   open=$(jq -r --arg path "$path" --arg group "$group" '
@@ -63,8 +64,12 @@ go_or_open() {
   esac
   created=$("${new_cmd[@]}" 2>"$err_file") || fail "couldn't open a space"
   new_id=$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)
-  # A branch (nf-md-source_branch), as space-git nests it under the repository.
   if [[ $linked == 1 && -n $new_id ]]; then
+    # Under the repository's space at once, rather than last until space-git
+    # comes round to it. space-git keeps it there, as it's where it would
+    # put it.
+    space meta set -s "$new_id" parent "$repo_space" >/dev/null 2>&1 || true
+    # A branch (nf-md-source_branch).
     space icon "$new_id" "󰘬" >/dev/null 2>&1 || true
   fi
 }
@@ -119,6 +124,8 @@ space_dir=${SPACE_DIR:-$(jq -r '.folder // empty' <<<"$row")}
 [[ -n $space_dir ]] || die "this space has no folder"
 prefix=$(jq -c '.meta.exec // null' <<<"$row")
 group=$(jq -r '.meta.group // ""' <<<"$row")
+# The repository's space: this one, or, on a worktree, the one it's under.
+repo_space=$(jq -r 'if .meta.git.linked == true then (.parent // .id) else .id end' <<<"$row")
 # Where a new space for a worktree opens: here, or on the space's host.
 where=local
 if [[ $prefix != null ]]; then

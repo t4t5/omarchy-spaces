@@ -146,8 +146,9 @@ while true; do
       [[ $want == "$id" ]] && want=""
     fi
 
-    # Only a parent this script set, or none, is this script's to change.
-    if [[ -z $parent || $parent == "$mine" ]]; then
+    # Only a parent this script set, or none, is this script's to change, and
+    # one it would set itself, such as space-worktree's, becomes its own.
+    if [[ -z $parent || $parent == "$mine" || $parent == "$want" ]]; then
       if [[ -n $want && $want != "$parent" ]]; then
         space meta set -s "$id" parent "$want" >/dev/null
       elif [[ -z $want && -n $parent ]]; then
