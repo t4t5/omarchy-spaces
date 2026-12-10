@@ -5784,7 +5784,7 @@ fn external_status_drives_ls_watch_events_and_clears_on_exit() {
     wait_space_status(Value::Null);
     env.ok(&["status", "clear", "-s", "s1"]);
 
-    // 4. PID-targeted status (Kitty watcher fast-path): needs no Hyprland env,
+    // 4. PID-targeted status: needs no Hyprland env,
     //    matches the window by shell PID, and auto-clears when the process exits.
     env.set_active("1");
     env.event("workspacev2>>1,1");
@@ -5864,104 +5864,6 @@ fn external_status_drives_ls_watch_events_and_clears_on_exit() {
         env.fails(&["status", "set", "working", "-w", "../bad"])
             .contains("window address")
     );
-
-    drop(stream);
-    drop(watch);
-}
-
-#[test]
-fn kitty_socket_osc_7501_drives_ls_watch_and_events() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    let env = Env::new();
-    let app = env.dir("app");
-    let w1 = env.add_terminal("s1:1", &app);
-    env.set_active("1");
-
-    // In tests/cli.rs, `w1`'s fake pid is `1000 + address_num`.
-    let kitty_pid = 1000 + u32::from_str_radix(w1.trim_start_matches("0x"), 16).unwrap();
-    let run_dir = env.root.path().join("run");
-    fs::create_dir_all(&run_dir).unwrap();
-    let sock_path = run_dir.join(format!("omarchy-kitty-{kitty_pid}"));
-    let listener = UnixListener::bind(&sock_path).unwrap();
-
-    // Shared mutable program_status payload returned by the fake Kitty socket.
-    let status_records: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!([
-        { "state": "working", "app": "pi" }
-    ])));
-    let records_bg = status_records.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf);
-            let recs = records_bg.lock().unwrap().clone();
-            // Simulate a Kitty window with two panes (one idle, one running pi)
-            // to verify single-window Kitty pane aggregation too.
-            let ls = json!([{
-                "tabs": [{
-                    "windows": [
-                        { "id": 1, "pid": kitty_pid, "program_status": [] },
-                        { "id": 2, "pid": kitty_pid + 99, "program_status": recs }
-                    ]
-                }]
-            }]);
-            let outer = json!({ "ok": true, "data": ls.to_string() });
-            let frame = format!("\x1bP@kitty-cmd{outer}\x1b\\");
-            let _ = stream.write_all(frame.as_bytes());
-        }
-    });
-
-    // `space ls --json` reads Kitty's OSC 7501 status directly with zero config.
-    let ls: Value = serde_json::from_str(&env.ok(&["ls", "--json"])).unwrap();
-    let s1 = ls["spaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "s1")
-        .unwrap();
-    assert_eq!(s1["status"], "working");
-    assert_eq!(terminals(s1)[0]["terminal"]["status"], "working");
-
-    // `space watch` + `space events` track working -> blocked -> done -> focus clears done.
-    let watch = Watch::start(&env);
-    let stream = Watch::run(env.command(&["events"]));
-    let snap = stream.next_state(Duration::from_secs(3));
-    assert_eq!(snap["type"], "snapshot");
-    let s1 = snap["spaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "s1")
-        .unwrap();
-    assert_eq!(s1["status"], "working");
-
-    let wait_status = |want: Value| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            let ev = stream.next_state(left);
-            if ev["type"] == "status.changed" && ev["address"] == w1 && ev["status"] == want {
-                return ev;
-            }
-        }
-        panic!("never saw status.changed to {want} for {w1}");
-    };
-
-    *status_records.lock().unwrap() = json!([
-        { "state": "blocked", "kind": "permission", "app": "pi" }
-    ]);
-    wait_status(json!("waiting"));
-
-    *status_records.lock().unwrap() = json!([{ "state": "done", "app": "pi" }]);
-    let ev = wait_status(json!("done"));
-    assert_eq!(ev["previous"], "waiting");
-
-    // Focusing the window clears `done`.
-    env.event(&format!("activewindowv2>>{}", w1.trim_start_matches("0x")));
-    wait_status(Value::Null);
 
     drop(stream);
     drop(watch);

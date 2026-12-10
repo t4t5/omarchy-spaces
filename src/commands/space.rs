@@ -224,7 +224,7 @@ pub fn current(json: bool) -> Result<()> {
 /// leaving the pointer where it is when `no_warp`.
 pub fn go(target: String, no_warp: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
-    let rows = live::load_spaces(&hypr)?;
+    let (rows, _) = live::load_rows(Some(&hypr))?;
     let id = live::resolve(&rows, &target)?;
     switch_with(&hypr, &id, no_warp)
 }
@@ -234,7 +234,7 @@ pub fn go(target: String, no_warp: bool) -> Result<()> {
 /// place does nothing until there's a space there.
 pub fn go_nth(n: usize, no_warp: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
-    let rows = live::load_spaces(&hypr)?;
+    let (rows, _) = live::load_rows(Some(&hypr))?;
     match rows.get(n) {
         Some(row) => switch_with(&hypr, &row.id, no_warp),
         None => Ok(()),
@@ -247,7 +247,7 @@ pub fn go_nth(n: usize, no_warp: bool) -> Result<()> {
 pub fn step(forward: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let _turn = take_turn()?;
-    let rows = live::load_spaces(&hypr)?;
+    let (rows, _) = live::load_rows(Some(&hypr))?;
     match neighbour(&rows, forward) {
         Some(id) => switch(&hypr, &id),
         None => Ok(()),

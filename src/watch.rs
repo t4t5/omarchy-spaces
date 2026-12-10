@@ -42,7 +42,7 @@ use crate::restore;
 use crate::session;
 use crate::spaces::Store;
 use crate::state::{self, Last};
-use crate::{events, kitty, sound, status, terminal, view};
+use crate::{events, sound, status, terminal, view};
 
 /// How often the active space's terminals' shells are read.
 const FAST: Duration = Duration::from_millis(200);
@@ -86,7 +86,6 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut shells: HashMap<String, (terminal::Place, Option<terminal::Shell>)> = HashMap::new();
     let mut reports_by_window: HashMap<String, Option<space_session::WindowReport>> =
         HashMap::new();
-    let mut kitty = kitty::Reader::default();
     let mut last = Last::load(&state_dir)?;
     // Saving the session is a convenience; the watch goes on without it.
     let mut saver = session::Saver::new(&state_dir, &hypr.instance)
@@ -120,8 +119,6 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut slow_at = Instant::now();
     // When to read again after a switch shown before its burst settled.
     let mut again_at: Option<Instant> = None;
-    // Whether this round shows a switch, as soon as it can.
-    let mut switched = false;
     let mut printed = String::new();
     let mut out = std::io::stdout().lock();
     // What `space events` reads. A convenience too: the watch goes on
@@ -189,28 +186,6 @@ pub fn watch(sounds: bool) -> Result<()> {
         }
         read_all = false;
 
-        // OSC 7501 status from Kitty's remote-control sockets (Omarchy sets
-        // `listen_on unix:${XDG_RUNTIME_DIR}/omarchy-kitty-{kitty_pid}`). A
-        // switch shows with what they last said, and they're asked again
-        // once its burst has settled.
-        let live_pids: HashSet<u32> = snapshot.space_windows.iter().map(|w| w.place.pid).collect();
-        kitty.retain(&live_pids);
-        if !switched {
-            let due: Vec<u32> = snapshot
-                .space_windows
-                .iter()
-                .filter(|window| {
-                    let pid = window.place.pid;
-                    refresh_all
-                        || snapshot.active() == Some(window.space.as_str())
-                        || kitty.has_status(pid)
-                        || !kitty.is_known(pid)
-                })
-                .map(|window| window.place.pid)
-                .collect();
-            kitty.refresh(due);
-        }
-
         // Visits change from other `space` commands.
         let visited = stamp(&state_dir.join("last"));
         if visited != last_seen {
@@ -229,7 +204,6 @@ pub fn watch(sounds: bool) -> Result<()> {
             |window| shells.get(&window.address)?.1.clone(),
             |window| reports_by_window.get(&window.address)?.clone(),
         );
-        live.apply_kitty(&snapshot, &kitty);
         let reports = status::read_reports(&status_dir, true);
         live.apply_reports(&snapshot, &reports, true);
         turns.follow(live.agents_mut());
@@ -388,8 +362,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             refresh(&hypr, &mut snapshot);
         }
         // Of a switch, only where you are now is read, to show it at once.
-        switched = changed == Change::Place;
-        if switched {
+        if changed == Change::Place {
             again_at = Some(now + SETTLE);
         } else if again || changed != Change::Nothing {
             read_all = true;

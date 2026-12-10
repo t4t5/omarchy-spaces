@@ -12,7 +12,6 @@ use crate::browser;
 use crate::context;
 use crate::folder::Folder;
 use crate::hypr::{self, Hypr};
-use crate::kitty;
 use crate::layout::Rect;
 use crate::monitors::Blocks;
 use crate::name::{self, HOME, Location};
@@ -121,28 +120,6 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// Applies OSC 7501 statuses read directly from Kitty's remote-control
-    /// sockets (`$XDG_RUNTIME_DIR/omarchy-kitty-<pid>`), overriding built-in
-    /// adapters when Kitty reports an active status for a window.
-    pub fn apply_kitty(&mut self, snapshot: &Snapshot, kitty: &kitty::Reader) {
-        let places: HashMap<&str, (u32, usize)> = snapshot
-            .space_windows
-            .iter()
-            .map(|w| (w.address.as_str(), (w.place.pid, w.place.of)))
-            .collect();
-        for list in self.terminals.values_mut() {
-            for t in list {
-                let Some(&(kitty_pid, of)) = places.get(t.address.as_str()) else {
-                    continue;
-                };
-                if let Some(word) = kitty.word_for(kitty_pid, t.shell.pid, of) {
-                    t.shell.agent =
-                        Some(terminal::Agent::new(&format!("kitty:{}", t.address), word));
-                }
-            }
-        }
-    }
-
     /// Applies external status reports (`$XDG_RUNTIME_DIR/omarchy-spaces/status/`)
     /// on top of whatever the built-in adapters noted. When `prune` is set,
     /// reports for closed windows or spaces are removed from disk.
@@ -163,7 +140,7 @@ impl Live {
         let live_spaces = self.spaces();
 
         // Map shell PIDs and single-window client PIDs to their window address
-        // so PID-targeted reports (like Kitty's `window.child.pid`) resolve cleanly.
+        // so PID-targeted reports resolve cleanly.
         let mut by_shell_pid: HashMap<u32, String> = HashMap::new();
         for list in self.terminals.values() {
             for t in list {
@@ -528,24 +505,12 @@ pub(crate) fn live_from_with_reports(
 pub(crate) type Seen = (Snapshot, Live);
 
 pub(crate) fn inspect(hypr: &Hypr) -> Result<Seen> {
-    read(hypr, true)
-}
-
-/// What Hyprland says, with the terminals' shells and, with `statuses`, what
-/// their agents are doing, which takes asking every Kitty.
-fn read(hypr: &Hypr, statuses: bool) -> Result<Seen> {
     let snapshot = snapshot(hypr)?;
     let mut live = live_from_with_reports(
         &snapshot,
         |window| terminal::shell(window.place, None),
         |window| terminal::window_report(window.place),
     );
-    if !statuses {
-        return Ok((snapshot, live));
-    }
-    let mut kitty = kitty::Reader::default();
-    kitty.refresh(snapshot.space_windows.iter().map(|w| w.place.pid));
-    live.apply_kitty(&snapshot, &kitty);
     live.apply_reports(
         &snapshot,
         &status::read_reports(&paths::status_dir(), false),
@@ -985,30 +950,15 @@ pub(crate) fn load_rows(hypr: Option<&Hypr>) -> Result<(Vec<Row>, Option<Seen>)>
     Ok((rows, live))
 }
 
-/// `load_rows` without what agents are doing, for a command that needs only
-/// the spaces, their order and names: it doesn't wait to ask every Kitty, as
-/// going to a space by a key shouldn't.
-pub(crate) fn load_spaces(hypr: &Hypr) -> Result<Vec<Row>> {
-    let (_, rows, _) = lock_rows_reading(Some(hypr), false)?;
-    Ok(rows)
-}
-
 /// `load_rows`, with the store it read still locked, to change it further.
 /// The windows and their terminals are read before it's locked, so a slow one
 /// holds up only this command.
 pub(crate) fn lock_rows(hypr: Option<&Hypr>) -> Result<(Store, Vec<Row>, Option<Seen>)> {
-    lock_rows_reading(hypr, true)
-}
-
-fn lock_rows_reading(
-    hypr: Option<&Hypr>,
-    statuses: bool,
-) -> Result<(Store, Vec<Row>, Option<Seen>)> {
     let state_dir = paths::state_dir();
     let mut known = Store::load(&state_dir)?.spaces;
     loop {
         let live = match hypr {
-            Some(hypr) => Some(read(hypr, statuses)?),
+            Some(hypr) => Some(inspect(hypr)?),
             None => None,
         };
         let mut store = Store::lock(&state_dir)?;

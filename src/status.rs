@@ -1,7 +1,7 @@
 //! What the agent or program in a terminal is doing, as the bar and the sidebar
 //! show it: from built-in adapters (`agent/`), or from external status reports
 //! written under `$XDG_RUNTIME_DIR/omarchy-spaces/status/` (`space status`,
-//! Kitty's OSC 7501 watcher, or any script).
+//! `space shell`'s OSC 7501 reader, or any script).
 
 use std::collections::HashMap;
 use std::fs;

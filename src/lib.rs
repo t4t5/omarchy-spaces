@@ -12,7 +12,6 @@ pub mod desktop;
 pub mod events;
 pub mod folder;
 pub mod hypr;
-pub mod kitty;
 pub mod launch;
 pub mod layout;
 pub mod list;
