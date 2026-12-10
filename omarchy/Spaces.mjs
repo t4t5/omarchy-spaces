@@ -1790,6 +1790,7 @@ export function snapDrop(items, from, to) {
   if (over.parent) {
     while (top > 0 && items[top] && items[top].parent) top--
   }
+  if (top === from) return from
   if (to < from) return top
   let end = top
   while (end + 1 < items.length && items[end + 1] && items[end + 1].parent && items[end + 1].parent === items[top].row.id) end++

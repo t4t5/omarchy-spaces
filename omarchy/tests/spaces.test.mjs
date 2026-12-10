@@ -1019,6 +1019,8 @@ test("nests spaces one level, and drags them as Spaces orders them", () => {
   assert.deepEqual(groupDragBounds(items, 1), { min: 1, max: 6 })
 
   // One at the top drops past whole spaces with what's under them.
+  assert.equal(snapDrop(items, 1, 2), 1, "down onto own child c1: stays put")
+  assert.equal(snapDrop(items, 1, 3), 1, "down onto own child c2: stays put")
   assert.equal(snapDrop(items, 1, 5), 5, "down onto d1: after p2's")
   assert.equal(snapDrop(items, 1, 4), 5, "down onto p2: after p2's too")
   assert.equal(snapDrop(items, 6, 3), 1, "up onto c2: before p1")
