@@ -5,14 +5,13 @@
 # terminal too.
 #
 # Usage:
-#   space-worktree [branch [base]]   check out a worktree in a new space (asks for the branch)
-#   space-worktree open              go to one of the repository's worktrees, opening a space for it
+#   space-worktree [branch [base]]   go to branch's worktree, checking it out in a new space
+#                                    if it isn't out yet (asks for the branch)
 #   space-worktree rm [-f|--force]   close this space and remove its worktree
 #
 # It runs git where the space is, through the space's `meta.exec` when it's on
 # another machine. Run space-git too, to nest worktree spaces under their
-# repository's. Needs git, jq and space (and omarchy-menu-input and
-# omarchy-menu-select to ask).
+# repository's. Needs git, jq and space (and omarchy-menu-input to ask).
 set -euo pipefail
 
 die() {
@@ -101,7 +100,6 @@ case "${1:-}" in
       shift
     done
     ;;
-  open) action=open ;;
   -h | --help)
     sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "$0"
     exit 0
@@ -157,36 +155,6 @@ printf "%s\n" "$list" | sed -n "1s/^worktree //p"'
   exit 0
 fi
 
-if [[ $action == open ]]; then
-  command -v omarchy-menu-select >/dev/null 2>&1 || die "omarchy-menu-select not found"
-  list=$(there "$space_dir" 'git worktree list --porcelain' 2>"$err_file") ||
-    fail "not a git repository"
-  # Each checkout as `path<TAB>branch<TAB>linked`, the main one first.
-  checkouts=$(awk '
-    /^worktree / { path = substr($0, 10); branch = "detached"; skip = 0; idx++ }
-    /^branch / { branch = substr($0, 8); sub("^refs/heads/", "", branch) }
-    /^(bare|prunable)/ { skip = 1 }
-    /^$/ { if (path != "" && !skip) print path "\t" branch "\t" (idx > 1 ? 1 : 0); path = "" }
-    END { if (path != "" && !skip) print path "\t" branch "\t" (idx > 1 ? 1 : 0) }' <<<"$list")
-  options=()
-  paths=()
-  linked_flags=()
-  while IFS=$'\t' read -r path name linked; do
-    [[ -n $path ]] || continue
-    options+=("$name  ${path/#$HOME/\~}")
-    paths+=("$path")
-    linked_flags+=("$linked")
-  done <<<"$checkouts"
-  ((${#options[@]})) || die "no worktrees here"
-  picked=$(omarchy-menu-select "Worktree" "${options[@]}" -- --width 560) || exit 0
-  for i in "${!options[@]}"; do
-    [[ ${options[$i]} == "$picked" ]] || continue
-    go_or_open "${paths[$i]}" "${linked_flags[$i]}"
-    exit 0
-  done
-  exit 0
-fi
-
 if [[ -z $branch ]]; then
   if [[ -t 0 ]]; then
     read -rp "New worktree branch: " branch || exit 0
@@ -200,13 +168,21 @@ branch=${branch#"${branch%%[![:space:]]*}"}
 branch=${branch%"${branch##*[![:space:]]}"}
 [[ -n $branch ]] || exit 0
 
-# Checks out `$1` in a worktree beside the others, a new branch from here
-# (or from `$2`) unless it exists, and prints its folder.
+# Prints the folder of the worktree that has `$1` checked out, and whether
+# it's a linked one (1) or the main checkout (0). If none has, checks it out in
+# a worktree beside the others first: the branch if it exists, else a new one
+# from here (or from `$2`).
 add='set -eu
 branch=$1 base=$2 root=${3:-$HOME/.worktrees}
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "Not a git repository: $PWD" >&2; exit 1; }
 git check-ref-format --branch "$branch" >/dev/null 2>&1 || { echo "Not a branch name: $branch" >&2; exit 1; }
-main=$(git worktree list --porcelain | sed -n "1s/^worktree //p")
+list=$(git worktree list --porcelain)
+main=$(printf "%s\n" "$list" | sed -n "1s/^worktree //p")
+out=$(printf "%s\n" "$list" | awk -v want="branch refs/heads/$branch" '\''/^worktree / { path = substr($0, 10) } $0 == want { print path; exit }'\'')
+if [ -n "$out" ]; then
+  if [ "$out" = "$main" ]; then printf "%s\n0\n" "$out"; else printf "%s\n1\n" "$out"; fi
+  exit 0
+fi
 path="$root/$(basename "$main")/$(printf "%s" "$branch" | tr / -)"
 if [ ! -d "$path" ]; then
   mkdir -p "$(dirname "$path")"
@@ -216,8 +192,9 @@ if [ ! -d "$path" ]; then
     git worktree add -b "$branch" "$path" "${base:-HEAD}" >&2
   fi
 fi
-printf "%s\n" "$path"'
-wt_path=$(there "$space_dir" "$add" "$branch" "$base" "${SPACE_WORKTREE_DIR:-}" 2>"$err_file") ||
+printf "%s\n1\n" "$path"'
+out=$(there "$space_dir" "$add" "$branch" "$base" "${SPACE_WORKTREE_DIR:-}" 2>"$err_file") ||
   fail "couldn't add the worktree"
-[[ -n $wt_path ]] || die "couldn't tell where the worktree is"
-go_or_open "$wt_path" 1
+mapfile -t lines <<<"$out"
+[[ -n ${lines[0]:-} ]] || die "couldn't tell where the worktree is"
+go_or_open "${lines[0]}" "${lines[1]:-1}"
