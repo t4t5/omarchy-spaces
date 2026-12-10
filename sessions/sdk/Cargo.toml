@@ -1,6 +1,6 @@
 [package]
 name = "space-session"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Shared attached-state and TTY/runtime helpers for Omarchy Spaces session providers"
 license = "MIT"

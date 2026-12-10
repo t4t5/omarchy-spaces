@@ -13,7 +13,7 @@ resolver = "3"
 
 [package]
 name = "omarchy-spaces"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Project-based layout for Omarchy"
 license = "MIT AND Apache-2.0" # Apache-2.0 for Herdr's sounds, in the binary
