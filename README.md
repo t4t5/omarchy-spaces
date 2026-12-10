@@ -1,8 +1,6 @@
 # Omarchy Spaces
 
-<img src="assets/screenshot.png" width="627" alt="A sidebar listing your spaces, beside the tabs of the open one">
-
-<!-- TODO: replace the screenshot above with the GitHub user-attachments URL for hero-cropped.mp4 -->
+https://github.com/user-attachments/assets/a5224997-2818-4034-8d8d-f8fe7e01aecd
 
 Inspired by multiplexer apps like Rex and Herdr, but for your whole desktop:
 
