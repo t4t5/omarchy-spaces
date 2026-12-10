@@ -167,6 +167,9 @@ struct Space<'a> {
     folder: Option<&'a Path>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     meta: &'a BTreeMap<String, serde_json::Value>,
+    /// The space it's nested under, right above it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<&'a str>,
     active: bool,
     windows: Option<u32>,
     left_at: u64,
@@ -302,6 +305,7 @@ fn space<'a>(row: &'a Row, status_changed_at: &HashMap<String, u64>) -> Space<'a
         icon: row.icon.as_deref(),
         folder: row.folder.as_ref().map(|f| f.path()),
         meta: &row.meta,
+        parent: row.parent.as_deref(),
         active: row.active,
         windows: row.windows,
         left_at: row.left_at,

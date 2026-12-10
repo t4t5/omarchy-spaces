@@ -31,6 +31,8 @@ Spaces keeps the spaces in one order, which the sidebar shows, `space ls` lists,
 
 A space whose `meta` has a `group` (`space meta set group rex.hal-1`) is kept with its group's spaces: this computer's come first, then each group a session provider reports (see [Sidebar groups](../internals/session-providers.md#sidebar-groups-groupsidjson-and-metagroup)), then any other groups, by name. `space reorder` moves a space only among its group's: past them, it stops at their end. A sidebar can fold a group, but the keys still go to its spaces.
 
+A space whose `meta` has a `parent` (`space meta set parent s1`) is nested under that space: right below it, with the other spaces nested there, and indented in the sidebar. Nesting goes one level deep, so a space under a nested space sits under that one's parent instead, the way a worktree of a worktree belongs to its repository. A parent that's closed, in another group, or that leads back round to the space doesn't count, and the space stays at the top. `space reorder` moves a nested space only among the others under its parent, and a space at the top takes those nested under it along. `space ls --json` says what each space ends up under, as `parent`.
+
 To order the spaces some other way, such as by name, run `space reorder` from a script over `space ls --json`.
 
 ## Tabs
@@ -67,7 +69,7 @@ Together, `ls --json` and `go` make a window finder: [`examples/space-find-windo
 
 ## Data of your own
 
-A space can hold data for your scripts and agents: any JSON, by key. It shows in `space ls --json` and `space events`, and comes back after a restart. Spaces itself reads only `group`, which puts the space in a group, such as a remote machine's (see [Order](#order)).
+A space can hold data for your scripts and agents: any JSON, by key. It shows in `space ls --json` and `space events`, and comes back after a restart. Spaces itself reads only `group` (which puts the space in a sidebar group, such as a remote machine's) and `parent` (which nests the space directly below another space; see [Order](#order)).
 
 ```sh
 space meta get [key]          # all of a space's data, or one key's
@@ -120,7 +122,7 @@ A terminal that Spaces opens has `SPACE_ID` set to its space, for when there's n
 `space ls --json` prints `{ version, monitors, spaces }`:
 
 - `monitors` lists each monitor and the space it shows (`{ name, space }`), or `null` when Hyprland can't be reached.
-- A space has its `tabs`, each with its `id`, for commands, and its `slot`, the number it shows on its `monitor` (`null` for none). It has its `meta` too.
+- A space has its `tabs`, each with its `id`, for commands, and its `slot`, the number it shows on its `monitor` (`null` for none). It has its `meta` too, and its `parent`: the space it's nested under (see [Order](#order)), or `null`.
 - A space's `windows` are everything open in it, by tab and then address: `{ address, tab, class }`, with `tab` its tab's id (`null` on a workspace without a number). `windows` is `null` when Hyprland can't be reached. For live window titles, use `space window ls --json`.
 - A window that reports a session has `session` (`{ provider, token }`). A terminal Spaces follows has `terminal` (`{ folder, program, label, status }`): `program` is what runs in it (`null` at the prompt), `label` what its tab shows. Not every terminal app's window has one, so check for `terminal` rather than the `class`. To count a tab's windows, count the windows with its `tab`.
 - `status` is `working`, `waiting` or `null`. Only `space watch`, which follows agents, can tell that one is done, so `space events` says so but `space ls` can't.
@@ -134,7 +136,7 @@ Pass a tab's id as it is rather than reading or making one up: what it's made of
 
 - `space.created`, `space.removed`
 - `space.focused`: you went to another space
-- `space.changed`, with what did, as `changed`: its `meta`, its `status` or its `windows`, say. `windows` changes when one opens, closes or moves, or its `session` or `terminal` does, but not for an agent's `status`, which has `status.changed`
+- `space.changed`, with what did, as `changed`: its `meta`, its `parent`, its `status` or its `windows`, say. `windows` changes when one opens, closes or moves, or its `session` or `terminal` does, but not for an agent's `status`, which has `status.changed`
 - `tab.created`, `tab.removed`, `tab.changed`
 - `status.changed`: an agent in a terminal is working, waiting or done, or no longer
 - `restore.started`, `restore.finished`: `space restore` began opening a saved session, or is done, after the changes for the windows it opened

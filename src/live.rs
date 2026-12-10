@@ -576,6 +576,9 @@ pub struct Row {
     /// Whether `folder` came from a remote terminal (not a directory on this
     /// computer).
     pub folder_remote: bool,
+    /// The space it's nested under (`meta.parent`, when that counts), right
+    /// above it in the order. `None` at the top.
+    pub parent: Option<String>,
     pub active: bool,
     /// `None` when Hyprland can't be reached.
     pub windows: Option<u32>,
@@ -779,12 +782,17 @@ pub(crate) fn rows(
         .collect();
     ids.sort_by_cached_key(|id| {
         let entry = store.get(id);
-        (
-            group_rank(entry.and_then(|e| group_of(&e.meta)), groups),
-            entry.map_or(0, |e| e.order),
-            id.clone(),
-        )
+        (entry.map_or(0, |e| e.order), id.clone())
     });
+    let group_map: HashMap<&str, &str> = ids
+        .iter()
+        .filter_map(|id| Some((id.as_str(), group_of(&store.get(id)?.meta)?)))
+        .collect();
+    let parent_map: HashMap<&str, &str> = ids
+        .iter()
+        .filter_map(|id| Some((id.as_str(), parent_of(&store.get(id)?.meta)?)))
+        .collect();
+    let ordered = order_spaces(&ids, &group_map, &parent_map, groups);
 
     let row = |id: &str,
                label: String,
@@ -793,6 +801,7 @@ pub(crate) fn rows(
                meta: BTreeMap<String, serde_json::Value>,
                folder: Option<Folder>,
                folder_remote: bool,
+               parent: Option<String>,
                tabs| {
         let visit = last.get(id);
         Row {
@@ -803,6 +812,7 @@ pub(crate) fn rows(
             meta,
             folder,
             folder_remote,
+            parent,
             active: live.is_some_and(|l| l.active.as_deref() == Some(id)),
             windows: live.map(|l| l.windows.get(id).copied().unwrap_or(0)),
             workspaces: live.map(|l| {
@@ -841,9 +851,10 @@ pub(crate) fn rows(
         home_meta,
         None,
         false,
+        None,
         home_tabs,
     )];
-    for id in ids {
+    for (id, parent) in ordered {
         let terminals = live
             .and_then(|l| l.terminals.get(&id))
             .map(Vec::as_slice)
@@ -867,6 +878,7 @@ pub(crate) fn rows(
             meta,
             folder,
             folder_remote,
+            parent,
             tabs,
         ));
     }
@@ -877,12 +889,78 @@ pub(crate) fn rows(
 /// remote machine's (`groups/<id>.json`).
 pub(crate) const GROUP_META: &str = "group";
 
+/// The space `meta` key that nests a space under another space (such as a
+/// worktree under its repository space).
+pub(crate) const PARENT_META: &str = "parent";
+
 /// The group a space's `meta` puts it in, or `None` for this computer's.
 pub(crate) fn group_of(meta: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
     meta.get(GROUP_META)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|g| !g.is_empty())
+}
+
+/// The parent space id a space's `meta` names, or `None` for top-level spaces.
+pub(crate) fn parent_of(meta: &BTreeMap<String, serde_json::Value>) -> Option<&str> {
+    meta.get(PARENT_META)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != HOME)
+}
+
+/// Puts `ids`, in the order `space reorder` gave them, in the one order: each
+/// group's spaces together (see [`group_rank`]), and each space nested under
+/// another (`meta.parent`) right after it, keeping their order among
+/// themselves. Says, for each space, the space it's nested under.
+///
+/// Nesting goes one level deep: a space under a nested space sits under that
+/// one's parent instead, so a worktree of a worktree still sits under its
+/// repository. A parent that isn't there, is in another group, or leads back
+/// round to the space counts as none, and the space stays at the top.
+pub(crate) fn order_spaces(
+    ids: &[String],
+    group_of: &HashMap<&str, &str>,
+    parent_of: &HashMap<&str, &str>,
+    groups: &[GroupReport],
+) -> Vec<(String, Option<String>)> {
+    let mut grouped = ids.to_vec();
+    grouped.sort_by_cached_key(|id| group_rank(group_of.get(id.as_str()).copied(), groups));
+    let present: HashSet<&str> = grouped.iter().map(String::as_str).collect();
+
+    // The top of `id`'s chain of parents, each one here and in its group.
+    let top = |id: &str| -> Option<String> {
+        let group = group_of.get(id);
+        let mut seen = HashSet::from([id]);
+        let mut at = id;
+        while let Some(&next) = parent_of.get(at) {
+            if !present.contains(next) || group_of.get(next) != group {
+                break;
+            }
+            if !seen.insert(next) {
+                return None;
+            }
+            at = next;
+        }
+        (at != id).then(|| at.to_string())
+    };
+
+    let mut roots = Vec::new();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for id in &grouped {
+        match top(id) {
+            Some(parent) => children.entry(parent).or_default().push(id.clone()),
+            None => roots.push(id.clone()),
+        }
+    }
+    // A chain's top has no parent of its own, so every nested space's is a root.
+    let mut out = Vec::with_capacity(grouped.len());
+    for root in roots {
+        let kids = children.remove(&root).unwrap_or_default();
+        out.push((root.clone(), None));
+        out.extend(kids.into_iter().map(|kid| (kid, Some(root.clone()))));
+    }
+    out
 }
 
 /// Where a group comes among the spaces, so each group's spaces sit together
@@ -1244,6 +1322,7 @@ mod tests {
             meta: BTreeMap::new(),
             folder: None,
             folder_remote: false,
+            parent: None,
             active: false,
             windows: None,
             workspaces: None,

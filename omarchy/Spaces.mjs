@@ -64,6 +64,7 @@ export function parseState(text) {
         icon: typeof row.icon === "string" ? row.icon : "",
         folder: typeof row.folder === "string" ? row.folder : "",
         meta: plainObject(row.meta),
+        parent: typeof row.parent === "string" ? row.parent : "",
         active: row.active === true,
         windows: typeof row.windows === "number" ? row.windows : -1,
         leftAt: number(row.left_at),
@@ -1319,7 +1320,7 @@ export function publicSpace(state, id) {
 // for a widget under its name in the sidebar.
 export function publicSpaceRow(row) {
   if (!row) {
-    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", active: false, windows: -1, leftAt: 0, terminals: [] }
+    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, parent: "", status: "", active: false, windows: -1, leftAt: 0, terminals: [] }
   }
   return {
     id: String(row.id || ""),
@@ -1328,6 +1329,7 @@ export function publicSpaceRow(row) {
     icon: typeof row.icon === "string" ? row.icon : "",
     folder: typeof row.folder === "string" ? row.folder : "",
     meta: plainObject(row.meta),
+    parent: typeof row.parent === "string" ? row.parent : "",
     status: status(row.status),
     active: row.active === true,
     windows: typeof row.windows === "number" ? row.windows : -1,
@@ -1520,6 +1522,26 @@ export function moveRow(rows, from, to) {
   return out
 }
 
+// The rows with the space at `from` moved to where `to` is, taking the spaces
+// nested under it along, as `space reorder` does: the order Spaces will
+// print, so the list can show it at once.
+export function moveSpace(rows, from, to) {
+  const row = rows[from]
+  if (!row || from === to || !rows[to]) return rows.slice()
+  const block = rows.filter((r, i) => i === from || (r.parent && r.parent === row.id))
+  const target = rows[to]
+  const rest = rows.filter((r) => !block.includes(r))
+  let at = rest.indexOf(target)
+  if (at < 0) return rows.slice()
+  // Down, it goes after the target and what's nested under it; up, before.
+  if (to > from) {
+    at += 1
+    while (at < rest.length && target.parent === "" && rest[at].parent === target.id) at++
+  }
+  rest.splice(at, 0, ...block)
+  return rest
+}
+
 function normalizeAddress(raw) {
   const s = String(raw || "").trim()
   if (!s) return ""
@@ -1645,21 +1667,24 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
   const list = Array.isArray(rows) ? rows : []
   const query = String(filterText || "").trim()
   if (query) {
+    // A search's results stand on their own, unnested.
     return filterRows(list, query).map((row) => ({
       kind: "space",
       key: "space:" + row.id,
       group: spaceGroup(row),
+      parent: "",
+      depth: 0,
       row,
     }))
   }
+  // Spaces nests a space one level, right below the space it names.
+  const spaceItem = (row, group) => {
+    const parent = typeof row.parent === "string" ? row.parent : ""
+    return { kind: "space", key: "space:" + row.id, group, parent, depth: parent ? 1 : 0, row }
+  }
   const reported = Array.isArray(groups) ? groups : []
   if (!hasGroups(list, reported)) {
-    return list.map((row) => ({
-      kind: "space",
-      key: "space:" + row.id,
-      group: "",
-      row,
-    }))
+    return list.map((row) => spaceItem(row, ""))
   }
   const collapsed = new Set(Array.isArray(collapsedIds) ? collapsedIds.map(String) : [])
 
@@ -1705,7 +1730,7 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
       count: mine.length,
     })
     for (const row of isCollapsed ? [] : mine) {
-      out.push({ kind: "space", key: "space:" + row.id, group: section.id, row })
+      out.push(spaceItem(row, section.id))
     }
     if (!isCollapsed && mine.length === 0 && section.newCommand.length > 0 && section.online !== false) {
       out.push({
@@ -1733,26 +1758,43 @@ export function itemIndexOfSpace(items, spaceId) {
   return items.findIndex((item) => item && item.kind === "space" && item.row && item.row.id === spaceId)
 }
 
-// The `[min, max]` contiguous range of draggable space items in the same group
-// as `items[from]`. `home` stays pinned and cannot be dragged or passed over.
+// The `[min, max]` contiguous range a dragged space item can drop in: a
+// nested space among the others under its parent, any other among its group's
+// spaces. `home` stays pinned and cannot be dragged or passed over.
 export function groupDragBounds(items, from) {
   if (!Array.isArray(items) || from < 0 || from >= items.length) return null
   const item = items[from]
   if (!item || item.kind !== "space" || !item.row || item.row.id === "home") return null
   const group = item.group
+  const parent = item.parent || ""
+  const inScope = (other) => {
+    if (!other || other.kind !== "space" || !other.row || other.row.id === "home" || other.group !== group) return false
+    return !parent || (other.parent || "") === parent
+  }
   let min = from
-  while (min > 0) {
-    const prev = items[min - 1]
-    if (!prev || prev.kind !== "space" || prev.group !== group || prev.row.id === "home") break
-    min--
-  }
+  while (min > 0 && inScope(items[min - 1])) min--
   let max = from
-  while (max + 1 < items.length) {
-    const next = items[max + 1]
-    if (!next || next.kind !== "space" || next.group !== group) break
-    max++
-  }
+  while (max + 1 < items.length && inScope(items[max + 1])) max++
   return { min, max }
+}
+
+// Where a dragged space item lands, given the item it's over: a space at the
+// top goes past whole spaces and what's nested under them, never between a
+// space and its nested ones, as Spaces would put it there anyway.
+export function snapDrop(items, from, to) {
+  const item = Array.isArray(items) ? items[from] : null
+  const over = Array.isArray(items) ? items[to] : null
+  if (!item || !over || item.parent || from === to) return to
+  // The space at the top that `over` is, or is nested under.
+  let top = to
+  if (over.parent) {
+    while (top > 0 && items[top] && items[top].parent) top--
+  }
+  if (top === from) return from
+  if (to < from) return top
+  let end = top
+  while (end + 1 < items.length && items[end + 1] && items[end + 1].parent && items[end + 1].parent === items[top].row.id) end++
+  return end
 }
 
 // Clamps a dragged item's target index within `[min, max]`.

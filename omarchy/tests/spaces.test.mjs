@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -30,7 +30,7 @@ test("parses a line of space watch", () => {
   assert.deepEqual(state.monitors.map((m) => [m.name, m.space, m.tab, m.refresh, m.tiled]), [["eDP-1", "s1", "s1:2", 120, true], ["DP-1", "s1", "s1:11", 60, false]])
   const rows = state.spaces
   assert.equal(rows.length, 4)
-  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, active: false, windows: 4, leftAt: 1000, status: "", terminals: [] })
+  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, parent: "", active: false, windows: 4, leftAt: 1000, status: "", terminals: [] })
   assert.equal(rows[3].windows, -1, "no count without Hyprland")
   assert.equal(rows[3].named, true)
   assert.deepEqual(rowsOf([{ label: "x" }]), [], "rows without an id are dropped")
@@ -419,7 +419,7 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   assert.deepEqual(publicSpace(state, "s2"), { id: "s2", label: "s2", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] })
   assert.deepEqual(publicSpace(EMPTY, "s9"), { id: "s9", label: "s9", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before it's in spaces")
   assert.deepEqual(publicSpace(EMPTY, ""), { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before space watch")
-  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
+  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, parent: "", status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
   assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", title: "", status: "", statusChangedAt: 0 })
 
   const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, apps: [{ class: "kitty" }], active: true, pid: 99 })
@@ -998,4 +998,40 @@ test("parses custom menu entries and inserts them before Close", () => {
     menu: { space: [{ label: "" }, { label: "After blank" }] },
   }))
   assert.equal(rowActions(skipped.spaces[0], skipped.menu.space)[2].id, "custom:1")
+})
+
+test("nests spaces one level, and drags them as Spaces orders them", () => {
+  const row = (id, parent = "") => ({ id, label: id, meta: {}, parent })
+  // As `space watch` prints them: p1 with c1 and c2 under it, then p2 with d1.
+  const rows = [row("home"), row("p1"), row("c1", "p1"), row("c2", "p1"), row("p2"), row("d1", "p2"), row("p3")]
+  assert.equal(parseState(line(rows.map((r) => ({ id: r.id, parent: r.parent || undefined }))))
+    .spaces.map((r) => r.parent).join(","), ",,p1,p1,,p2,")
+
+  const items = sidebarItems(rows, [], [], "")
+  assert.deepEqual(items.map((i) => [i.row.id, i.parent, i.depth]), [
+    ["home", "", 0], ["p1", "", 0], ["c1", "p1", 1], ["c2", "p1", 1], ["p2", "", 0], ["d1", "p2", 1], ["p3", "", 0],
+  ])
+  assert.deepEqual(sidebarItems(rows, [], [], "c").map((i) => i.depth), [0, 0], "a search's results aren't nested")
+
+  // A nested space drags among its parent's others; one at the top, among all.
+  assert.deepEqual(groupDragBounds(items, 2), { min: 2, max: 3 })
+  assert.deepEqual(groupDragBounds(items, 5), { min: 5, max: 5 })
+  assert.deepEqual(groupDragBounds(items, 1), { min: 1, max: 6 })
+
+  // One at the top drops past whole spaces with what's under them.
+  assert.equal(snapDrop(items, 1, 2), 1, "down onto own child c1: stays put")
+  assert.equal(snapDrop(items, 1, 3), 1, "down onto own child c2: stays put")
+  assert.equal(snapDrop(items, 1, 5), 5, "down onto d1: after p2's")
+  assert.equal(snapDrop(items, 1, 4), 5, "down onto p2: after p2's too")
+  assert.equal(snapDrop(items, 6, 3), 1, "up onto c2: before p1")
+  assert.equal(snapDrop(items, 6, 4), 4, "up onto p2: before it")
+  assert.equal(snapDrop(items, 2, 3), 3, "a nested one isn't snapped")
+
+  // And the list shows at once what `space reorder` will make of it.
+  const ids = (list) => list.map((r) => r.id)
+  assert.deepEqual(ids(moveSpace(rows, 1, 5)), ["home", "p2", "d1", "p1", "c1", "c2", "p3"])
+  assert.deepEqual(ids(moveSpace(rows, 6, 1)), ["home", "p3", "p1", "c1", "c2", "p2", "d1"])
+  assert.deepEqual(ids(moveSpace(rows, 4, 6)), ["home", "p1", "c1", "c2", "p3", "p2", "d1"])
+  assert.deepEqual(ids(moveSpace(rows, 2, 3)), ["home", "p1", "c2", "c1", "p2", "d1", "p3"])
+  assert.deepEqual(ids(moveSpace(rows, 3, 2)), ["home", "p1", "c2", "c1", "p2", "d1", "p3"])
 })
