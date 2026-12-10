@@ -180,7 +180,7 @@ when = "meta.git"
 command = "space-worktree"
 ```
 
-<img src="assets/example-worktrees.png" width="700" alt="Spaces sidebar showing a worktree space nested under omarchy-spaces with a custom New worktree right-click menu entry">
+<img src="assets/example-worktrees.png" width="700" alt="Spaces sidebar showing a worktree space nested under owly with a custom New worktree right-click menu entry">
 
 See [Custom menu entries](docs/guide/configuration.md#custom-menu-entries) and [`examples/space-worktree`](examples/space-worktree).
 
