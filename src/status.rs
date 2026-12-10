@@ -3,7 +3,7 @@
 //! written under `$XDG_RUNTIME_DIR/omarchy-spaces/status/` (`space status`,
 //! `space shell`'s OSC 7501 reader, or any script).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,9 @@ use crate::terminal::Agent;
 
 /// The version of a runtime status report file.
 const REPORT_VERSION: u32 = 1;
+
+/// The version of `turns.json` (`Followed`).
+const FOLLOWED_VERSION: u32 = 1;
 
 /// An agent's status, least to most in need of you. Idle is no status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -284,16 +287,17 @@ pub fn from_report(word: &str, seen: bool) -> Option<Status> {
 /// What agents were doing when last read. Built-in adapters only say they're
 /// idle, so whether one has finished, or not started, is in what it did before.
 /// External reports can also report `done` directly (with a monotonic `rev`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Turns {
     /// Each one's word, revision, and the turns it has finished, by its key.
-    last: HashMap<String, (String, u64, u64)>,
+    last: BTreeMap<String, (String, u64, u64)>,
 }
 
 impl Turns {
     /// Brings `agents`, as just read, up to date.
     pub fn follow<'a>(&mut self, agents: impl Iterator<Item = &'a mut Agent>) {
-        let mut now = HashMap::new();
+        let mut now = BTreeMap::new();
         for agent in agents {
             let key = agent.process.clone();
             let (before, before_rev, mut turn) = self.last.get(&key).cloned().unwrap_or_default();
@@ -315,6 +319,62 @@ impl Turns {
             now.insert(key, (agent.word.clone(), agent.rev, turn));
         }
         self.last = now;
+    }
+}
+
+/// What `space watch` follows of the agents: their turns, and which turn of
+/// each you've seen. Kept in `$XDG_RUNTIME_DIR/omarchy-spaces/turns.json` so a
+/// new watch (the shell reloaded) goes on from where the last one stopped: a
+/// `done` you've seen stays cleared, and one you haven't still shows. Its keys
+/// name a process by its pid and start time, so a recycled pid starts afresh.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Followed {
+    #[serde(default = "followed_version")]
+    version: u32,
+    #[serde(default)]
+    pub turns: Turns,
+    /// The turn each agent was on when you last looked at it.
+    #[serde(default)]
+    pub seen: BTreeMap<String, u64>,
+}
+
+fn followed_version() -> u32 {
+    FOLLOWED_VERSION
+}
+
+impl Default for Followed {
+    fn default() -> Self {
+        Self {
+            version: FOLLOWED_VERSION,
+            turns: Turns::default(),
+            seen: BTreeMap::new(),
+        }
+    }
+}
+
+impl Followed {
+    /// What the last watch saved at `path`, or nothing followed yet when
+    /// there's no file or it can't be read.
+    pub fn load(path: &Path) -> Self {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Self::default(),
+            Err(e) => {
+                eprintln!("space: warning: can't read {}: {e}", path.display());
+                return Self::default();
+            }
+        };
+        state::parse(&text, FOLLOWED_VERSION).unwrap_or_else(|e| {
+            eprintln!("space: warning: starting over on {}: {e:#}", path.display());
+            Self::default()
+        })
+    }
+
+    /// As JSON to save, the same for the same contents.
+    pub fn to_json(&self) -> String {
+        let mut text = serde_json::to_string(self).expect("plain maps serialize");
+        text.push('\n');
+        text
     }
 }
 
@@ -405,6 +465,58 @@ mod tests {
         let mut one_shot = Agent::reported("ext:win:0x2", "done", 1);
         turns.follow([&mut one_shot].into_iter());
         assert_eq!((one_shot.word.as_str(), one_shot.turn), ("done", 1));
+    }
+
+    #[test]
+    fn a_new_watch_goes_on_from_what_the_last_one_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.json");
+        assert_eq!(Followed::load(&path), Followed::default(), "nothing yet");
+
+        // One reported agent finished and was seen; a built-in one finished
+        // unseen.
+        let mut followed = Followed::default();
+        let mut reported = Agent::reported("ext:pid:1/9", "working", 1);
+        let mut built_in = Agent::new("2/9", "working");
+        followed
+            .turns
+            .follow([&mut reported, &mut built_in].into_iter());
+        reported = Agent::reported("ext:pid:1/9", "done", 2);
+        built_in = Agent::new("2/9", "idle");
+        followed
+            .turns
+            .follow([&mut reported, &mut built_in].into_iter());
+        followed
+            .seen
+            .insert(reported.process.clone(), reported.turn);
+        state::write_atomic(&path, &followed.to_json()).unwrap();
+
+        // The next watch reads the same again.
+        let mut followed = Followed::load(&path);
+        let mut reported = Agent::reported("ext:pid:1/9", "done", 2);
+        let mut built_in = Agent::new("2/9", "idle");
+        followed
+            .turns
+            .follow([&mut reported, &mut built_in].into_iter());
+        let seen = |agent: &Agent| followed.seen.get(&agent.process) == Some(&agent.turn);
+        assert_eq!(
+            from_report(&reported.word, seen(&reported)),
+            None,
+            "still seen"
+        );
+        assert_eq!(
+            from_report(&built_in.word, seen(&built_in)),
+            Some(Status::Done),
+            "still unseen"
+        );
+
+        assert_eq!(
+            followed.to_json(),
+            Followed::load(&path).to_json(),
+            "stable"
+        );
+        fs::write(&path, "not json").unwrap();
+        assert_eq!(Followed::load(&path), Followed::default(), "starts over");
     }
 
     #[test]

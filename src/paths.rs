@@ -59,6 +59,13 @@ pub fn status_dir() -> PathBuf {
     runtime_dir().join("status")
 }
 
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/turns.json`: which agents' turns
+/// `space watch` has followed and you've seen, so a new watch goes on from
+/// them (`status::Followed`).
+pub fn turns_file() -> PathBuf {
+    runtime_dir().join("turns.json")
+}
+
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/windows/`: ephemeral runtime report files
 /// written by live window processes and the `space shell` adapter (`<pid>.json`).
 pub fn windows_dir() -> PathBuf {
