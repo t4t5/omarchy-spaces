@@ -124,7 +124,7 @@ You can connect Omarchy Spaces to [Rex](https://superlogical.com) so that every 
 
 Use the [Rex iOS app](https://apps.apple.com/us/app/rex-by-superlogical/id6813649254) to pick up a running agent from your phone, and keep going where you left off.
 
-<!-- TODO: paste GitHub user-attachments URL for omarchy-spaces-rex.mp4 here -->
+https://github.com/user-attachments/assets/2ea6ada9-44f8-48c1-91d4-2018f8d1e96e
 
 ```toml
 # ~/.config/omarchy-spaces/config.toml
