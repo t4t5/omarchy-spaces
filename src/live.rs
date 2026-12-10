@@ -528,19 +528,23 @@ pub(crate) fn live_from_with_reports(
 pub(crate) type Seen = (Snapshot, Live);
 
 pub(crate) fn inspect(hypr: &Hypr) -> Result<Seen> {
+    read(hypr, true)
+}
+
+/// What Hyprland says, with the terminals' shells and, with `statuses`, what
+/// their agents are doing, which takes asking every Kitty.
+fn read(hypr: &Hypr, statuses: bool) -> Result<Seen> {
     let snapshot = snapshot(hypr)?;
     let mut live = live_from_with_reports(
         &snapshot,
         |window| terminal::shell(window.place, None),
         |window| terminal::window_report(window.place),
     );
-    let mut kitty = kitty::Reader::default();
-    let mut seen_pids = HashSet::new();
-    for w in &snapshot.space_windows {
-        if seen_pids.insert(w.place.pid) {
-            kitty.refresh(w.place.pid);
-        }
+    if !statuses {
+        return Ok((snapshot, live));
     }
+    let mut kitty = kitty::Reader::default();
+    kitty.refresh(snapshot.space_windows.iter().map(|w| w.place.pid));
     live.apply_kitty(&snapshot, &kitty);
     live.apply_reports(
         &snapshot,
@@ -550,10 +554,6 @@ pub(crate) fn inspect(hypr: &Hypr) -> Result<Seen> {
     // Only `watch` follows agents, to know which are done, and seen.
     live.set_statuses(|_| true);
     Ok((snapshot, live))
-}
-
-fn live(hypr: &Hypr) -> Result<Seen> {
-    inspect(hypr)
 }
 
 /// One space, with what's known about it. What's printed of it is up to
@@ -985,15 +985,30 @@ pub(crate) fn load_rows(hypr: Option<&Hypr>) -> Result<(Vec<Row>, Option<Seen>)>
     Ok((rows, live))
 }
 
+/// `load_rows` without what agents are doing, for a command that needs only
+/// the spaces, their order and names: it doesn't wait to ask every Kitty, as
+/// going to a space by a key shouldn't.
+pub(crate) fn load_spaces(hypr: &Hypr) -> Result<Vec<Row>> {
+    let (_, rows, _) = lock_rows_reading(Some(hypr), false)?;
+    Ok(rows)
+}
+
 /// `load_rows`, with the store it read still locked, to change it further.
 /// The windows and their terminals are read before it's locked, so a slow one
 /// holds up only this command.
 pub(crate) fn lock_rows(hypr: Option<&Hypr>) -> Result<(Store, Vec<Row>, Option<Seen>)> {
+    lock_rows_reading(hypr, true)
+}
+
+fn lock_rows_reading(
+    hypr: Option<&Hypr>,
+    statuses: bool,
+) -> Result<(Store, Vec<Row>, Option<Seen>)> {
     let state_dir = paths::state_dir();
     let mut known = Store::load(&state_dir)?.spaces;
     loop {
         let live = match hypr {
-            Some(hypr) => Some(live(hypr)?),
+            Some(hypr) => Some(read(hypr, statuses)?),
             None => None,
         };
         let mut store = Store::lock(&state_dir)?;

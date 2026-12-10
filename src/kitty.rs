@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bellwether::State as Osc7501State;
@@ -78,18 +78,54 @@ impl Reader {
         )
     }
 
-    /// Queries `pid`'s Kitty socket if present and not known unsupported.
-    pub fn refresh(&mut self, pid: u32) {
-        if matches!(self.by_pid.get(&pid), Some(Entry::Unsupported)) {
-            return;
+    /// Queries the Kitty sockets of `pids` that are present and not known
+    /// unsupported, all at once. Each Kitty takes a few milliseconds to
+    /// answer and there's one per window, so one after another they would add
+    /// up to more than a switch of space should wait for.
+    pub fn refresh(&mut self, pids: impl IntoIterator<Item = u32>) {
+        let mut asked = HashSet::new();
+        let mut ask = Vec::new();
+        for pid in pids {
+            if !asked.insert(pid) || matches!(self.by_pid.get(&pid), Some(Entry::Unsupported)) {
+                continue;
+            }
+            let socket = paths::kitty_socket(pid);
+            if socket.exists() {
+                ask.push((pid, socket));
+            } else {
+                self.by_pid.remove(&pid);
+            }
         }
-        let socket = paths::kitty_socket(pid);
-        if !socket.exists() {
-            self.by_pid.remove(&pid);
-            return;
-        }
-        if let Some(entry) = query_socket(&socket) {
-            self.by_pid.insert(pid, entry);
+        self.ask(&ask);
+    }
+
+    /// Queries each socket on a thread of its own, keeping what they answer.
+    fn ask(&mut self, ask: &[(u32, PathBuf)]) {
+        let answers: Vec<(u32, Option<Entry>)> = std::thread::scope(|scope| {
+            let asking: Vec<_> = ask
+                .iter()
+                .map(|(pid, socket)| {
+                    let thread = std::thread::Builder::new()
+                        .spawn_scoped(scope, move || query_socket(socket));
+                    (*pid, socket, thread)
+                })
+                .collect();
+            asking
+                .into_iter()
+                .map(|(pid, socket, thread)| {
+                    // Without a thread to spare, it's asked here.
+                    let entry = match thread {
+                        Ok(thread) => thread.join().ok().flatten(),
+                        Err(_) => query_socket(socket),
+                    };
+                    (pid, entry)
+                })
+                .collect()
+        });
+        for (pid, entry) in answers {
+            if let Some(entry) = entry {
+                self.by_pid.insert(pid, entry);
+            }
         }
     }
 
@@ -312,5 +348,38 @@ mod tests {
         let entry = query_socket(&sock_path).unwrap();
         assert!(matches!(entry, Entry::Unsupported));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn asks_every_kitty_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let reply = frame(serde_json::json!([{
+            "tabs": [{ "windows": [{ "id": 1, "pid": 42, "program_status": [] }] }]
+        }]));
+        let mut ask = Vec::new();
+        for pid in [1u32, 2, 3] {
+            let path = dir.path().join(format!("omarchy-kitty-{pid}"));
+            let listener = UnixListener::bind(&path).unwrap();
+            let reply = reply.clone();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf);
+                    // Slow, but within the timeout.
+                    std::thread::sleep(Duration::from_millis(30));
+                    let _ = stream.write_all(&reply);
+                }
+            });
+            ask.push((pid, path));
+        }
+
+        let mut reader = Reader::default();
+        let started = std::time::Instant::now();
+        reader.ask(&ask);
+        // One after another, they would take 90ms.
+        assert!(started.elapsed() < Duration::from_millis(80));
+        for pid in [1, 2, 3] {
+            assert!(matches!(reader.by_pid.get(&pid), Some(Entry::Supported(_))));
+        }
     }
 }

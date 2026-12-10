@@ -120,6 +120,8 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut slow_at = Instant::now();
     // When to read again after a switch shown before its burst settled.
     let mut again_at: Option<Instant> = None;
+    // Whether this round shows a switch, as soon as it can.
+    let mut switched = false;
     let mut printed = String::new();
     let mut out = std::io::stdout().lock();
     // What `space events` reads. A convenience too: the watch goes on
@@ -188,20 +190,25 @@ pub fn watch(sounds: bool) -> Result<()> {
         read_all = false;
 
         // OSC 7501 status from Kitty's remote-control sockets (Omarchy sets
-        // `listen_on unix:${XDG_RUNTIME_DIR}/omarchy-kitty-{kitty_pid}`).
+        // `listen_on unix:${XDG_RUNTIME_DIR}/omarchy-kitty-{kitty_pid}`). A
+        // switch shows with what they last said, and they're asked again
+        // once its burst has settled.
         let live_pids: HashSet<u32> = snapshot.space_windows.iter().map(|w| w.place.pid).collect();
         kitty.retain(&live_pids);
-        let mut refreshed_kitty = HashSet::new();
-        for window in &snapshot.space_windows {
-            let pid = window.place.pid;
-            if (refresh_all
-                || snapshot.active() == Some(window.space.as_str())
-                || kitty.has_status(pid)
-                || !kitty.is_known(pid))
-                && refreshed_kitty.insert(pid)
-            {
-                kitty.refresh(pid);
-            }
+        if !switched {
+            let due: Vec<u32> = snapshot
+                .space_windows
+                .iter()
+                .filter(|window| {
+                    let pid = window.place.pid;
+                    refresh_all
+                        || snapshot.active() == Some(window.space.as_str())
+                        || kitty.has_status(pid)
+                        || !kitty.is_known(pid)
+                })
+                .map(|window| window.place.pid)
+                .collect();
+            kitty.refresh(due);
         }
 
         // Visits change from other `space` commands.
@@ -381,7 +388,8 @@ pub fn watch(sounds: bool) -> Result<()> {
             refresh(&hypr, &mut snapshot);
         }
         // Of a switch, only where you are now is read, to show it at once.
-        if changed == Change::Place {
+        switched = changed == Change::Place;
+        if switched {
             again_at = Some(now + SETTLE);
         } else if again || changed != Change::Nothing {
             read_all = true;
