@@ -13,19 +13,26 @@ Item {
   property color accent: Commons.Color.accent
 
   readonly property var git: root.space && root.space.meta ? root.space.meta.git : null
+  readonly property string branchName: root.git && root.git.branch ? String(root.git.branch) : ""
+  readonly property string spaceLabel: root.space && root.space.label ? String(root.space.label) : ""
+  readonly property bool sameAsLabel: root.branchName !== "" && (root.branchName === root.spaceLabel || root.branchName.replace(/\//g, "-") === root.spaceLabel)
+  readonly property bool showBranch: root.branchName !== "" && !root.sameAsLabel
+  readonly property bool dirty: !!root.git && root.git.dirty === true
 
-  visible: !!root.git && !!root.git.branch
-  implicitWidth: label.implicitWidth
+  visible: root.showBranch || root.dirty
+  implicitWidth: visible ? label.implicitWidth : 0
 
   Text {
     id: label
     width: root.width
     anchors.verticalCenter: parent.verticalCenter
     textFormat: Text.PlainText
-    // A branch (nf-dev-git_branch).
-    text: root.git ? "\u{e725} " + root.git.branch + (root.git.dirty ? " ●" : "") : ""
-    color: root.git && root.git.dirty ? root.accent : root.foreground
-    opacity: root.git && root.git.dirty ? 0.9 : 0.55
+    // A branch (nf-dev-git_branch); omit repeating it when the space is already named after it.
+    text: root.showBranch
+      ? "\u{e725} " + root.branchName + (root.dirty ? " ●" : "")
+      : (root.dirty ? "●" : "")
+    color: root.dirty ? root.accent : root.foreground
+    opacity: root.dirty ? 0.9 : 0.55
     font.family: Style.font.family
     font.pixelSize: Style.font.bodySmall
     elide: Text.ElideRight
