@@ -4,7 +4,7 @@
 # windows, shell.json, or config.toml.
 #
 # Usage:
-#   demo-session.sh <scenario.sh> [--shell-json FILE] [--config-toml FILE] [--mode WxH@Hz] [--scale N] [--log-dir DIR]
+#   demo-session.sh <scenario.sh> [--shell-json FILE] [--config-toml FILE] [--mode WxH@Hz] [--scale N] [--cursor] [--wallpaper FILE] [--log-dir DIR]
 
 set -euo pipefail
 
@@ -14,8 +14,10 @@ REPO=$(cd "$SCRIPT_DIR/../../../.." && pwd)
 SCENARIO=""
 SHELL_JSON=""
 CONFIG_TOML=""
-MODE="2560x1440@60"
+MODE="1440x810@60"
 SCALE="2"
+SHOW_CURSOR=0
+WALLPAPER=""
 LOG_DIR="/tmp/sp-logs"
 
 while [[ $# -gt 0 ]]; do
@@ -24,6 +26,8 @@ while [[ $# -gt 0 ]]; do
     --config-toml) CONFIG_TOML="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --scale) SCALE="$2"; shift 2 ;;
+    --cursor) SHOW_CURSOR=1; shift ;;
+    --wallpaper) WALLPAPER="$2"; shift 2 ;;
     --log-dir) LOG_DIR="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,8p' "$0"
@@ -57,12 +61,31 @@ mkdir -p "$DEMO_HOME/.config/omarchy/plugins" \
          "$DEMO_HOME/.config/omarchy/bar/modules" \
          "$DEMO_HOME/.config/omarchy-spaces" \
          "$DEMO_HOME/.config/hypr" \
+         "$DEMO_HOME/.local/state/omarchy/current" \
          "$DEMO_HOME/.local/state/omarchy-spaces" \
          "$DEMO_HOME/.local/share" \
-         "$DEMO_RT" \
+         "$DEMO_RT/omarchy-spaces/groups" \
+         "$DEMO_RT/omarchy-spaces/providers" \
          "$DEMO_BIN" \
          "$LOG_DIR"
 chmod 700 "$DEMO_RT"
+
+# Symlink current theme colors, but use a plain solid wallpaper matching the
+# theme background by default so no logo watermark bleeds through windows.
+[[ -e "$REAL_HOME/.local/state/omarchy/current/theme" ]] && \
+  ln -s "$REAL_HOME/.local/state/omarchy/current/theme" "$DEMO_HOME/.local/state/omarchy/current/theme"
+
+DEMO_BG="$DEMO_HOME/.local/state/omarchy/current/plain-bg.png"
+if [[ -n "$WALLPAPER" ]]; then
+  ln -s "$(readlink -f "$WALLPAPER")" "$DEMO_BG"
+else
+  BG_HEX=$(sed -n 's/^[[:space:]]*background[[:space:]]*=[[:space:]]*"\(#[^"]*\)"/\1/p' \
+    "$REAL_HOME/.local/state/omarchy/current/theme/colors.toml" 2>/dev/null | head -n1)
+  BG_HEX="${BG_HEX:-#1a1b26}"
+  BG_SIZE="${MODE%@*}"
+  magick -size "$BG_SIZE" "xc:$BG_HEX" "$DEMO_BG"
+fi
+ln -s "$DEMO_BG" "$DEMO_HOME/.local/state/omarchy/current/background"
 
 # Intercept uwsm-app so `space new` / `space terminal` launch inside the nested
 # Hyprland instead of delegating to the host systemd user session.
@@ -81,8 +104,7 @@ chmod +x "$DEMO_BIN/uwsm-app"
 
 DEMO_PATH="$DEMO_BIN:$REAL_HOME/.local/bin:$PATH"
 
-# Symlink read-only theme, font, terminal, and icon configs from the real HOME.
-[[ -e "$REAL_HOME/.local/state/omarchy" ]] && ln -s "$REAL_HOME/.local/state/omarchy" "$DEMO_HOME/.local/state/omarchy"
+# Symlink read-only font, terminal, and icon configs from the real HOME.
 [[ -e "$REAL_HOME/.local/bin" ]] && ln -s "$REAL_HOME/.local/bin" "$DEMO_HOME/.local/bin"
 for cfg in fontconfig ghostty kitty alacritty foot gtk-3.0 gtk-4.0 qt6ct nvim xdg-terminals.list hyprland-xdg-terminals.list; do
   [[ -e "$REAL_HOME/.config/$cfg" ]] && ln -s "$REAL_HOME/.config/$cfg" "$DEMO_HOME/.config/$cfg"
@@ -91,35 +113,63 @@ for shdir in applications icons fonts nvim; do
   [[ -e "$REAL_HOME/.local/share/$shdir" ]] && ln -s "$REAL_HOME/.local/share/$shdir" "$DEMO_HOME/.local/share/$shdir"
 done
 
-# Link this checkout as the plugin and make bundled example QML modules available.
+# Link this checkout as the plugin and stage bar modules.
+# Prefer the user's own space-git.qml (`branch · ↑1 ↓2`) if present.
 ln -s "$REPO" "$DEMO_HOME/.config/omarchy/plugins/com.t4t5.spaces"
 ln -s "$REPO/hypr/omarchy-spaces.lua" "$DEMO_HOME/.config/hypr/omarchy-spaces.lua"
 [[ -e "$REAL_HOME/.config/hypr/looknfeel.lua" ]] && ln -s "$REAL_HOME/.config/hypr/looknfeel.lua" "$DEMO_HOME/.config/hypr/looknfeel.lua"
 [[ -f "$REPO/examples/tab-icons/tab-icons.qml" ]] && cp "$REPO/examples/tab-icons/tab-icons.qml" "$DEMO_HOME/.config/omarchy/bar/modules/tab-icons.qml"
-[[ -f "$REPO/examples/space-git/space-git.qml" ]] && cp "$REPO/examples/space-git/space-git.qml" "$DEMO_HOME/.config/omarchy/bar/modules/space-git.qml"
+if [[ -f "$REAL_HOME/.config/omarchy/bar/modules/space-git.qml" ]]; then
+  cp "$REAL_HOME/.config/omarchy/bar/modules/space-git.qml" "$DEMO_HOME/.config/omarchy/bar/modules/space-git.qml"
+elif [[ -f "$REPO/examples/space-git/space-git.qml" ]]; then
+  cp "$REPO/examples/space-git/space-git.qml" "$DEMO_HOME/.config/omarchy/bar/modules/space-git.qml"
+fi
+
+# Helper widget to open a space's right-click menu on demand for static shots.
+cat > "$DEMO_HOME/.config/omarchy/bar/modules/open-menu.qml" <<'QML'
+import QtQuick
+
+Item {
+  property var spaces: null
+  property var sidebar: null
+  property var settings: ({})
+  visible: false
+  implicitHeight: 0
+
+  Timer {
+    interval: 900
+    running: true
+    repeat: false
+    onTriggered: {
+      if (!parent.spaces || !parent.spaces.space) return
+      var id = (parent.settings && parent.settings.targetId) || parent.spaces.space.id
+      var x = (parent.settings && parent.settings.x) || 175
+      var y = (parent.settings && parent.settings.y) || 84
+      parent.spaces.openSpaceMenu(id, x, y)
+    }
+  }
+}
+QML
 
 if [[ -n "$SHELL_JSON" ]]; then
   cp "$SHELL_JSON" "$DEMO_HOME/.config/omarchy/shell.json"
 else
+  # Put the clock on the right so it never collides with expanded tabs on 1440x810.
   cat > "$DEMO_HOME/.config/omarchy/shell.json" <<'JSON'
 {
   "version": 1,
   "bar": {
     "position": "top",
     "transparent": false,
-    "centerAnchor": "omarchy.clock",
     "layout": {
       "left": [
         { "id": "com.t4t5.spaces" }
       ],
       "centerBegin": [],
-      "center": [
-        { "id": "omarchy.clock", "format": "ddd d MMM HH:mm" }
-      ],
+      "center": [],
       "centerEnd": [],
       "right": [
-        { "id": "omarchy.network" },
-        { "id": "omarchy.audio" }
+        { "id": "omarchy.clock", "format": "ddd d MMM HH:mm" }
       ],
       "tray": []
     }
@@ -143,12 +193,21 @@ enabled = false
 TOML
 fi
 
+if [[ "$SHOW_CURSOR" -eq 1 ]]; then
+  CURSOR_LUA=$'    inactive_timeout = 0,\n    no_hardware_cursors = true,'
+else
+  CURSOR_LUA=$'    inactive_timeout = 1,'
+fi
+
+# Load ONLY Omarchy's look/theme/window rules (never default.hypr.autostart!),
+# so we never spawn a duplicate omarchy-shell or touch host systemd/D-Bus.
 cat > "$DEMO_HOME/.config/hypr/hyprland.lua" <<LUA
 dofile((os.getenv("OMARCHY_PATH") or "/usr/share/omarchy") .. "/default/hypr/bootstrap.lua")
-omarchy_preinstalled_bindings = false
-omarchy_default_gestures = false
-omarchy_monitor_panel_settings = false
-require("default.hypr.omarchy")
+require("default.hypr.helpers")
+local require_optional = require("default.hypr.require_optional")
+require("default.hypr.looknfeel")
+require("default.hypr.windows")
+require_optional.module("omarchy.current.theme.hyprland")
 pcall(require, "hypr.looknfeel")
 
 hl.config({
@@ -158,22 +217,21 @@ hl.config({
     disable_splash_rendering = true,
   },
   cursor = {
-    inactive_timeout = 1,
+$CURSOR_LUA
   },
 })
 
 hl.monitor({ output = "HEADLESS-1", mode = "$MODE", position = "0x0", scale = $SCALE })
 hl.monitor({ output = "WAYLAND-1", disabled = true })
-
-if package.searchpath("hypr.omarchy-spaces", package.path) then
-  local spaces = require("hypr.omarchy-spaces")
-  spaces.bind_tab_keys()
-end
 LUA
 
 # Write helper library that scenarios can source via `source "$DEMO_HELPERS"`.
 DEMO_HELPERS="$DEMO_HOME/helpers.sh"
 cat > "$DEMO_HELPERS" <<'SH'
+# Clean Neovim flags: disable all LSPs (prevents Mason/rust-analyzer error toasts),
+# skip swapfiles, and keep lines crisp with nowrap.
+NVIM_CLEAN_ARGS=(-R --cmd "lua vim.lsp.start = function() end; vim.lsp.enable = function() end" -c "set noswapfile nowrap")
+
 wait_win() {
   local sp="$1" want="$2"
   for _ in $(seq 40); do
@@ -187,9 +245,31 @@ wait_win() {
   return 1
 }
 
+restart_shell() {
+  if [[ -f "$DEMO_RT/qs.pid" ]]; then
+    local old_pid
+    old_pid=$(cat "$DEMO_RT/qs.pid" 2>/dev/null || true)
+    if [[ -n "$old_pid" ]]; then
+      kill "$old_pid" 2>/dev/null || true
+      wait "$old_pid" 2>/dev/null || true
+    fi
+    rm -f "$DEMO_RT/qs.pid"
+    sleep 0.4
+  fi
+  OMARCHY_STARTUP_BACKGROUND="$DEMO_BG" \
+    QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1 \
+    quickshell -p "$OMARCHY_PATH/shell" >"$LOG_DIR/qs.log" 2>&1 &
+  echo $! > "$DEMO_RT/qs.pid"
+  for _ in $(seq 60); do
+    omarchy-shell -q shell ping >/dev/null 2>&1 && break
+    sleep 0.2
+  done
+  sleep 1.2
+}
+
 grab_shot() {
   local out="$1"
-  local crop="${2:-1440:810:0:0}"
+  local crop="${2:-full}"
   local raw="${out%.png}.raw.png"
   grim -o HEADLESS-1 "$raw"
   if [[ "$crop" == "full" ]]; then
@@ -210,7 +290,7 @@ rec_start() {
 rec_stop() {
   local raw="$1"
   local out="$2"
-  local crop="${3:-1440:810:0:0}"
+  local crop="${3:-full}"
   if [[ -n "${REC_PID:-}" ]]; then
     kill -INT "$REC_PID" 2>/dev/null || true
     wait "$REC_PID" 2>/dev/null || true
@@ -225,7 +305,9 @@ rec_stop() {
 SH
 
 cleanup() {
-  [[ -n "${QS_PID:-}" ]] && kill "$QS_PID" 2>/dev/null || true
+  if [[ -f "$DEMO_RT/qs.pid" ]]; then
+    kill "$(cat "$DEMO_RT/qs.pid" 2>/dev/null)" 2>/dev/null || true
+  fi
   [[ -n "${HYPR_PID:-}" ]] && kill "$HYPR_PID" 2>/dev/null || true
   wait 2>/dev/null || true
 }
@@ -270,33 +352,15 @@ export XDG_RUNTIME_DIR="$DEMO_RT"
 export WAYLAND_DISPLAY="$NESTED_WL"
 export HYPRLAND_INSTANCE_SIGNATURE="$NESTED_HIS"
 export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
-export DEMO_HOME DEMO_RT DEMO_HELPERS REPO LOG_DIR
+export DEMO_HOME DEMO_RT DEMO_BIN DEMO_BG DEMO_HELPERS REPO LOG_DIR
+export DEMO_VPTR="$SCRIPT_DIR/vptr.py"
 
 hyprctl output create headless HEADLESS-1 >/dev/null
-sleep 0.5
+sleep 0.4
 hyprctl dispatch focusmonitor HEADLESS-1 >/dev/null || true
 
-# default.hypr.omarchy starts omarchy-shell via exec-once; wait for it first
-# so we never spawn a duplicate bar.
-SHELL_UP=0
-for _ in $(seq 16); do
-  if omarchy-shell -q shell ping >/dev/null 2>&1; then
-    SHELL_UP=1
-    break
-  fi
-  sleep 0.25
-done
-if [[ "$SHELL_UP" -eq 0 ]]; then
-  STARTUP_BG=$(readlink -f "$DEMO_HOME/.local/state/omarchy/current/background" 2>/dev/null || true)
-  OMARCHY_STARTUP_BACKGROUND="$STARTUP_BG" \
-    QS_DISABLE_FILE_WATCHER=1 QS_NO_RELOAD_POPUP=1 QS_DISABLE_CRASH_HANDLER=1 \
-    quickshell -p "$OMARCHY_PATH/shell" >"$LOG_DIR/qs.log" 2>&1 &
-  QS_PID=$!
-  for _ in $(seq 60); do
-    omarchy-shell -q shell ping >/dev/null 2>&1 && break
-    sleep 0.25
-  done
-fi
-sleep 1.5
+# Start a single controlled quickshell instance.
+source "$DEMO_HELPERS"
+restart_shell
 
 bash "$SCENARIO"
