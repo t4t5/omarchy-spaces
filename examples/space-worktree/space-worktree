@@ -46,9 +46,16 @@ fail() {
   die "${msg:-$1}"
 }
 
-# Opens a new space on worktree $1, where the space is.
-open_space() {
-  local path=$1 new_cmd created new_id
+# Goes to the space already on worktree $1 (in this space's group), or opens a
+# new space on it. Sets the branch icon when $2 is 1 (a linked worktree).
+go_or_open() {
+  local path=$1 linked=${2:-1} open new_cmd created new_id
+  open=$(jq -r --arg path "$path" --arg group "$group" '
+    [.spaces[] | select(.id != "home" and (.meta.group // "") == $group)
+      | select(.folder == $path or ((.folder // "") | startswith($path + "/")))][0].id // empty' <<<"$spaces")
+  if [[ -n $open ]]; then
+    exec space go "$open"
+  fi
   case "$where" in
     local) new_cmd=(space new "$path" --json) ;;
     herdr:*) new_cmd=(space herdr new "${where#herdr:}" --dir "$path" --json) ;;
@@ -58,16 +65,19 @@ open_space() {
   created=$("${new_cmd[@]}" 2>"$err_file") || fail "couldn't open a space"
   new_id=$(jq -r '.id // empty' <<<"$created" 2>/dev/null || true)
   # A branch (nf-md-source_branch), as space-git nests it under the repository.
-  [[ -n $new_id ]] && space icon "$new_id" "󰘬" >/dev/null 2>&1 || true
+  if [[ $linked == 1 && -n $new_id ]]; then
+    space icon "$new_id" "󰘬" >/dev/null 2>&1 || true
+  fi
 }
 
 # Called by `rm`, apart from the space it closes: closes space $1, then
 # removes worktree $2 from main checkout $3, by force when $4 is 1.
 if [[ ${1:-} == __finish-rm ]]; then
   space_id=$2 top=$3 main=$4 force=$5 prefix=$6
+  cd "$HOME" 2>/dev/null || cd /
   err_file=$(mktemp)
   trap 'rm -f "$err_file"' EXIT
-  space close "$space_id" >/dev/null 2>&1 || true
+  space close "$space_id" 2>"$err_file" >/dev/null || fail "couldn't close space $space_id"
   # Its terminals end as it closes: let them before their folder goes.
   sleep 1
   there "$main" 'if [ "$2" = 1 ]; then git worktree remove --force "$1"; else git worktree remove "$1"; fi' \
@@ -148,32 +158,30 @@ printf "%s\n" "$list" | sed -n "1s/^worktree //p"'
 fi
 
 if [[ $action == open ]]; then
+  command -v omarchy-menu-select >/dev/null 2>&1 || die "omarchy-menu-select not found"
   list=$(there "$space_dir" 'git worktree list --porcelain' 2>"$err_file") ||
     fail "not a git repository"
-  # Each checkout as `path<TAB>branch`, the main one first.
+  # Each checkout as `path<TAB>branch<TAB>linked`, the main one first.
   checkouts=$(awk '
-    /^worktree / { path = substr($0, 10); branch = "detached"; skip = 0 }
+    /^worktree / { path = substr($0, 10); branch = "detached"; skip = 0; idx++ }
     /^branch / { branch = substr($0, 8); sub("^refs/heads/", "", branch) }
     /^(bare|prunable)/ { skip = 1 }
-    /^$/ { if (path != "" && !skip) print path "\t" branch; path = "" }
-    END { if (path != "" && !skip) print path "\t" branch }' <<<"$list")
+    /^$/ { if (path != "" && !skip) print path "\t" branch "\t" (idx > 1 ? 1 : 0); path = "" }
+    END { if (path != "" && !skip) print path "\t" branch "\t" (idx > 1 ? 1 : 0) }' <<<"$list")
   options=()
-  while IFS=$'\t' read -r path name; do
-    [[ -n $path ]] && options+=("$name  ${path/#$HOME/\~}")
+  paths=()
+  linked_flags=()
+  while IFS=$'\t' read -r path name linked; do
+    [[ -n $path ]] || continue
+    options+=("$name  ${path/#$HOME/\~}")
+    paths+=("$path")
+    linked_flags+=("$linked")
   done <<<"$checkouts"
   ((${#options[@]})) || die "no worktrees here"
   picked=$(omarchy-menu-select "Worktree" "${options[@]}" -- --width 560) || exit 0
   for i in "${!options[@]}"; do
     [[ ${options[$i]} == "$picked" ]] || continue
-    path=$(sed -n "$((i + 1))p" <<<"$checkouts" | cut -f1)
-    # The space already on it, in this space's group, if there is one.
-    open=$(jq -r --arg path "$path" --arg group "$group" '
-      [.spaces[] | select(.id != "home" and (.meta.group // "") == $group)
-        | select(.folder == $path or ((.folder // "") | startswith($path + "/")))][0].id // empty' <<<"$spaces")
-    if [[ -n $open ]]; then
-      exec space go "$open"
-    fi
-    open_space "$path"
+    go_or_open "${paths[$i]}" "${linked_flags[$i]}"
     exit 0
   done
   exit 0
@@ -212,4 +220,4 @@ printf "%s\n" "$path"'
 wt_path=$(there "$space_dir" "$add" "$branch" "$base" "${SPACE_WORKTREE_DIR:-}" 2>"$err_file") ||
   fail "couldn't add the worktree"
 [[ -n $wt_path ]] || die "couldn't tell where the worktree is"
-open_space "$wt_path"
+go_or_open "$wt_path" 1
