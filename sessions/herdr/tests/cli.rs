@@ -524,8 +524,11 @@ else:
                 && arr.contains(&json!("attach"))
                 && arr.contains(&json!("t2"))
         });
-        let st: Value = serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
-        renamed = st["doc"]["spaces"][0]["name"] == "webapp";
+        // The mock rewrites the state in place under a lock this doesn't
+        // take, so a read can land mid-write: try again next round.
+        if let Ok(st) = serde_json::from_str::<Value>(&fs::read_to_string(&state).unwrap()) {
+            renamed = st["doc"]["spaces"][0]["name"] == "webapp";
+        }
         if adopted && renamed {
             break;
         }
