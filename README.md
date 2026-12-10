@@ -25,7 +25,7 @@ omarchy plugin add https://github.com/t4t5/omarchy-spaces.git --enable
 
 When it first starts, the plugin also downloads the `space` command into `~/.local/bin`.
 
-**2. Add the mimimal key bindings** to the end of your `~/.config/hypr/bindings.lua`:
+**2. Add the mimimal key bindings** to `~/.config/hypr/bindings.lua`:
 
 ```lua
 if package.searchpath("hypr.omarchy-spaces", package.path) then
@@ -37,7 +37,7 @@ if package.searchpath("hypr.omarchy-spaces", package.path) then
 end
 ```
 
-Using `spaces.terminal()` opens new terminals through `space shell`, so [agent status](docs/guide/agent-status.md) works across workspaces in every terminal.
+Using `spaces.terminal()` opens new terminals through `space shell`, so that [agent status](docs/guide/agent-status.md) works across workspaces in every terminal.
 
 To see what other key bindings are available, see the [Keys docs](docs/guide/keys.md).
 
@@ -49,15 +49,15 @@ To see what other key bindings are available, see the [Keys docs](docs/guide/key
 
 ## Customisations
 
-Omarchy Spaces stays minimal out of the box, and almost everything can be extended with a few lines of config, a small script, or a QML widget.
+Omarchy Spaces stays pretty minimal out of the box, but almost everything can be extended with a few lines of config, a small script, or a QML widget.
 
-It also adds an [agent skill](skills/omarchy-spaces/SKILL.md) to your machine, so if there's a new feature you want, you can just ask your agent to build it for you.
+It also adds an [agent skill](skills/omarchy-spaces/SKILL.md) to your machine, so if there's a feature you want, you can probably ask your agent to build it for you.
 
 ### Tab bar appearance
 
-Customize the tab bar in `~/.config/omarchy/shell.json`.
+Customise the tab bar in `~/.config/omarchy/shell.json`.
 
-In the example below, we swap arabic numbers for kanji numbers, hide the tab labels, and show each tab's open apps as icons (see [`examples/tab-icons`](examples/tab-icons)):
+In the example below, we swap the default numbers for Japanese kanji numerals, hide the tab labels, and show each tab's open apps as icons (see [`examples/tab-icons`](examples/tab-icons)):
 
 ```json
 {
@@ -70,13 +70,13 @@ In the example below, we swap arabic numbers for kanji numbers, hide the tab lab
 }
 ```
 
-<img src="assets/example-tabs.png" width="700" alt="Omarchy Spaces bar customized with kanji numerals and stacked app icons inside each tab">
+<img src="assets/example-tabs.png" width="700" alt="Omarchy Spaces bar customised with kanji numerals and stacked app icons inside each tab">
 
-You can also replace the entire tab bar with your own QML widget. See [Customizing the tabs](docs/guide/sidebar.md#customizing-the-tabs).
+You can also replace the entire tab bar with your own QML widget. See [Customising the tabs](docs/guide/sidebar.md#customizing-the-tabs).
 
 ### Customise the sidebar
 
-You can add any new component and customise the layout of the sidebar.
+You can add new components and fully customise the layout of the sidebar.
 
 In the example below we show the current git status for each space (using [`examples/space-git`](examples/space-git)):
 
@@ -94,21 +94,23 @@ In the example below we show the current git status for each space (using [`exam
 
 <img src="assets/example-sidebar-git.png" width="700" alt="Expanded Spaces sidebar showing git branches and dirty indicators under each space">
 
-See [Customizing the sidebar](docs/guide/sidebar.md#customizing-the-sidebar).
+See [Customising the sidebar](docs/guide/sidebar.md#customizing-the-sidebar).
 
 ### Agent status
 
 Omarchy Spaces shows a glowing indicator next to your spaces and tabs so that you can see which coding agents are working, done, or need attention.
 
-Claude Code, Codex, Antigravity and Grok work out of the box. Any other agent or tool that speaks [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status), like Pi or OpenCode, works too, as long as it runs in a terminal opened with the `spaces.terminal()` binding above.
+Claude Code, Codex, Antigravity and Grok work out of the box. Any other agent or tool that speaks [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (like Pi or OpenCode) works too, as long as it runs in a terminal opened with the `spaces.terminal()` binding above.
 
 See [Agent status](docs/guide/agent-status.md).
 
 ### Custom startup layouts
 
-By default, a new space open a new terminal in `$HOME` and a new tab opens a terminal in its project's folder.
+By default:
+- a new space opens a terminal in `$HOME`
+- a new tab opens a terminal in its project's folder
 
-Add a custom command to `[new_space]` or `[new_tab]` if you want to change the default behaviour (it can open an agent, editor, or multiple apps with a per-project layout automatically).
+Add a custom command to `[new_space]` or `[new_tab]` if you want to change the default behaviour (for example automatically opening an agent, an editor, or multiple apps with a custom layout for each project).
 
 ```toml
 # ~/.config/omarchy-spaces/config.toml
@@ -120,9 +122,9 @@ See [What a new space or tab opens with](docs/guide/configuration.md#what-a-new-
 
 ### Sync with Rex
 
-You can connect Omarchy Spaces to [Rex](https://superlogical.com) so that every terminal you open also lives in a persistent Rex session.
+You can connect Omarchy Spaces to [Rex](https://superlogical.com) so that every terminal you open lives in a persistent Rex session.
 
-You can then use the Rex iOS app to pick up a running agent from your phone and keep going where you left off.
+Use the [Rex iOS app](https://apps.apple.com/us/app/rex-by-superlogical/id6813649254) to pick up a running agent from your phone, and keep going where you left off.
 
 <!-- TODO: paste GitHub user-attachments URL for omarchy-spaces-rex.mp4 here -->
 
@@ -140,7 +142,7 @@ See the full [Rex guide](docs/guide/rex.md) for Tailscale setup and pairing.
 
 ### Sync with Herdr
 
-[Herdr](https://herdr.dev) works similarly to Rex: wrap your terminals in it, then pick up your sessions on your phone with the Herdr mobile app.
+[Herdr](https://herdr.dev) works similarly to Rex: wrap your terminals in it, then pick up your sessions on your phone using the [Herdr mobile app](https://herdr.dev/mobile/).
 
 ```toml
 # ~/.config/omarchy-spaces/config.toml
@@ -156,7 +158,8 @@ See the full [Herdr guide](docs/guide/herdr.md).
 
 ### Remote machines
 
-Connect to your homelab or VPS over SSH:
+Connect to your homelab or VPS over SSH by clicking the "Add machine" button in the
+bottom-right corner of the sidebar. You can also run:
 
 ```sh
 # Using Rex as a session backend:
@@ -172,9 +175,9 @@ Each remote machine shows up in the sidebar:
 
 ### Custom menus
 
-Add your own entries to the menu that shows up when you right-click a space.
+Add your own entries to your space's menus.
 
-The example below uses [`examples/space-worktree`](examples/space-worktree) and [`examples/space-git`](examples/space-git) to easily spin up a new worktree for any project:
+The example below uses [`examples/space-worktree`](examples/space-worktree) and [`examples/space-git`](examples/space-git) to make it easy to spin up a new worktree for any project:
 
 ```toml
 # ~/.config/omarchy-spaces/config.toml
@@ -191,7 +194,7 @@ See [Custom menu entries](docs/guide/configuration.md#custom-menu-entries) and [
 
 ### Script it yourself
 
-Everything in Omarchy Spaces is exposed through the space CLI, so you can write scripts and agent skills to automate spaces, tabs, and windows.
+Everything in Omarchy Spaces is exposed through the [space CLI]((docs/guide/cli.md)). You can write scripts and agent skills to automate the handling of spaces, tabs, and windows.
 
 For example, [`examples/space-find-window`](examples/space-find-window) builds a simple fuzzy window finder for all your spaces:
 
@@ -200,11 +203,9 @@ space ls --json
 space events --type status.changed,space.focused
 ```
 
-See the [CLI docs](docs/guide/cli.md).
-
 ## Docs
 
-For every customisation, configuration, guides, and examples, see the [docs](docs/README.md) and the [examples](examples).
+For more customisations, configurations, and examples, see the [docs](docs/README.md) and [examples](examples).
 
 ## Uninstall
 
