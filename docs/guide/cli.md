@@ -65,7 +65,7 @@ space window tab <n> [--silent] [--window <address>]                 # the windo
 
 `ls` lists every window across spaces (`home` included), ordered by space, tab and address; windows on special workspaces aren't listed. `--json` prints `{ version, windows }`, each with its `address`, `space` (the id), `space_label`, `tab` (the id, or `null` on a workspace without a number), `slot` (the tab number shown on its monitor, or `null`), `monitor` (or `null`), `class` (the app), `title`, `focused`, and, when reported via `windows/<pid>.json`, `session` (`{ provider, token }`). `go` takes you to the window at the address, on the tab it is on and not the one you last left its space on, whichever monitor that is; going back to the space then lands on that tab. The rest take the focused window. `--window` names another, by the address `hyprctl clients` shows, so a script can say which window it means when focus may move before the command runs. The window's own space and tab are then where it moves from and what "the tab you left it on" means; `next` and `prev` still count from the space you are on. If the window is gone, nothing happens.
 
-Together, `ls --json` and `go` make a window finder: [`examples/space-find-window`](../../examples/space-find-window) lists every window in Omarchy's menu and goes to the one you pick.
+Together, `ls --json` and `go` make a window finder: [`examples/space-find-window`](../../examples/space-find-window) lists every window in Omarchy's menu and goes to the one you pick, and [`examples/space-browser`](../../examples/space-browser) opens links in a browser window of the space you're in.
 
 ## Data of your own
 

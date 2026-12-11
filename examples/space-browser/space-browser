@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Opens links in a browser window of the space you're in, so following one
+# doesn't take you to another space. A browser gives a link to its window that
+# was last active, wherever that is, and Omarchy then focuses that window: this
+# focuses one of the space's own first, or opens a new window here when the
+# space has none. Built on `space ls --json` and `space window go`. It needs
+# `jq`.
+set -euo pipefail
+
+# Anything but links (no arguments, or flags like --private): Omarchy's
+# launcher, as before.
+if [[ $# -eq 0 || $1 == -* ]]; then
+  exec omarchy-launch-browser "$@"
+fi
+
+# The browser Omarchy launches: its command and window class, from its desktop
+# entry, read from the first data dir that has it, as Omarchy reads it.
+entry=$(omarchy-cmd-default-browser) || exec omarchy-launch-browser "$@"
+browser="" class=""
+IFS=: read -ra data_dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+for data_dir in "${data_dirs[@]}"; do
+  [[ -f $data_dir/applications/$entry ]] || continue
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    if [[ -z $browser && $line == Exec=* ]]; then
+      browser=${line#Exec=}
+      browser=${browser%% *}
+    elif [[ -z $class && $line == StartupWMClass=* ]]; then
+      class=${line#StartupWMClass=}
+    fi
+  done <"$data_dir/applications/$entry"
+  break
+done
+[[ -n $browser ]] || exec omarchy-launch-browser "$@"
+
+# Its windows have the class its entry declares, else one named after its
+# command. Web apps have classes of their own, so links never go to them.
+if [[ -n $class ]]; then
+  pattern="^$class$"
+else
+  pattern="^$(basename "$browser" -stable).*$"
+fi
+
+# The browser window of the active space to give the link to: one on the tab
+# you're on, else the one you used last.
+in_space=$(space ls --json | jq -c '[.spaces[] | select(.active) | .windows[].address]')
+workspace=$(hyprctl activeworkspace -j | jq -r '.address // .name')
+address=$(
+  hyprctl clients -j | jq -r --argjson in_space "$in_space" --arg workspace "$workspace" \
+    --arg pattern "$pattern" '
+    map(select(.address as $a | ($in_space | index($a)) and (.class | test($pattern; "i"))))
+    | sort_by([(.workspace | .address // .name) != $workspace, .focusHistoryID])
+    | first.address // empty'
+)
+
+if [[ -n $address ]]; then
+  # Focused, it's the window the browser was last active in, which it gives
+  # the link to, and which Omarchy's launcher then focuses.
+  space window go "$address"
+  sleep 0.05
+  exec omarchy-launch-browser "$@"
+fi
+
+# None here: a new window, which opens on the tab you're on. Handed straight to
+# the running browser when Omarchy can, else started.
+if command -v omarchy-cmd-browser-handoff >/dev/null &&
+  omarchy-cmd-browser-handoff "$browser" --new-window "$@"; then
+  exit 0
+fi
+exec setsid uwsm-app -- "$browser" --new-window "$@"
