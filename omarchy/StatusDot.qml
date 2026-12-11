@@ -35,10 +35,19 @@ Rectangle {
   //
   // The step comes from the clock, not from when the dot started, so every
   // dot breathes in step, and one remade with its row (the sidebar's are, on
-  // each state line) carries on rather than starting again from the top.
-  property real breath: 1
+  // each state line) carries on rather than starting again from the top. A
+  // new dot takes its step from the clock as it's made, too: the timer's
+  // first tick lands a frame after the dot is drawn, so starting at 1 would
+  // flash it at full strength each time its row is remade.
+  property real breath: root.breathNow()
   readonly property int period: 1800
   readonly property int steps: 18
+
+  function breathNow() {
+    var step = Math.round(Date.now() / (root.period / root.steps)) % root.steps
+    return 0.625 + 0.375 * Math.cos(step / root.steps * 2 * Math.PI)
+  }
+
   Timer {
     id: stepper
     interval: root.period / root.steps
@@ -46,9 +55,6 @@ Rectangle {
     triggeredOnStart: true
     running: root.visible && root.status === "working"
     onRunningChanged: if (!running) root.breath = 1
-    onTriggered: {
-      var step = Math.round(Date.now() / stepper.interval) % root.steps
-      root.breath = 0.625 + 0.375 * Math.cos(step / root.steps * 2 * Math.PI)
-    }
+    onTriggered: root.breath = root.breathNow()
   }
 }
