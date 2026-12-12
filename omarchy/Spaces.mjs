@@ -1752,6 +1752,44 @@ export function sidebarSpaces(items) {
     .map((item) => item.row)
 }
 
+// Each of `items` by a key no other has: its own `key`, numbered when it
+// repeats.
+export function itemKeys(items) {
+  const seen = new Map()
+  return (Array.isArray(items) ? items : []).map((item, i) => {
+    const base = item && item.key ? String(item.key) : "#" + i
+    const n = seen.get(base) || 0
+    seen.set(base, n + 1)
+    return n ? base + "#" + n : base
+  })
+}
+
+// Brings a ListModel of { key, json } to `items` in place: what's gone is
+// removed, what's new inserted, the rest moved and, when it changed, updated.
+// A row that stays keeps its delegate, so the one under the pointer isn't
+// remade (and its hover lost) on each line of `space watch`.
+export function syncModel(model, items) {
+  const list = Array.isArray(items) ? items : []
+  const keys = itemKeys(list)
+  const want = new Set(keys)
+  for (let i = model.count - 1; i >= 0; i--) {
+    if (!want.has(model.get(i).key)) model.remove(i, 1)
+  }
+  keys.forEach((key, i) => {
+    const json = JSON.stringify(list[i])
+    let at = -1
+    for (let j = i; j < model.count; j++) {
+      if (model.get(j).key === key) { at = j; break }
+    }
+    if (at < 0) {
+      model.insert(i, { key, json })
+      return
+    }
+    if (at !== i) model.move(at, i, 1)
+    if (model.get(i).json !== json) model.setProperty(i, "json", json)
+  })
+}
+
 // The index in `items` of space `spaceId`, or -1 when hidden/absent.
 export function itemIndexOfSpace(items, spaceId) {
   if (!spaceId || !Array.isArray(items)) return -1

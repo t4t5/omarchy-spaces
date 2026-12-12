@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -1034,4 +1034,60 @@ test("nests spaces one level, and drags them as Spaces orders them", () => {
   assert.deepEqual(ids(moveSpace(rows, 4, 6)), ["home", "p1", "c1", "c2", "p3", "p2", "d1"])
   assert.deepEqual(ids(moveSpace(rows, 2, 3)), ["home", "p1", "c2", "c1", "p2", "d1", "p3"])
   assert.deepEqual(ids(moveSpace(rows, 3, 2)), ["home", "p1", "c2", "c1", "p2", "d1", "p3"])
+})
+
+// A ListModel as syncModel uses it, which counts what it was asked to do.
+const fakeModel = (entries = []) => {
+  const rows = entries.map((e) => ({ ...e }))
+  const ops = { insert: 0, remove: 0, move: 0, set: 0 }
+  return {
+    rows, ops,
+    get count() { return rows.length },
+    get: (i) => rows[i],
+    insert: (i, e) => { ops.insert++; rows.splice(i, 0, { ...e }) },
+    remove: (i, n) => { ops.remove++; rows.splice(i, n) },
+    move: (from, to, n) => { ops.move++; rows.splice(to, 0, ...rows.splice(from, n)) },
+    setProperty: (i, k, v) => { ops.set++; rows[i] = { ...rows[i], [k]: v } },
+  }
+}
+const synced = (items, model = fakeModel()) => { syncModel(model, items); return model }
+const shown = (model) => model.rows.map((r) => [r.key, JSON.parse(r.json)])
+
+test("gives each item a key no other has", () => {
+  assert.deepEqual(itemKeys([{ key: "a" }, { key: "b" }, { key: "a" }, {}, null]), ["a", "b", "a#1", "#3", "#4"])
+  assert.deepEqual(itemKeys(null), [])
+})
+
+test("fills an empty model with the items", () => {
+  const items = [{ key: "group:local", kind: "group" }, { key: "space:s1", row: { id: "s1" } }]
+  assert.deepEqual(shown(synced(items)), items.map((item) => [item.key, item]))
+})
+
+test("updates only the rows that changed, keeping every row", () => {
+  const before = [{ key: "space:s1", row: { title: "⠋ x" } }, { key: "space:s2", row: { title: "y" } }]
+  const model = synced(before)
+  model.ops.insert = 0
+  const after = [{ key: "space:s1", row: { title: "⠙ x" } }, { key: "space:s2", row: { title: "y" } }]
+  synced(after, model)
+  assert.deepEqual(model.ops, { insert: 0, remove: 0, move: 0, set: 1 })
+  assert.deepEqual(shown(model), after.map((item) => [item.key, item]))
+})
+
+test("leaves the model as it is when nothing changed", () => {
+  const items = [{ key: "a", n: 1 }, { key: "b", n: 2 }]
+  const model = synced(items)
+  model.ops.insert = 0
+  synced(JSON.parse(JSON.stringify(items)), model)
+  assert.deepEqual(model.ops, { insert: 0, remove: 0, move: 0, set: 0 })
+})
+
+test("moves, removes and inserts rows to match a new order", () => {
+  const key = (k) => ({ key: k })
+  const model = synced(["a", "b", "c", "d"].map(key))
+  model.ops.insert = 0
+  synced(["d", "a", "e", "c"].map(key), model)
+  assert.deepEqual(model.rows.map((r) => r.key), ["d", "a", "e", "c"])
+  assert.deepEqual(model.ops, { insert: 1, remove: 1, move: 1, set: 0 })
+  synced([], model)
+  assert.equal(model.count, 0)
 })

@@ -197,6 +197,27 @@ Item {
     root.dragDy = 0
   }
 
+  // The shown items, kept in place as `space watch` updates them (see
+  // Spaces.syncModel), so a row isn't remade each time its space changes.
+  ListModel {
+    id: entries
+  }
+
+  function syncEntries() {
+    Spaces.syncModel(entries, root.sidebar ? root.sidebar.shownItems : [])
+  }
+
+  onSidebarChanged: root.syncEntries()
+
+  Connections {
+    target: root.sidebar
+    function onShownItemsChanged() { root.syncEntries() }
+  }
+
+  // Set while a drop moves the rows, so the ones aside jump to their new
+  // places rather than sliding back from the old.
+  property bool settling: false
+
   function reveal() {
     if (root.sidebar.selectedItemIndex >= 0) list.positionViewAtIndex(root.sidebar.selectedItemIndex, ListView.Contain)
   }
@@ -368,7 +389,7 @@ Item {
     ListView {
       id: list
       anchors.fill: parent
-      model: root.sidebar.shownItems
+      model: entries
       clip: true
       spacing: 0
       boundsBehavior: Flickable.StopAtBounds
@@ -376,8 +397,9 @@ Item {
 
         delegate: Item {
           id: entryItem
-          required property var modelData
+          required property string json
           required property int index
+          readonly property var modelData: JSON.parse(json)
 
           readonly property string kind: modelData.kind || "space"
           readonly property bool isGroup: kind === "group"
@@ -422,7 +444,7 @@ Item {
           readonly property var space: isSpace && root.hasWidgets ? Spaces.publicSpaceRow(row) : null
           // Aside, to open the gap a dragged row would drop into.
           property real shift: isSpace ? Spaces.dragShift(index, root.dragFrom, root.dragTo, root.pitch) : 0
-          Behavior on shift { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on shift { enabled: !root.settling; NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
 
           width: ListView.view.width
           height: isGroup ? root.groupHeaderHeight + groupTopGap
@@ -905,9 +927,11 @@ Item {
                 var items = root.sidebar.shownItems
                 var fromId = items[from] && items[from].row ? items[from].row.id : ""
                 var toId = items[to] && items[to].row ? items[to].row.id : ""
+                // The rows move to the new order as the drag ends, in one go.
+                root.settling = true
+                if (fromId && toId && fromId !== toId) root.sidebar.reorderById(fromId, toId)
                 root.endDrag()
-                // Later: the new order makes new rows, this one among them.
-                if (fromId && toId && fromId !== toId) Qt.callLater(root.sidebar.reorderById, fromId, toId)
+                root.settling = false
               }
               onCanceled: if (entryItem.dragged) root.endDrag()
               onClicked: function(mouse) {
@@ -997,6 +1021,9 @@ Item {
     return { over: true, space: entry && entry.isSpace && entry.row ? String(entry.row.id || "") : "" }
   }
 
-  Component.onCompleted: if (root.windowDrag && root.screen) root.windowDrag.addTarget(root.screen.name, root)
+  Component.onCompleted: {
+    root.syncEntries()
+    if (root.windowDrag && root.screen) root.windowDrag.addTarget(root.screen.name, root)
+  }
   Component.onDestruction: if (root.windowDrag && root.screen) root.windowDrag.removeTarget(root.screen.name, root)
 }
