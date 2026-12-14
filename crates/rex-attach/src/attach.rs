@@ -6,22 +6,28 @@
 //!   any outer terminal or proxy stays in sync across reconnects.
 //! - Advertises a resume command via OSC 7577 when `AttachHooks::restore_argv`
 //!   returns one and `OSC7577_TOKEN` is set in the environment.
+//! - Claims the block (`session.own_block`) and opens what `rex open` run in it
+//!   asks for through `AttachHooks::open_url`.
 //! - Exits immediately if Rex confirms the block is gone, while staying open
 //!   and reconnecting with backoff if the server is temporarily unreachable.
 
 use std::fs;
 use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rawtty::{HupPipe, RawGuard, WinchPipe, get_winsize, write_all_fd};
 use rex_client::{
-    BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, ProcessInfo,
-    ProgramStatusRecord, RexControl, SessionEvent, open_terminal_stream,
+    BlockEvent, BlockProcess, CONTROL_TIMEOUT, Endpoint, Event, Message, PerformRequest,
+    ProcessInfo, ProgramStatusRecord, RexControl, SessionEvent, open_terminal_stream,
 };
 use rustix::event::{self, PollFd, PollFlags, Timespec};
 use rustix::io::Errno;
+use serde_json::Value;
 
 use crate::error::{Error, Result, TerminalContext};
 use crate::lookup::{AttachLookup, connect_for_attach, destroy_if_empty, find_block_session};
@@ -110,6 +116,36 @@ pub trait AttachHooks {
     fn should_close_on_hangup(&self) -> bool {
         true
     }
+
+    /// Opens `url` on this machine, for `rex open` run in the attached block.
+    /// Return a message for `rex open` to print if it can't. The default is
+    /// [`open_with_system`].
+    fn open_url(&mut self, url: &str) -> std::result::Result<(), String> {
+        open_with_system(url)
+    }
+}
+
+/// Opens `url` with `open` on macOS and `xdg-open` elsewhere, without waiting
+/// for it. It runs in its own process group, so that closing the terminal
+/// doesn't take a browser it started down with it.
+pub fn open_with_system(url: &str) -> std::result::Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|err| format!("can't run {program}: {err}"))?;
+    // A browser that wasn't running yet can keep the opener waiting for as
+    // long as it stays open.
+    thread::spawn(move || child.wait());
+    Ok(())
 }
 
 /// Default no-op [`AttachHooks`] implementation.
@@ -216,6 +252,9 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
     let stdin = io::stdin();
 
     'reconnect: loop {
+        // Owning the block makes `rex open` run in it come to this client.
+        let _ = ctrl.own_block(&session_id, &block_id);
+
         // Seed process, cwd, and status before opening the data stream.
         if let Ok(process) = ctrl.block_process(&session_id, &block_id) {
             tracker.apply_process(&process);
@@ -295,6 +334,10 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
         let mut outcome: Option<LoopOutcome> = None;
         let mut state_dirty = false;
         for ev in ctrl.take_events() {
+            if let Event::PerformRequested(req) = &ev {
+                answer_perform(&mut ctrl, req, opts.endpoint.is_remote(), hooks);
+                continue;
+            }
             let ev_out = tracker.apply_event(&ev);
             if !ev_out.osc_7501.is_empty() {
                 let _ = write_all_fd(io::stdout(), &ev_out.osc_7501);
@@ -335,6 +378,9 @@ pub fn run_with_hooks(opts: AttachOptions, hooks: &mut dyn AttachHooks) -> Resul
                 loop {
                     match ctrl.try_next_event() {
                         Ok(None) => break,
+                        Ok(Some(Event::PerformRequested(req))) => {
+                            answer_perform(&mut ctrl, &req, opts.endpoint.is_remote(), hooks);
+                        }
                         Ok(Some(event)) => {
                             if let Some(exit) = handle_event(&event, &mut tracker, hooks) {
                                 outcome = Some(LoopOutcome::from(exit));
@@ -514,6 +560,19 @@ fn initial_connect(
             } => return Ok(Some((*ctrl, session_id, block_id))),
             AttachLookup::NotFound(msg) => return Err(Error::NotFound(msg)),
             AttachLookup::Unreachable(err) if !wait_when_offline => return Err(err.into()),
+            AttachLookup::Unreachable(rex_client::Error::SshRefused { reason, .. }) => {
+                if wait_while_refused(
+                    endpoint,
+                    &reason,
+                    is_tty,
+                    close_on_hangup,
+                    client_label,
+                    hup,
+                ) {
+                    return Ok(None);
+                }
+                attempt = 0;
+            }
             AttachLookup::Unreachable(_) => {
                 if !announced && is_tty {
                     let msg =
@@ -559,16 +618,31 @@ fn reconnect_loop(
             }
             return ReconnectResult::Done;
         }
-        let Ok(mut next_ctrl) = RexControl::connect(endpoint, Some(CONTROL_TIMEOUT)) else {
-            if !announced && is_tty && attempt >= 2 {
-                let msg = format!(
-                    "\r\n[{}] connection lost, reconnecting...\r\n",
-                    hooks.client_label()
-                );
-                let _ = write_all_fd(io::stdout(), msg.as_bytes());
-                announced = true;
+        let mut next_ctrl = match RexControl::connect(endpoint, Some(CONTROL_TIMEOUT)) {
+            Ok(ctrl) => ctrl,
+            Err(rex_client::Error::SshRefused { reason, .. }) => {
+                let label = hooks.client_label().to_string();
+                if wait_while_refused(endpoint, &reason, is_tty, close_on_hangup, &label, hup) {
+                    if close_on_hangup && hooks.should_close_on_hangup() {
+                        let _ =
+                            close_block(endpoint, Some(session_id), block_id, keep_empty_session);
+                    }
+                    return ReconnectResult::Done;
+                }
+                attempt = 0;
+                continue;
             }
-            continue;
+            Err(_) => {
+                if !announced && is_tty && attempt >= 2 {
+                    let msg = format!(
+                        "\r\n[{}] connection lost, reconnecting...\r\n",
+                        hooks.client_label()
+                    );
+                    let _ = write_all_fd(io::stdout(), msg.as_bytes());
+                    announced = true;
+                }
+                continue;
+            }
         };
         match next_ctrl.attach_session(session_id) {
             Ok(view) if view.contains_block(block_id) => {
@@ -690,6 +764,65 @@ fn wait_for_retry_or_exit(
     close_on_hangup: bool,
     duration: Duration,
 ) -> bool {
+    wait_between_attempts(hup, is_tty, close_on_hangup, duration) == Waited::Exit
+}
+
+/// How a wait between attempts ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Waited {
+    Elapsed,
+    /// The user pressed Enter.
+    Enter,
+    /// The window closed, stdin reached EOF, or the user pressed `Ctrl+\`
+    /// (when not `--close-on-hangup`).
+    Exit,
+}
+
+/// How often a terminal waiting on a refused ssh login checks whether another
+/// process has logged in since.
+const REFUSED_CHECK: Duration = Duration::from_secs(2);
+
+/// Waits while ssh logins to `endpoint` stay refused, so that reconnecting
+/// doesn't bring the key agent's prompt back by itself: until a login
+/// elsewhere succeeds, or the user presses Enter to log in again. Returns
+/// `true` if the window closed instead.
+fn wait_while_refused(
+    endpoint: &Endpoint,
+    reason: &str,
+    is_tty: bool,
+    close_on_hangup: bool,
+    client_label: &str,
+    hup: &HupPipe,
+) -> bool {
+    if is_tty {
+        let msg = format!(
+            "\r\n[{client_label}] Can't log in to {endpoint}: {reason}. Press Enter to try again.\r\n"
+        );
+        let _ = write_all_fd(io::stdout(), msg.as_bytes());
+    }
+    loop {
+        match wait_between_attempts(hup, is_tty, close_on_hangup, REFUSED_CHECK) {
+            Waited::Exit => return true,
+            Waited::Enter => {
+                // Whatever it says, the next connection attempt reports it.
+                let _ = rex_client::ssh_login(endpoint, Some(CONTROL_TIMEOUT));
+                return false;
+            }
+            Waited::Elapsed => {
+                if rex_client::ssh_refusal(endpoint).is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+fn wait_between_attempts(
+    hup: &HupPipe,
+    is_tty: bool,
+    close_on_hangup: bool,
+    duration: Duration,
+) -> Waited {
     let stdin = io::stdin();
     let timeout = Timespec::try_from(duration).ok();
     let (hup_ready, stdin_ready) = if is_tty {
@@ -698,7 +831,7 @@ fn wait_for_retry_or_exit(
             PollFd::new(&stdin, PollFlags::IN),
         ];
         if !matches!(event::poll(&mut fds, timeout.as_ref()), Ok(1..)) {
-            return false;
+            return Waited::Elapsed;
         }
         (
             fds[0].revents().contains(PollFlags::IN),
@@ -709,23 +842,26 @@ fn wait_for_retry_or_exit(
     } else {
         let mut fds = [PollFd::new(hup, PollFlags::IN)];
         if !matches!(event::poll(&mut fds, timeout.as_ref()), Ok(1..)) {
-            return false;
+            return Waited::Elapsed;
         }
         (fds[0].revents().contains(PollFlags::IN), false)
     };
     if hup_ready {
-        return true;
+        return Waited::Exit;
     }
     if stdin_ready {
         let mut buf = [0u8; 64];
         let Ok(n @ 1..) = rustix::io::read(&stdin, &mut buf[..]) else {
-            return true;
+            return Waited::Exit;
         };
         if !close_on_hangup && buf[..n].contains(&0x1c) {
-            return true;
+            return Waited::Exit;
+        }
+        if buf[..n].iter().any(|b| matches!(b, b'\r' | b'\n')) {
+            return Waited::Enter;
         }
     }
-    false
+    Waited::Elapsed
 }
 
 fn forward_data(
@@ -758,6 +894,71 @@ fn handle_event(
         hooks.on_block_state(&tracker.state);
     }
     outcome.exit
+}
+
+/// The action `rex open` asks the block's owner to perform.
+const OPEN_URL_ACTION: &str = "client.url.open";
+
+/// Performs what another client asked of this one, and answers it.
+fn answer_perform(
+    ctrl: &mut RexControl,
+    req: &PerformRequest,
+    remote: bool,
+    hooks: &mut dyn AttachHooks,
+) {
+    let result = if req.action == OPEN_URL_ACTION {
+        url_to_open(&req.args, remote, hooks.client_label())
+            .and_then(|url| hooks.open_url(url).map_err(|message| ("internal", message)))
+    } else {
+        Err((
+            "not_found",
+            format!("{} doesn't offer {}", hooks.client_label(), req.action),
+        ))
+    };
+    let _ = ctrl.send_reply(
+        &req.call_id,
+        match &result {
+            Ok(()) => Ok(Value::Null),
+            Err((code, message)) => Err((code, message.as_str())),
+        },
+    );
+}
+
+/// The URL a `client.url.open` request asks for, if this client will open
+/// it. A remote server may only ask for web and mail links: its file URLs
+/// name files on its machine, and other schemes could start any program
+/// registered for them here.
+fn url_to_open<'a>(
+    args: &'a Value,
+    remote: bool,
+    label: &str,
+) -> std::result::Result<&'a str, (&'static str, String)> {
+    let Some(url) = args.get("url").and_then(Value::as_str) else {
+        return Err(("bad_request", "no url to open".into()));
+    };
+    let scheme = url
+        .split_once(':')
+        .map(|(scheme, _)| scheme.to_ascii_lowercase())
+        .filter(|s| {
+            s.starts_with(|c: char| c.is_ascii_alphabetic())
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    match scheme.as_deref() {
+        None => Err(("bad_request", format!("{url} is not a URL"))),
+        Some(_) if !remote => Ok(url),
+        Some("http" | "https" | "mailto") => Ok(url),
+        Some("file") => Err((
+            "not_supported",
+            format!("{label} can't open files from a remote Rex server yet"),
+        )),
+        Some(scheme) => Err((
+            "refused",
+            format!(
+                "{label} opens only http, https and mailto links from a remote Rex server, not {scheme}:"
+            ),
+        )),
+    }
 }
 
 /// Emits an OSC 7577 resume report without `cwd` (attach's own cwd is local,
@@ -1004,7 +1205,38 @@ impl BlockTracker {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn opens_any_url_from_a_local_server_but_only_web_links_from_a_remote_one() {
+        let open = |url: &str, remote| {
+            url_to_open(&json!({ "url": url }), remote, "rex-attach")
+                .map(String::from)
+                .map_err(|(code, _)| code)
+        };
+        for url in [
+            "https://example.com",
+            "http://localhost:3000/callback",
+            "mailto:a@example.com",
+        ] {
+            assert_eq!(open(url, false), Ok(url.into()));
+            assert_eq!(open(url, true), Ok(url.into()));
+        }
+        assert_eq!(
+            open("file:///tmp/report.pdf", false),
+            Ok("file:///tmp/report.pdf".into())
+        );
+        assert_eq!(open("file:///tmp/report.pdf", true), Err("not_supported"));
+        assert_eq!(open("ssh://example.com", true), Err("refused"));
+        assert_eq!(open("--help", false), Err("bad_request"));
+        assert_eq!(open("no scheme", false), Err("bad_request"));
+        assert_eq!(
+            url_to_open(&json!({}), false, "rex-attach").map_err(|(code, _)| code),
+            Err("bad_request")
+        );
+    }
 
     fn in_block(event: BlockEvent) -> Event {
         Event::Session {

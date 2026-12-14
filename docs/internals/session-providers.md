@@ -119,6 +119,34 @@ When any group file exists (or any space has `meta.group`), the sidebar groups u
 
 Spaces keeps each group's spaces together in its one order (this computer's, then reported groups by `order`, label and id, then unreported groups by id), so `space next`, `space prev` and `space go --nth` walk the spaces as the sidebar shows them. The sidebar only adds headers where the group changes; it never reorders spaces itself. See [Order](../guide/cli.md#order).
 
+## Running commands where a space lives (`meta.exec`)
+
+A script that works on a space's folder, such as one that reads its git branch or adds a worktree, has to run there: on this computer, or on the machine a remote space is on. Rather than each script learning every provider's hosts and how to reach them, a provider tags each remote space with `meta.exec`, the start of a command that runs one there:
+
+```json
+{ "exec": ["space", "rex", "exec", "hal-1"] }
+```
+
+A script adds `--cwd <dir>` if it likes, then `--` and the command, and runs that. Without `meta.exec`, the space is on this computer, and the script runs the command itself:
+
+```sh
+exec_prefix=$(space meta get -s "$SPACE_ID" exec 2>/dev/null | jq -r '.[]?')
+mapfile -t prefix <<<"$exec_prefix"
+if [[ -n $exec_prefix ]]; then
+  "${prefix[@]}" --cwd "$SPACE_DIR" -- git rev-parse --abbrev-ref HEAD
+else
+  git -C "$SPACE_DIR" rev-parse --abbrev-ref HEAD
+fi
+```
+
+What a provider's command must do:
+
+- Take `[--cwd <dir>] -- <cmd...>` after the prefix. `<dir>` is a path on that machine, and without it the command runs in that machine's home.
+- Run `<cmd...>` as given, without a shell, with its stdin closed. Its stdout and stderr come through as they are.
+- Exit with the command's exit code, or fail before running it, saying why.
+
+Spaces never reads `meta.exec`: it's a convention between providers and scripts. `space herdr exec` runs the command through `hc exec`, which ends it after 10 minutes, and `space rex exec` runs it over the host's ssh login.
+
 ## Adding hosts from the sidebar (`providers/<id>.json`)
 
 A provider that can discover and add hosts offers it while it runs, so the sidebar can do it without knowing what a host is to that provider or assuming SSH. It atomically writes `$XDG_RUNTIME_DIR/omarchy-spaces/providers/<id>.json` (mode `0600`) with `space_session::write_provider_report`:

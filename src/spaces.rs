@@ -44,6 +44,11 @@ pub struct Entry {
     /// it started before that. New terminals in it open here.
     #[serde(flatten)]
     pub folder: Option<Folder>,
+    /// Whether `folder` came from a remote terminal (so even if the same path
+    /// exists locally, e.g. `/home/<user>`, it still follows that remote
+    /// terminal as it changes directories rather than freezing as a local dir).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folder_remote: bool,
     /// The address of the terminal window it follows: its first one, kept
     /// while that window lives, so the name doesn't change with focus.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,7 +62,9 @@ pub struct Entry {
     /// The names you gave its tabs, by what their workspaces are numbered, as
     /// every monitor has its own tab 3 (3 and 13). A tab without one is called
     /// after its most recently focused window. A name lasts as long as its
-    /// tab: when Hyprland drops the workspace, the name goes with it.
+    /// tab: when Hyprland drops the workspace, the name goes with it. Except
+    /// that a space left empty keeps that of the tab it was left on, for when
+    /// you go back to it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tabs: BTreeMap<u8, String>,
     /// Being closed (`space close`): it ends as soon as Hyprland no longer

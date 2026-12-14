@@ -1977,6 +1977,31 @@ fn restore_picks_up_conversations_where_they_were() {
 }
 
 #[test]
+fn restore_opens_the_programs_the_config_names_again() {
+    let id = "be6fb713-2beb-4233-86c2-266ee407ec56";
+    for config in ["", "[restore]\nprograms = [\"lazygit\"]\n"] {
+        let env = Env::new();
+        let notes = env.dir("notes");
+        env.write_config(config);
+        fs::create_dir_all(env.state()).unwrap();
+        let talk = json!({ "agent": "claude", "id": id, "folder": notes });
+        let saved = json!({ "instance": "before", "spaces": [{ "windows": [
+            { "tab": 1, "terminal": { "folder": notes, "program": "nvim" } },
+            { "tab": 2, "terminal": { "folder": notes, "program": "lazygit" } },
+            { "tab": 3, "terminal": { "folder": notes, "program": "rm" } },
+            { "tab": 4, "terminal": { "folder": notes, "program": "nvim",
+              "conversation": talk } },
+        ] }] });
+        fs::write(env.state().join("session.json"), saved.to_string()).unwrap();
+        env.ok(&["restore"]);
+        let noted = |file: &str| fs::read_to_string(env.home().join(file)).unwrap();
+        let nvim = if config.is_empty() { r#"["nvim"]"# } else { "" };
+        assert_eq!(noted("runs"), format!("{nvim}\n[\"lazygit\"]\n\n\n"));
+        assert_eq!(noted("resumed"), format!("\n\n\nclaude {id}\n"));
+    }
+}
+
+#[test]
 fn restore_opens_the_browsers_windows_among_the_terminals() {
     let env = Env::new();
     let notes = env.dir("notes");
@@ -2411,6 +2436,153 @@ fn spaces_stay_until_closed_and_keep_the_order_they_were_made_in() {
     // Its id isn't another's.
     env.ok(&["new"]);
     assert_eq!(env.active(), "s3:1");
+}
+
+/// A space `mail` of two named tabs, `ren` beside it, and mail's windows.
+fn two_named_tabs(env: &Env) -> (String, String) {
+    env.add_terminal("s1:1", &env.dir("ren"));
+    let first = env.add_terminal("s2:1", &env.dir("mail"));
+    let second = env.add_window("s2:2");
+    env.ok(&["go", "mail"]);
+    env.ok(&["tab", "rename", "s2:1", "Telegram"]);
+    env.ok(&["tab", "rename", "s2:2", "server"]);
+    (first, second)
+}
+
+fn stored(env: &Env) -> String {
+    fs::read_to_string(env.state().join("spaces.json")).unwrap()
+}
+
+#[test]
+fn an_empty_space_keeps_the_name_of_the_tab_it_was_left_on() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+
+    // Left on its first tab: its windows closing leaves it empty.
+    env.ok(&["tab", "go", "1"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    assert_eq!(env.ls_json()[2]["windows"], json!([]));
+    let store = stored(&env);
+    assert!(
+        store.contains("Telegram") && !store.contains("server"),
+        "{store}"
+    );
+
+    // Going back opens an empty first tab, with its name.
+    env.ok(&["go", "mail"]);
+    assert_eq!(env.active(), "s2:1");
+    assert_eq!(env.tab_names(2), json!({ "s2:1": "Telegram" }));
+}
+
+#[test]
+fn an_empty_space_left_on_another_tab_brings_back_that_tab_with_its_name() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+
+    env.ok(&["tab", "go", "2"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    env.ls_json();
+    let store = stored(&env);
+    assert!(
+        store.contains("server") && !store.contains("Telegram"),
+        "{store}"
+    );
+
+    // You land where you left it, which is the first tab now.
+    env.ok(&["go", "mail"]);
+    env.ok(&["renumber"]);
+    assert_eq!(env.active(), "s2:1");
+    assert_eq!(env.tab_names(2), json!({ "s2:1": "server" }));
+    let store = stored(&env);
+    assert!(!store.contains("Telegram"), "{store}");
+}
+
+#[test]
+fn a_tab_sent_into_an_empty_space_does_not_take_the_name_it_kept() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+    env.ok(&["tab", "go", "1"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    assert!(stored(&env).contains("Telegram"));
+
+    env.ok(&["tab", "send", "s1:1", "mail"]);
+    assert_eq!(env.active(), "s2:1");
+    assert_eq!(env.tab_names(2), json!({}));
+    assert!(!stored(&env).contains("Telegram"), "{}", stored(&env));
+}
+
+#[test]
+fn an_empty_space_whose_left_on_tab_ended_earlier_keeps_no_wrong_name() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+    env.ok(&["tab", "go", "2"]);
+    env.ok(&["go", "ren"]);
+
+    // Tab 2 ends while tab 1 is open, then tab 1 does.
+    env.close_window(&second);
+    env.ok(&["renumber"]);
+    env.ls_json();
+    env.close_window(&first);
+    env.ls_json();
+    // The visit is to a tab with no name now, so nothing is kept.
+    let store = stored(&env);
+    assert!(
+        !store.contains("server") && !store.contains("Telegram"),
+        "{store}"
+    );
+
+    env.ok(&["go", "mail"]);
+    env.ok(&["renumber"]);
+    assert_eq!(env.tab_names(2), json!({}));
+    assert!(!stored(&env).contains("Telegram"), "{}", stored(&env));
+}
+
+#[test]
+fn home_does_not_keep_a_tab_name_when_it_empties() {
+    let env = Env::new();
+    let mail = env.add_window("3");
+    env.add_terminal("s1:1", &env.dir("ren"));
+    env.set_active("3");
+    env.ok(&["tab", "rename", "home:3", "mail"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&mail);
+
+    env.ok(&["go", "home"]);
+    assert_eq!(env.tab_names(0), json!({}));
+    assert!(!stored(&env).contains("mail"), "{}", stored(&env));
+}
+
+#[test]
+fn a_new_tab_with_a_name_in_an_empty_space_gets_that_name() {
+    let env = Env::new();
+    let (first, second) = two_named_tabs(&env);
+    env.ok(&["tab", "go", "1"]);
+    env.ok(&["go", "ren"]);
+    env.close_window(&first);
+    env.close_window(&second);
+    env.ls_json();
+
+    env.ok(&["tab", "new", "--space", "mail", "--name", "fresh"]);
+    assert_eq!(env.tab_names(2), json!({ "s2:1": "fresh" }));
+}
+
+#[test]
+fn an_empty_space_with_no_visit_keeps_no_name() {
+    let env = Env::new();
+    let window = env.add_terminal("s1:1", &env.dir("ren"));
+    env.ok(&["tab", "rename", "s1:1", "Telegram"]);
+    assert_eq!(env.tab_names(1), json!({ "s1:1": "Telegram" }));
+
+    // Never gone to, so there's no telling which tab you'd go back to.
+    env.close_window(&window);
+    env.ls_json();
+    assert!(!stored(&env).contains("Telegram"), "{}", stored(&env));
 }
 
 #[test]
@@ -4050,9 +4222,10 @@ fn the_plugin_has_the_same_version_as_space() {
     }
 }
 
-/// A stand-in `space-rex` to pack into a release beside `space`.
-fn fake_space_rex(dir: &Path, says: &str) -> PathBuf {
-    let path = dir.join("rex/space-rex");
+/// A stand-in provider binary (`space-rex` or `space-herdr`) to pack into a
+/// release beside `space`.
+fn fake_provider(dir: &Path, name: &str, says: &str) -> PathBuf {
+    let path = dir.join(format!("{name}/space-{name}"));
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, format!("#!/bin/sh\necho '{says}'\n")).unwrap();
     fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -4085,6 +4258,8 @@ fn install_takes_the_release_of_the_plugins_version() {
     let installed = home.join(".local/bin/space");
     let rex = home.join(".local/bin/space-rex");
     let unit = home.join(".local/share/systemd/user/space-rex.service");
+    let herdr = home.join(".local/bin/space-herdr");
+    let herdr_unit = home.join(".local/share/systemd/user/space-herdr.service");
     let release = tmp.path().join(format!("v{version}"));
     let arch = std::env::consts::ARCH;
     let stubs = tmp.path().join("stubs");
@@ -4143,7 +4318,8 @@ fn install_takes_the_release_of_the_plugins_version() {
 
     let package = Command::new(root.join("scripts/package.sh"))
         .arg(env!("CARGO_BIN_EXE_space"))
-        .arg(fake_space_rex(tmp.path(), "space-rex"))
+        .arg(fake_provider(tmp.path(), "rex", "space-rex"))
+        .arg(fake_provider(tmp.path(), "herdr", "space-herdr"))
         .arg(arch)
         .arg(&release)
         .output()
@@ -4158,12 +4334,18 @@ fn install_takes_the_release_of_the_plugins_version() {
             format!("space {version}\n")
         );
     }
-    // `space-rex` comes with it, and its unit, which nothing turns on.
+    // `space-rex` and `space-herdr` come with it, and their units, which nothing turns on.
     assert!(fs::read_to_string(&rex).unwrap().contains("space-rex"));
     let service = fs::read_to_string(&unit).unwrap();
     assert!(
         service.contains("ExecStart=%h/.local/bin/space-rex daemon"),
         "{service}"
+    );
+    assert!(fs::read_to_string(&herdr).unwrap().contains("space-herdr"));
+    let hservice = fs::read_to_string(&herdr_unit).unwrap();
+    assert!(
+        hservice.contains("ExecStart=%h/.local/bin/space-herdr daemon"),
+        "{hservice}"
     );
     assert_eq!(fs::read_to_string(&log).unwrap_or_default(), "");
 
@@ -4196,9 +4378,15 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         fs::write(plugin.join("manifest.json"), text).unwrap();
     };
     let pack = |ver: &str, bin: &Path| {
-        let rex = fake_space_rex(
+        let rex = fake_provider(
             &tmp.path().join(format!("rex-{ver}")),
+            "rex",
             &format!("space-rex {ver}"),
+        );
+        let herdr = fake_provider(
+            &tmp.path().join(format!("herdr-{ver}")),
+            "herdr",
+            &format!("space-herdr {ver}"),
         );
         let release = tmp.path().join(format!("v{ver}"));
         let stage = tmp.path().join(format!("stage-{ver}"));
@@ -4222,6 +4410,12 @@ fn install_update_replaces_only_its_own_outdated_binary() {
             stage.join("sessions/rex/systemd/space-rex.service"),
         )
         .unwrap();
+        fs::create_dir_all(stage.join("sessions/herdr/systemd")).unwrap();
+        fs::copy(
+            root.join("sessions/herdr/systemd/space-herdr.service"),
+            stage.join("sessions/herdr/systemd/space-herdr.service"),
+        )
+        .unwrap();
         fs::write(
             stage.join("manifest.json"),
             format!("{{\n  \"version\": \"{ver}\",\n  \"id\": \"com.t4t5.spaces\"\n}}\n"),
@@ -4231,6 +4425,7 @@ fn install_update_replaces_only_its_own_outdated_binary() {
             .arg(stage.join("scripts/package.sh"))
             .arg(bin)
             .arg(&rex)
+            .arg(&herdr)
             .arg(arch)
             .arg(&release)
             .output()
@@ -4238,6 +4433,7 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         assert!(out.status.success(), "{out:?}");
     };
     let rex = home.join(".local/bin/space-rex");
+    let herdr = home.join(".local/bin/space-herdr");
     let stubs = tmp.path().join("stubs");
     let log = tmp.path().join("log");
     // As if you had turned the daemon on.
@@ -4305,25 +4501,28 @@ fn install_update_replaces_only_its_own_outdated_binary() {
         String::from_utf8_lossy(&space.stdout),
         format!("space {version}\n")
     );
-    // `space-rex` with it, and the daemon you turned on runs the new one.
+    // `space-rex` and `space-herdr` with it, and any daemon you turned on runs the new one.
     let said = fs::read_to_string(&rex).unwrap();
     assert!(said.contains(&format!("space-rex {version}")), "{said}");
+    let hsaid = fs::read_to_string(&herdr).unwrap();
+    assert!(hsaid.contains(&format!("space-herdr {version}")), "{hsaid}");
     let did = fs::read_to_string(&log).unwrap();
     assert!(
-        did.ends_with(
-            "systemctl --user daemon-reload\nsystemctl --user restart space-rex.service\n"
-        ),
+        did.contains("systemctl --user restart space-rex.service\n")
+            && did.contains("systemctl --user restart space-herdr.service\n"),
         "{did}"
     );
 
-    // A `space-rex` of your own stays, while `space` still updates.
+    // A `space-rex` or `space-herdr` of your own stays, while `space` still updates.
     fs::write(&rex, "#!/bin/sh\necho 'space-rex mine'\n").unwrap();
+    fs::write(&herdr, "#!/bin/sh\necho 'space-herdr mine'\n").unwrap();
     fs::write(&log, "").unwrap();
     set_manifest("0.0.1");
     let updated = run_install(&["--update"]);
     assert!(updated.status.success(), "{updated:?}");
     assert!(String::from_utf8_lossy(&updated.stdout).contains("Installed space 0.0.1"));
     assert!(fs::read_to_string(&rex).unwrap().contains("mine"));
+    assert!(fs::read_to_string(&herdr).unwrap().contains("mine"));
     assert_eq!(fs::read_to_string(&log).unwrap(), "");
 
     // User replaces `~/.local/bin/space` with a local/source build: `--update` leaves it alone.
@@ -4445,7 +4644,8 @@ fn install_setup_replaces_omarchys_menu_and_workspaces_once() {
 
     let package = Command::new(root.join("scripts/package.sh"))
         .arg(env!("CARGO_BIN_EXE_space"))
-        .arg(fake_space_rex(tmp.path(), "space-rex"))
+        .arg(fake_provider(tmp.path(), "rex", "space-rex"))
+        .arg(fake_provider(tmp.path(), "herdr", "space-herdr"))
         .arg(std::env::consts::ARCH)
         .arg(tmp.path().join(format!("v{version}")))
         .output()
@@ -4511,8 +4711,18 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
     let space = home.join(".local/bin/space");
     let rex = home.join(".local/bin/space-rex");
     let unit = home.join(".local/share/systemd/user/space-rex.service");
+    let herdr = home.join(".local/bin/space-herdr");
+    let herdr_unit = home.join(".local/share/systemd/user/space-herdr.service");
     let mine = home.join(".config/omarchy-spaces/config.toml");
-    for dir in [&link, &skill_link, &config, &space, &unit, &mine] {
+    for dir in [
+        &link,
+        &skill_link,
+        &config,
+        &space,
+        &unit,
+        &herdr_unit,
+        &mine,
+    ] {
         fs::create_dir_all(dir.parent().unwrap()).unwrap();
     }
     fs::create_dir_all(&state).unwrap();
@@ -4528,10 +4738,14 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     };
     stub("omarchy", "");
-    // The daemon runs from the unit install.sh put there.
+    // The daemons run from the units install.sh put there.
     stub(
         "systemctl",
-        &format!("[[ $2 == show ]] && echo '{}'", unit.display()),
+        &format!(
+            "if [[ $2 == show ]]; then case $5 in space-rex.service) echo '{}' ;; space-herdr.service) echo '{}' ;; esac; fi",
+            unit.display(),
+            herdr_unit.display(),
+        ),
     );
     let clients = json!([
         { "address": "0x1", "workspace": { "name": "s1:2" } },
@@ -4567,6 +4781,12 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         let sum = sum.split_whitespace().next().unwrap();
         fs::write(state.join("installed-rex"), format!("{sum}\n")).unwrap();
         fs::write(&unit, "[Service]\n").unwrap();
+        fs::write(&herdr, "#!/bin/sh\necho space-herdr\n").unwrap();
+        let sum = Command::new("sha256sum").arg(&herdr).output().unwrap();
+        let sum = String::from_utf8(sum.stdout).unwrap();
+        let sum = sum.split_whitespace().next().unwrap();
+        fs::write(state.join("installed-herdr"), format!("{sum}\n")).unwrap();
+        fs::write(&herdr_unit, "[Service]\n").unwrap();
         fs::write(state.join("bar"), "replace\n").unwrap();
     };
     let run = || {
@@ -4625,7 +4845,11 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
         did.contains("systemctl --user disable --now space-rex.service"),
         "{did}"
     );
-    assert!(!rex.exists() && !unit.exists());
+    assert!(
+        did.contains("systemctl --user disable --now space-herdr.service"),
+        "{did}"
+    );
+    assert!(!rex.exists() && !unit.exists() && !herdr.exists() && !herdr_unit.exists());
 
     // But not what it didn't make, nor a bar that kept Omarchy's.
     set_up();
@@ -4634,10 +4858,11 @@ fn uninstall_undoes_the_setup_once_the_plugin_is_gone() {
     fs::write(&link, "-- mine\n").unwrap();
     fs::write(&space, "#!/bin/sh\n# omarchy-spaces, built here\n").unwrap();
     fs::write(&rex, "#!/bin/sh\n# built here\n").unwrap();
+    fs::write(&herdr, "#!/bin/sh\n# built here\n").unwrap();
     fs::remove_file(state.join("bar")).unwrap();
     let did = run();
     assert!(!did.contains("omarchy bar"), "{did}");
-    assert!(link.exists() && space.exists() && rex.exists() && !state.exists());
+    assert!(link.exists() && space.exists() && rex.exists() && herdr.exists() && !state.exists());
 }
 
 #[test]
@@ -5559,7 +5784,7 @@ fn external_status_drives_ls_watch_events_and_clears_on_exit() {
     wait_space_status(Value::Null);
     env.ok(&["status", "clear", "-s", "s1"]);
 
-    // 4. PID-targeted status (Kitty watcher fast-path): needs no Hyprland env,
+    // 4. PID-targeted status: needs no Hyprland env,
     //    matches the window by shell PID, and auto-clears when the process exits.
     env.set_active("1");
     env.event("workspacev2>>1,1");
@@ -5639,104 +5864,6 @@ fn external_status_drives_ls_watch_events_and_clears_on_exit() {
         env.fails(&["status", "set", "working", "-w", "../bad"])
             .contains("window address")
     );
-
-    drop(stream);
-    drop(watch);
-}
-
-#[test]
-fn kitty_socket_osc_7501_drives_ls_watch_and_events() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    let env = Env::new();
-    let app = env.dir("app");
-    let w1 = env.add_terminal("s1:1", &app);
-    env.set_active("1");
-
-    // In tests/cli.rs, `w1`'s fake pid is `1000 + address_num`.
-    let kitty_pid = 1000 + u32::from_str_radix(w1.trim_start_matches("0x"), 16).unwrap();
-    let run_dir = env.root.path().join("run");
-    fs::create_dir_all(&run_dir).unwrap();
-    let sock_path = run_dir.join(format!("omarchy-kitty-{kitty_pid}"));
-    let listener = UnixListener::bind(&sock_path).unwrap();
-
-    // Shared mutable program_status payload returned by the fake Kitty socket.
-    let status_records: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!([
-        { "state": "working", "app": "pi" }
-    ])));
-    let records_bg = status_records.clone();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf);
-            let recs = records_bg.lock().unwrap().clone();
-            // Simulate a Kitty window with two panes (one idle, one running pi)
-            // to verify single-window Kitty pane aggregation too.
-            let ls = json!([{
-                "tabs": [{
-                    "windows": [
-                        { "id": 1, "pid": kitty_pid, "program_status": [] },
-                        { "id": 2, "pid": kitty_pid + 99, "program_status": recs }
-                    ]
-                }]
-            }]);
-            let outer = json!({ "ok": true, "data": ls.to_string() });
-            let frame = format!("\x1bP@kitty-cmd{outer}\x1b\\");
-            let _ = stream.write_all(frame.as_bytes());
-        }
-    });
-
-    // `space ls --json` reads Kitty's OSC 7501 status directly with zero config.
-    let ls: Value = serde_json::from_str(&env.ok(&["ls", "--json"])).unwrap();
-    let s1 = ls["spaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "s1")
-        .unwrap();
-    assert_eq!(s1["status"], "working");
-    assert_eq!(terminals(s1)[0]["terminal"]["status"], "working");
-
-    // `space watch` + `space events` track working -> blocked -> done -> focus clears done.
-    let watch = Watch::start(&env);
-    let stream = Watch::run(env.command(&["events"]));
-    let snap = stream.next_state(Duration::from_secs(3));
-    assert_eq!(snap["type"], "snapshot");
-    let s1 = snap["spaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["id"] == "s1")
-        .unwrap();
-    assert_eq!(s1["status"], "working");
-
-    let wait_status = |want: Value| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            let ev = stream.next_state(left);
-            if ev["type"] == "status.changed" && ev["address"] == w1 && ev["status"] == want {
-                return ev;
-            }
-        }
-        panic!("never saw status.changed to {want} for {w1}");
-    };
-
-    *status_records.lock().unwrap() = json!([
-        { "state": "blocked", "kind": "permission", "app": "pi" }
-    ]);
-    wait_status(json!("waiting"));
-
-    *status_records.lock().unwrap() = json!([{ "state": "done", "app": "pi" }]);
-    let ev = wait_status(json!("done"));
-    assert_eq!(ev["previous"], "waiting");
-
-    // Focusing the window clears `done`.
-    env.event(&format!("activewindowv2>>{}", w1.trim_start_matches("0x")));
-    wait_status(Value::Null);
 
     drop(stream);
     drop(watch);
@@ -7157,4 +7284,213 @@ fn non_terminal_windows_appear_in_ls_events_and_window_ls_with_session() {
     );
     drop(stream);
     drop(watch);
+}
+
+#[test]
+fn remote_space_folder_matching_local_dir_falls_back_to_home_on_launch() {
+    let env = Env::new();
+    let shared = env.dir("Projects/shared");
+    let remote_addr = env.add_terminal("s1:1", &env.home());
+    let remote_pid = 1000 + u32::from_str_radix(remote_addr.trim_start_matches("0x"), 16).unwrap();
+    fs::write(
+        env.cwds().join(format!("{remote_pid}.window")),
+        json!({
+            "folder": shared,
+            "checkout": shared,
+            "remote": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    env.set_active("s1:1");
+    env.ok(&["ls"]);
+
+    // Opening a new tab or space from the remote space must not mistake the
+    // coincidentally existing local path for a local folder.
+    env.ok(&["tab", "new"]);
+    env.set_active("s1:1");
+    env.ok(&["new"]);
+    let home = env.home().display().to_string();
+    assert_eq!(env.launched(2), [home.clone(), home]);
+}
+
+#[test]
+fn custom_menu_entries_stream_live_and_run_in_the_spaces_folder() {
+    let env = Env::new();
+    let app = env.dir("Projects/app");
+    env.add_terminal("s1:1", &app);
+    env.add_terminal("s1:2", &app);
+
+    // A remote space whose reported folder does not exist locally.
+    let remote_addr = env.add_terminal("s2:1", &env.home());
+    let remote_pid = 1000 + u32::from_str_radix(remote_addr.trim_start_matches("0x"), 16).unwrap();
+    fs::write(
+        env.cwds().join(format!("{remote_pid}.window")),
+        json!({
+            "folder": "/srv/remote-repo",
+            "checkout": "/srv/remote-repo",
+            "remote": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // A remote space (even without `meta.group`) whose remote folder also
+    // exists on this computer.
+    let shared_addr = env.add_terminal("s3:1", &env.home());
+    let shared_pid = 1000 + u32::from_str_radix(shared_addr.trim_start_matches("0x"), 16).unwrap();
+    fs::write(
+        env.cwds().join(format!("{shared_pid}.window")),
+        json!({ "folder": app, "checkout": app, "remote": true }).to_string(),
+    )
+    .unwrap();
+
+    env.write_config(&format!(
+        "[[menu.space]]\nlabel = \"Note\"\nicon = \"󰉋\"\nwhen = \"meta.worktree\"\ncommand = '''{NOTE}'''\n\
+         [[menu.space]]\nlabel = \"Missing command\"\n\
+         [[menu.tab]]\nlabel = \"Note tab\"\ncommand = '''{NOTE}'''\n"
+    ));
+
+    // `space watch` includes the valid custom entries and reloads them live.
+    let watch = Watch::run(env.command(&["watch"]));
+    let first = watch.next_state(Duration::from_secs(3));
+    assert_eq!(
+        first["menu"],
+        json!({
+            "space": [{ "label": "Note", "icon": "󰉋", "when": "meta.worktree" }],
+            "tab": [{ "label": "Note tab" }],
+        })
+    );
+
+    // 1. Running a space menu entry on a local space sets SPACE_ID, SPACE_DIR, and cwd.
+    env.ok(&["menu", "run", "space", "0", "s1", "--label=Note"]);
+    // 2. Running a tab menu entry also sets SPACE_TAB.
+    env.ok(&["menu", "run", "tab", "0", "s1:2", "--label=Note tab"]);
+    // 3. Running a space menu entry on a remote space preserves the remote
+    //    SPACE_DIR while falling back to $HOME for the local cwd.
+    env.ok(&["menu", "run", "space", "0", "s2"]);
+    // 4. A remote space runs in $HOME even when its folder's path exists here too.
+    env.ok(&["menu", "run", "space", "0", "s3"]);
+
+    let app_str = app.display();
+    let home = env.home();
+    let home_str = home.display();
+    assert_eq!(
+        hook_lines(&env, 4),
+        [
+            format!("s1|{app_str}||{app_str}"),
+            format!("s1|{app_str}|s1:2|{app_str}"),
+            format!("s2|/srv/remote-repo||{home_str}"),
+            format!("s3|{app_str}||{home_str}"),
+        ]
+    );
+
+    // 5. Errors fail cleanly (including label mismatch after a config edit).
+    assert!(
+        env.fails(&["menu", "run", "space", "0", "s1", "--label=Other"])
+            .contains("changed")
+    );
+    assert!(
+        env.fails(&["menu", "run", "space", "9", "s1"])
+            .contains("no custom space menu entry #9")
+    );
+    assert!(
+        env.fails(&["menu", "run", "space", "0", "home"])
+            .contains("home")
+    );
+    assert!(
+        env.fails(&["menu", "run", "tab", "0", "s1:9"])
+            .contains("there's no tab s1:9")
+    );
+
+    // 6. Editing config.toml updates `space watch` output live.
+    env.write_config("[[menu.space]]\nlabel = \"Updated\"\ncommand = \"true\"\n");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_updated = false;
+    while Instant::now() < deadline {
+        if let Ok(line) = watch.lines.recv_timeout(Duration::from_millis(200))
+            && let Ok(state) = serde_json::from_str::<Value>(&line)
+            && state["menu"] == json!({ "space": [{ "label": "Updated" }] })
+        {
+            saw_updated = true;
+            break;
+        }
+    }
+    assert!(saw_updated, "space watch should reload custom menus live");
+    drop(watch);
+}
+
+#[test]
+fn meta_parent_nests_children_below_their_parent_and_reorders_cleanly() {
+    let env = Env::new();
+    let repo = env.dir("Projects/repo");
+    let other = env.dir("Projects/other");
+    let wt1 = env.dir("Projects/wt-1");
+    let wt2 = env.dir("Projects/wt-2");
+    env.add_terminal("s1:1", &repo);
+    env.add_terminal("s2:1", &other);
+    env.add_terminal("s3:1", &wt1);
+    env.add_terminal("s4:1", &wt2);
+
+    // Home and self-parent are rejected.
+    assert!(
+        env.fails(&["meta", "set", "-s", "home", "parent", "s1"])
+            .contains("home can't have a parent")
+    );
+    assert!(
+        env.fails(&["meta", "set", "-s", "s1", "parent", "s1"])
+            .contains("can't be its own parent")
+    );
+
+    // Nest s3 and s4 under s1: they move directly below s1, ahead of s2.
+    env.ok(&["meta", "set", "-s", "s3", "parent", "s1"]);
+    env.ok(&["meta", "set", "-s", "s4", "parent", "s1"]);
+
+    let ids = || -> Vec<String> {
+        env.ls_json()
+            .into_iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(), ["home", "s1", "s3", "s4", "s2"]);
+
+    // Reordering a child among its siblings works; reordering parent carries children.
+    env.ok(&["reorder", "s4", "2"]);
+    assert_eq!(ids(), ["home", "s1", "s4", "s3", "s2"]);
+
+    env.ok(&["reorder", "s1", "4"]);
+    assert_eq!(ids(), ["home", "s2", "s1", "s4", "s3"]);
+
+    // Each says what it's nested under, one level deep: s2 under s3, which
+    // is nested itself, sits under s1, first, as it was above them.
+    env.ok(&["meta", "set", "-s", "s2", "parent", "s3"]);
+    let parents = || -> Vec<(String, Value)> {
+        env.ls_json()
+            .into_iter()
+            .map(|r| (r["id"].as_str().unwrap().to_string(), r["parent"].clone()))
+            .collect()
+    };
+    assert_eq!(
+        parents(),
+        [
+            ("home".to_string(), Value::Null),
+            ("s1".to_string(), Value::Null),
+            ("s2".to_string(), json!("s1")),
+            ("s4".to_string(), json!("s1")),
+            ("s3".to_string(), json!("s1")),
+        ]
+    );
+
+    // Its parent closed, a space goes back to the top.
+    env.ok(&["meta", "rm", "-s", "s2", "parent"]);
+    env.ok(&["close", "s1"]);
+    assert_eq!(
+        parents(),
+        [
+            ("home".to_string(), Value::Null),
+            ("s2".to_string(), Value::Null),
+            ("s4".to_string(), Value::Null),
+            ("s3".to_string(), Value::Null),
+        ]
+    );
 }

@@ -61,6 +61,8 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
         let ticket_b64 = data_encoding::BASE64URL_NOPAD.encode(&ticket_bytes);
 
         let mut data_stream: Option<ServerWs> = None;
+        let mut owned = false;
+        let mut reply: Option<Value> = None;
 
         loop {
             let (op, raw) = server_recv(&mut ctrl);
@@ -162,11 +164,39 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
                     data_stream = Some(ds);
                     continue;
                 }
+                "session.own_block" => {
+                    assert_eq!(req["payload"]["block_ids"], json!(["block:b1"]));
+                    owned = true;
+                    let resp = json!({ "type": "response", "id": id, "payload": {} });
+                    server_send(&mut ctrl, 0x1, resp.to_string().as_bytes());
+                    // `rex open` and the like ask the block's owner to perform
+                    // actions; one it doesn't offer gets an error rather
+                    // than leaving the requester waiting.
+                    let perform = json!({
+                        "type": "event",
+                        "payload": {
+                            "type": "client_perform_requested",
+                            "payload": {
+                                "call_id": "7",
+                                "action": "pane.split",
+                                "session_id": "session:s1",
+                                "block_id": "block:b1"
+                            }
+                        }
+                    });
+                    server_send(&mut ctrl, 0x1, perform.to_string().as_bytes());
+                    continue;
+                }
+                "client.reply" => {
+                    reply = Some(req["payload"].clone());
+                    json!({ "type": "response", "id": id, "payload": {} })
+                }
                 "session.destroy" => json!({ "type": "response", "id": id, "payload": {} }),
                 other => panic!("unexpected method {other}"),
             };
             server_send(&mut ctrl, 0x1, resp.to_string().as_bytes());
         }
+        (owned, reply)
     });
 
     let token = "standalone-rex-attach-test-token-1234";
@@ -217,5 +247,9 @@ fn standalone_cli_replays_vt_filters_queries_emits_osc_7501_and_7577() {
         osc7577::Outcome::Accept(osc7577::Report::Clear { .. })
     ));
 
-    server.join().unwrap();
+    let (owned, reply) = server.join().unwrap();
+    assert!(owned, "attach didn't claim its block");
+    let reply = reply.expect("perform request went unanswered");
+    assert_eq!(reply["call_id"], "7");
+    assert_eq!(reply["error"]["code"], "not_found");
 }

@@ -8,6 +8,9 @@ Spaces works without a config. To change something, make `~/.config/omarchy-spac
 
 [restore]
 enabled = true    # open your spaces again after you log out or restart
+# the programs opened again in the terminals that were running them, without
+# what they were given; a list of your own takes the place of this one
+programs = ["nvim", "vim", "hx", "lazygit", "lazydocker", "btop", "htop", "top", "yazi"]
 
 [sounds]
 enabled = false   # play a sound when an agent starts waiting for you, or finishes while you aren't looking
@@ -19,6 +22,16 @@ enabled = false   # play a sound when an agent starts waiting for you, or finish
 
 # [new_tab]
 # command = "..."   # the same for a new tab
+
+# [[menu.space]]
+# label = "Open folder"
+# icon = "󰉋"        # optional, a glyph or emoji
+# when = "!meta.group" # optional, show only when a space metadata condition holds
+# command = "xdg-open \"$SPACE_DIR\""
+
+# [[menu.tab]]
+# label = "Open terminal here"
+# command = "space terminal -s \"$SPACE_ID\""
 ```
 
 Changes count at once. A setting Spaces doesn't know gets a warning, and the others still count.
@@ -49,6 +62,43 @@ Spaces goes to the new space or tab first, then runs the command with `sh -c`, o
 Hyprland runs the command, and places the windows that it starts itself on the new space or tab, even if you have gone elsewhere by the time they open. One that is started by another program, as `uwsm-app` and systemd do, opens wherever you are then. The command can be made of the other `space` commands, such as `space terminal`, `space tab new` and `space meta set`. `""` runs nothing and leaves the space or tab empty. An empty space stays until you close it; an empty tab stays for as long as you are on it, and goes when you leave without opening a window in it.
 
 A setting you leave out keeps the terminal. A command of your own, as in `space new -- htop`, wins over the setting, and so does `--silent`: a space or tab with no window in it can't be opened in the background. Home's tabs stay as they are, empty.
+
+## Custom menu entries
+
+To add your own entries to a space's right-click menu in the sidebar or a tab's on the bar, list them under `[[menu.space]]` and `[[menu.tab]]`:
+
+```toml
+[[menu.space]]
+label = "Open folder"
+icon = "󰉋" # optional, a glyph or emoji
+when = "!meta.group" # optional, show only on local spaces
+command = "xdg-open \"$SPACE_DIR\""
+
+[[menu.tab]]
+label = "Open terminal here"
+command = "space terminal -s \"$SPACE_ID\""
+```
+
+Entries show after the built-in ones, above the separator before **Close**, in the order given. `home` keeps having no menu. Changes count at once, and an entry missing `label` or `command` (or with an invalid `when`) gets a warning and is skipped.
+
+Set `when` to show an entry only on some spaces, by their [metadata](cli.md#data-of-your-own). It takes one of four forms, and nothing more:
+
+- `meta.<key>`: the key is set, and isn't `false`, `0`, `""` or `null`
+- `!meta.<key>`: it isn't
+- `meta.<key>=<value>`: its value, as text, is `<value>`
+- `!meta.<key>=<value>`: its value isn't `<value>`
+
+A dotted key is looked up as it's written first (`meta.herdr.machine`), then through nested objects (`meta.git.dirty`). In a tab's menu, it's the metadata of the tab's space. For a condition these can't say, have a script on `space events` set a key of its own, and test that.
+
+Picking an entry closes the menu and runs its command with `sh -c`, on its own, with these set:
+
+- `SPACE_ID`: the space, as `space ls` shows it
+- `SPACE_DIR`: the space's folder, or `$HOME` when it has none. A remote space's is its path on that machine
+- `SPACE_TAB`: the tab's id, such as `s1:2` (tab menu only)
+
+The command runs in `SPACE_DIR`, or in `$HOME` for a remote space or a folder that's gone.
+
+[`examples/space-worktree`](../../examples/space-worktree) uses them for git worktrees, on spaces here and on remote hosts.
 
 ## Terminal
 

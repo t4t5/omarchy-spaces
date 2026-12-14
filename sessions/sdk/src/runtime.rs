@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -336,6 +337,51 @@ pub fn user_shell() -> String {
         .unwrap_or_else(|| "/bin/sh".into())
 }
 
+/// Returns the absolute path to the current executable, or `fallback` if it
+/// can't be determined. Useful for `restore` argvs and provider/group commands
+/// that Hyprland runs with a minimal `PATH`.
+pub fn current_exe_string(fallback: &str) -> String {
+    env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.into())
+}
+
+/// Replaces the current process with the user's interactive shell, optionally
+/// running `run` first and leaving the shell behind (fallback when a provider's
+/// server isn't reachable from `[terminal] wrapper`).
+pub fn exec_local_shell(run: &[String]) -> Result<()> {
+    let shell = user_shell();
+    let mut command = if !run.is_empty() {
+        let full = build_interactive_argv(&shell, run);
+        let mut cmd = Command::new(&full[0]);
+        cmd.args(&full[1..]);
+        cmd
+    } else {
+        let shell_name = shell.rsplit('/').next().unwrap_or("sh");
+        let mut cmd = Command::new(&shell);
+        cmd.arg0(format!("-{shell_name}"));
+        cmd
+    };
+    Err(command.exec()).context("can't start local shell")
+}
+
+/// Replaces the current process with `argv`, run in `cwd` (or here) with its
+/// stdin closed: a provider's `exec` (`meta.exec`) for a space on this
+/// computer. Its exit code becomes this process's.
+pub fn exec_here(cwd: Option<&Path>, argv: &[String]) -> Result<()> {
+    let Some((program, args)) = argv.split_first() else {
+        bail!("give a command to run, after `--`");
+    };
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    Err(command.exec()).with_context(|| format!("can't run `{program}`"))
+}
+
 /// Builds an argv that runs `command` as the foreground job of the user's
 /// interactive shell (`shell`), then leaves an interactive shell open when it
 /// exits. Arguments are passed as positional parameters so no argument is ever
@@ -360,6 +406,21 @@ pub fn build_interactive_argv(shell: &str, command: &[String]) -> Vec<String> {
             shell.to_string(),
         ]);
     }
+    argv.extend(command.iter().cloned());
+    argv
+}
+
+/// Runs `command` on a remote host using that host's `$SHELL`, then leaves an
+/// interactive shell behind (avoids assuming the local `$SHELL` path exists on
+/// the remote computer).
+pub fn build_remote_interactive_argv(command: &[String]) -> Vec<String> {
+    let mut argv = Vec::with_capacity(command.len() + 4);
+    argv.extend([
+        "sh".into(),
+        "-c".into(),
+        "\"$@\"; exec \"${SHELL:-/bin/sh}\" -i".into(),
+        "sh".into(),
+    ]);
     argv.extend(command.iter().cloned());
     argv
 }

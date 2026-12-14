@@ -437,6 +437,145 @@ local function send_window(to, follow_it)
   return run("window send")() .. " " .. o.shell_quote(to) .. (follow_it == false and " --silent" or "")
 end
 
+-- Dragging a window onto a space in the sidebar. Hyprland says nothing to Lua
+-- while a window is dragged, so `bind_window_drop` binds the press and release
+-- of Omarchy's drag button (non-consuming) and notifies the plugin once at
+-- each end. The plugin (WindowDrag.qml) tracks the pointer over Hyprland's
+-- socket against the sidebar's real geometry, applies `DRAG_TAG` while over
+-- it so Hyprland's rule fades the window without clobbering its own opacity
+-- rules, draws the app's icon under the pointer, and sends the window on drop.
+local DRAG_TAG = "omarchy-spaces-drag"
+local drag_epoch = tostring(os.time())
+local drag_seq = 0
+local drag_rule_added = false
+local drag = nil
+
+local function call_plugin(method, arg)
+  hl.exec_cmd("omarchy-shell shell call " .. PLUGIN .. " " .. method .. " " .. o.shell_quote(arg or ""))
+end
+
+-- Clear any drag tag left behind if Hyprland reloaded mid-drag.
+if hl.get_windows then
+  for _, window in ipairs(hl.get_windows({ tag = DRAG_TAG })) do
+    if window.address then
+      pcall(hl.dispatch, hl.dsp.window.tag({ tag = "-" .. DRAG_TAG, window = "address:" .. window.address }))
+    end
+  end
+end
+
+local function window_contains(window, pointer)
+  local at, size = window and window.at, window and window.size
+  if not at or not size then
+    return false
+  end
+  local x, y = at.x or at[1], at.y or at[2]
+  local w, h = size.x or size[1], size.y or size[2]
+  return x and y and w and h and pointer.x >= x and pointer.x < x + w and pointer.y >= y and pointer.y < y + h
+end
+
+-- The topmost visible window under the pointer on its monitor (special
+-- workspace over regular, pinned over unpinned, floating over tiled, most
+-- recently focused first), or nil over empty desktop or a layer surface.
+local function window_at_cursor()
+  local pointer = hl.get_cursor_pos and hl.get_cursor_pos()
+  local monitor = hl.get_monitor_at_cursor and hl.get_monitor_at_cursor()
+  if not pointer or not monitor then
+    return nil
+  end
+  local best, best_rank, best_focus = nil, -1, math.huge
+  local function consider(window, special)
+    if not window or not window.address or window.hidden or not window_contains(window, pointer) then
+      return
+    end
+    local rank = (special and 4 or 0) + (window.pinned and 2 or 0) + (window.floating and 1 or 0)
+    local focus = tonumber(window.focus_history_id)
+    if not focus or focus < 0 then
+      focus = math.huge
+    end
+    if rank > best_rank or (rank == best_rank and focus < best_focus) then
+      best, best_rank, best_focus = window, rank, focus
+    end
+  end
+  local special = monitor.special_workspace
+  if special and special.name and special.name ~= "" and special.get_windows then
+    for _, window in ipairs(special:get_windows()) do
+      consider(window, true)
+    end
+  end
+  local active_ws = monitor.active_workspace
+  if active_ws and active_ws.get_windows then
+    for _, window in ipairs(active_ws:get_windows()) do
+      consider(window, false)
+    end
+  end
+  local active = hl.get_active_window and hl.get_active_window()
+  if active and active.pinned then
+    consider(active, false)
+  end
+  return best
+end
+
+-- Where the pointer is on its monitor, in the monitor's logical pixels.
+local function cursor_spot()
+  local pointer = hl.get_cursor_pos and hl.get_cursor_pos()
+  local monitor = hl.get_monitor_at_cursor and hl.get_monitor_at_cursor()
+  if not pointer or not monitor then
+    return nil
+  end
+  local origin = monitor.position or {}
+  local x = math.floor(pointer.x - (origin.x or origin[1] or 0))
+  local y = math.floor(pointer.y - (origin.y or origin[2] or 0))
+  return { monitor = monitor.name, x = x, y = y }
+end
+
+local function start_drag()
+  if drag then
+    call_plugin("dragWindow", "cancel " .. drag.id .. " " .. drag.address)
+    drag = nil
+  end
+  local window = window_at_cursor()
+  -- A fullscreen window isn't dragged.
+  if not window or not window.address or (tonumber(window.fullscreen) or 0) ~= 0 then
+    return
+  end
+  drag_seq = drag_seq + 1
+  local id = drag_epoch .. "-" .. drag_seq
+  local class = (window.class ~= "" and window.class) or window.initial_class or ""
+  drag = { id = id, address = window.address }
+  call_plugin("dragWindow", string.format("start %s %s %s", id, window.address, class))
+end
+
+-- Let go: over a space, the window goes there and you stay where you are.
+local function drop()
+  local was = drag
+  drag = nil
+  if not was then
+    return
+  end
+  local spot = cursor_spot()
+  if spot then
+    call_plugin("dragWindow", string.format("end %s %s %s %d %d", was.id, was.address, spot.monitor, spot.x, spot.y))
+  else
+    call_plugin("dragWindow", "cancel " .. was.id .. " " .. was.address)
+  end
+end
+
+-- Non-consuming, so the drag itself stays Omarchy's. The release ignores
+-- modifiers and is transparent, so letting go of `SUPER` before the button
+-- still ends the drag without a second bare-button bind in the key help.
+local function bind_window_drop(keys)
+  keys = keys or "SUPER + mouse:272"
+  if not drag_rule_added and hl.window_rule then
+    drag_rule_added = true
+    hl.window_rule({
+      match = { tag = DRAG_TAG },
+      opacity = "0.06 override 0.06 override",
+    })
+  end
+  o.bind(keys, "Drag a window onto a space", start_drag, { non_consuming = true })
+  o.bind(keys, nil, drop, { release = true, transparent = true, ignore_mods = true, non_consuming = true })
+end
+
 -- Never without a terminal, even if `space` is missing.
 local function terminal()
   return run("terminal")() .. " || omarchy-launch-terminal"
@@ -479,6 +618,7 @@ local M = {
 
   send_window = send_window,
   move_window_to_tab = move_window,
+  bind_window_drop = bind_window_drop,
 
   terminal = terminal,
 

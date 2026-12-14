@@ -89,6 +89,8 @@ Item {
   function renameTab() { controllerItem.renameTab("") }
   function sendTab() { controllerItem.sendTab() }
   function sendWindow(mode) { controllerItem.sendWindow(mode === "silent") }
+  // Window drag lifecycle ("start ...", "end ...", "cancel ..."), from hypr/omarchy-spaces.lua.
+  function dragWindow(arg) { windowDragItem.handleCommand(arg) }
 
   // What the sidebar and the bars show, for `just stress` to check.
   function shown() {
@@ -102,6 +104,7 @@ Item {
   Base {
     sidebar: sidebarItem
     controller: controllerItem
+    windowDrag: windowDragItem
     look: Spaces.barLook(root.shell ? root.shell.barConfig : null)
     bar: root.shell ? root.shell.bar : null
     sidebarSlot: root.sidebarSlot
@@ -114,6 +117,11 @@ Item {
 
   MovePicker {
     controller: controllerItem
+  }
+
+  WindowDrag {
+    id: windowDragItem
+    watch: watchItem
   }
 
   IconPicker {

@@ -11,6 +11,7 @@ How to use Spaces.
 - [Agent status](guide/agent-status.md): the dots and sounds
 - [Restoring your spaces](guide/restore.md): what comes back after a restart, and what's saved
 - [Rex](guide/rex.md): set up Rex so your terminals follow you to your phone or another computer
+- [Herdr](guide/herdr.md): set up Herdr (`hc`) so your terminals also appear in the Herdr app
 - [Configuration](guide/configuration.md): every setting
 - [Command line](guide/cli.md): every `space` command, and JSON for scripts
 

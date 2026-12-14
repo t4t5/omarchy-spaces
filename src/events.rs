@@ -518,6 +518,9 @@ fn space_changed_fields(prev: &Space, next: &Space) -> Vec<&'static str> {
     if prev.meta != next.meta {
         changed.push("meta");
     }
+    if prev.parent != next.parent {
+        changed.push("parent");
+    }
     if prev.folder != next.folder {
         changed.push("folder");
     }
@@ -702,6 +705,7 @@ mod tests {
             named: false,
             icon: None,
             meta: BTreeMap::new(),
+            parent: None,
             folder: Some(Folder::here("/p/app")),
             active,
             windows: Some(vec![Window {
@@ -821,6 +825,19 @@ mod tests {
     }
 
     #[test]
+    fn emits_parent_changed_when_a_spaces_nesting_does() {
+        let before = state("s1", "s1:1", vec![space("s1", "app", true)]);
+        let mut s1 = space("s1", "app", true);
+        s1.parent = Some("s2".into());
+        let events = diff(&before, &state("s1", "s1:1", vec![s1]));
+        let Payload::SpaceChanged { changed, space } = &events[0] else {
+            panic!("expected space.changed");
+        };
+        assert_eq!(changed, &["parent"]);
+        assert_eq!(space.parent.as_deref(), Some("s2"));
+    }
+
+    #[test]
     fn emits_windows_changed_when_session_or_program_changes() {
         let before = state("s1", "s1:1", vec![space("s1", "app", true)]);
         let mut s1 = space("s1", "app", true);
@@ -865,6 +882,20 @@ mod tests {
         assert!(parse_filter(Some(vec!["not.real".into()])).is_err());
     }
 
+    /// What `attempt` gives once it gives something, within a second. A
+    /// process another test starts holds copies of this one's files from its
+    /// fork until its exec, so a lock or a listener can outlast what let go
+    /// of it by a moment; `watch` tries again too.
+    fn soon<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..100 {
+            if let Some(it) = attempt() {
+                return it;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{what} never happened");
+    }
+
     #[test]
     fn one_watch_serves_at_a_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -878,15 +909,17 @@ mod tests {
         // Once the first has gone, the next takes over.
         drop(first);
         assert!(!path.exists());
-        let second = Hub::serve(&path).unwrap().unwrap();
+        let second = soon("serving", || Hub::serve(&path).unwrap());
         assert!(UnixStream::connect(&path).is_ok());
 
         // A socket left by a watch that was killed, which let go of the lock
         // as it died, is replaced.
         drop(second);
         drop(UnixListener::bind(&path).unwrap());
-        assert!(UnixStream::connect(&path).is_err());
-        let third = Hub::serve(&path).unwrap().unwrap();
+        soon("its listener going", || {
+            UnixStream::connect(&path).is_err().then_some(())
+        });
+        let third = soon("serving", || Hub::serve(&path).unwrap());
         assert!(UnixStream::connect(&path).is_ok());
         drop(third);
     }

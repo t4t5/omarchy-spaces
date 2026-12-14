@@ -1,8 +1,9 @@
 #!/bin/bash
 
 # Installs the `space` command that goes with this checkout of the plugin, from
-# its GitHub release, into ~/.local/bin. `space-rex`, the Rex session
-# provider, comes with it, and its systemd user unit, which only you turn on.
+# its GitHub release, into ~/.local/bin. Session providers (`space-rex` and
+# `space-herdr`) come with it, along with their systemd user units, which only
+# you turn on.
 #
 #   --update              only if this script installed the current binary and
 #                         its version differs from the plugin's
@@ -41,7 +42,6 @@ esac
 bin="$HOME/.local/bin"
 state="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-spaces"
 marker="$state/installed"
-rex_marker="$state/installed-rex"
 units="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
 replaced="$state/bar"
 
@@ -148,20 +148,29 @@ tar -xzf "$tmp/$archive" -C "$tmp"
 [[ -f $tmp/space ]] || fail "$archive has no space binary"
 mkdir -p "$state"
 
-# `space-rex` beside it, when the release carries it and none of your own is
-# there. A daemon you turned on goes on with the new one.
-if [[ -f $tmp/space-rex && -f $tmp/space-rex.service ]] &&
-  { [[ ! -e $bin/space-rex ]] ||
-    [[ -f $rex_marker && $(sha256sum "$bin/space-rex" | awk '{print $1}') == "$(<"$rex_marker")" ]]; }; then
-  install -Dm755 "$tmp/space-rex" "$bin/.space-rex.$$"
-  mv "$bin/.space-rex.$$" "$bin/space-rex"
-  sha256sum "$bin/space-rex" | awk '{print $1}' >"$rex_marker.tmp.$$"
-  mv "$rex_marker.tmp.$$" "$rex_marker"
-  install -Dm644 "$tmp/space-rex.service" "$units/space-rex.service"
-  if systemctl --user is-active --quiet space-rex.service 2>/dev/null; then
-    systemctl --user daemon-reload && systemctl --user restart space-rex.service || true
+# Bundled session providers beside `space`, when the release carries them and
+# none of your own is there. Any daemon you turned on goes on with the new one.
+install_provider() {
+  local name=$1
+  local prog="space-$name"
+  local unit="$prog.service"
+  local prov_marker="$state/installed-$name"
+  if [[ -f $tmp/$prog && -f $tmp/$unit ]] &&
+    { [[ ! -e $bin/$prog ]] ||
+      [[ -f $prov_marker && $(sha256sum "$bin/$prog" | awk '{print $1}') == "$(<"$prov_marker")" ]]; }; then
+    install -Dm755 "$tmp/$prog" "$bin/.$prog.$$"
+    mv "$bin/.$prog.$$" "$bin/$prog"
+    sha256sum "$bin/$prog" | awk '{print $1}' >"$prov_marker.tmp.$$"
+    mv "$prov_marker.tmp.$$" "$prov_marker"
+    install -Dm644 "$tmp/$unit" "$units/$unit"
+    if systemctl --user is-active --quiet "$unit" 2>/dev/null; then
+      systemctl --user daemon-reload && systemctl --user restart "$unit" || true
+    fi
   fi
-fi
+}
+
+install_provider rex
+install_provider herdr
 
 # In one step, so that nothing runs half of it.
 install -Dm755 "$tmp/space" "$bin/.space.$$"

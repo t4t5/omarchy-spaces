@@ -1,9 +1,12 @@
 # space-git
 
-Shows each space's git branch under its name in the sidebar, with a dot when it has changes. It's an example of a [space widget](../../docs/guide/sidebar.md#customizing-the-sidebar) fed by a script.
+Shows each space's git branch under its name in the sidebar, with a dot when it has changes, and nests a space on a git worktree under the space on its repository. It's an example of a [space widget](../../docs/guide/sidebar.md#customizing-the-sidebar) fed by a script, and of nesting spaces from a script.
 
-- `space-git` keeps each space's branch in its metadata, as `git`. It needs `jq`.
-- `space-git.qml` shows it.
+- `space-git` keeps each space's git state in its metadata, as `git`: `{ branch, dirty, repo, linked }`. `repo` is the repository's git folder, which all its worktrees share, and `linked` says the space is on a linked worktree rather than the main checkout. A space on a linked worktree goes under the first space on its repository's main checkout in the same group, as its [`parent`](../../docs/guide/cli.md#order), unless you gave it another parent yourself. It needs `jq`.
+- On a remote Herdr or Rex host, it reads git there, through the space's [`meta.exec`](../../docs/internals/session-providers.md#running-commands-where-a-space-lives-metaexec): when the space is new, then every 30 seconds.
+- `space-git.qml` shows the branch, leaving it out when the space is already named after it, as a worktree's space is.
+
+Menu entries can use what it keeps: `when = "meta.git"` shows one only on spaces in git, and `when = "meta.git.linked"` only on worktrees. [space-worktree](../space-worktree) does.
 
 ## Try it
 

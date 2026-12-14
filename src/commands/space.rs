@@ -435,6 +435,12 @@ pub fn meta_set(space: Option<String>, key: String, value: String, json: bool) -
     if id == HOME && key == live::GROUP_META {
         bail!("home can't be put in a group");
     }
+    if id == HOME && key == live::PARENT_META {
+        bail!("home can't have a parent");
+    }
+    if key == live::PARENT_META && parsed.as_str().map(str::trim) == Some(id.as_str()) {
+        bail!("space '{id}' can't be its own parent");
+    }
     let meta = &mut store.entry(&id).meta;
     if !meta.contains_key(&key) && meta.len() >= spaces::MAX_META_KEYS {
         bail!(
@@ -483,22 +489,17 @@ pub fn reorder(target: String, position: usize) -> Result<()> {
         .iter()
         .filter_map(|r| Some((r.id.as_str(), live::group_of(&r.meta)?)))
         .collect();
-    let order = keep_groups(order, &group_of, &groups);
+    let parent_of: HashMap<&str, &str> = rows
+        .iter()
+        .filter_map(|r| Some((r.id.as_str(), live::parent_of(&r.meta)?)))
+        .collect();
+    let order: Vec<String> = live::order_spaces(&order, &group_of, &parent_of, &groups)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     restamp(&mut store, &order);
     store.save()?;
     Ok(())
-}
-
-/// `order` with each group's spaces back together, in the order groups come
-/// in (`live::group_rank`), keeping their order within it.
-fn keep_groups(
-    mut order: Vec<String>,
-    group_of: &HashMap<&str, &str>,
-    groups: &[space_session::GroupReport],
-) -> Vec<String> {
-    // Stable, so the move stands within the space's group.
-    order.sort_by_cached_key(|id| live::group_rank(group_of.get(id.as_str()).copied(), groups));
-    order
 }
 
 /// Puts the spaces in `order`, handing out the places they have again, made
@@ -710,33 +711,124 @@ mod tests {
         assert!(place("s2") <= 30, "{}", place("s2"));
     }
 
+    /// The spaces in their order, each nested one as `child < parent`.
+    fn shown(ordered: Vec<(String, Option<String>)>) -> Vec<String> {
+        ordered
+            .into_iter()
+            .map(|(id, parent)| match parent {
+                Some(parent) => format!("{id} < {parent}"),
+                None => id,
+            })
+            .collect()
+    }
+
     #[test]
     fn keeps_a_moved_space_among_its_group() {
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let groups = [space_session::GroupReport::new("rex", "hal-1")];
         let group_of = HashMap::from([("r1", "rex.hal-1"), ("r2", "rex.hal-1")]);
+        let order_of = |order: Vec<String>| {
+            shown(live::order_spaces(
+                &order,
+                &group_of,
+                &HashMap::new(),
+                &groups,
+            ))
+        };
         // This computer's a and b, then hal-1's r1 and r2.
         let order = ids(&["a", "b", "r1", "r2"]);
 
         // Moved past hal-1's spaces, a stops at the end of this computer's.
         let past = moved(order.clone(), "a".to_string(), 9);
-        assert_eq!(
-            keep_groups(past, &group_of, &groups),
-            ids(&["b", "a", "r1", "r2"])
-        );
+        assert_eq!(order_of(past), ["b", "a", "r1", "r2"]);
 
         // Moved to the top, r2 stops at the start of hal-1's.
         let top = moved(order.clone(), "r2".to_string(), 0);
-        assert_eq!(
-            keep_groups(top, &group_of, &groups),
-            ids(&["a", "b", "r2", "r1"])
-        );
+        assert_eq!(order_of(top), ["a", "b", "r2", "r1"]);
 
         // Within its group, a move stands.
         let within = moved(order, "b".to_string(), 0);
+        assert_eq!(order_of(within), ["b", "a", "r1", "r2"]);
+    }
+
+    #[test]
+    fn nests_spaces_one_level_under_their_parent() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let groups = [space_session::GroupReport::new("herdr", "hal-1")];
+        let group_of = HashMap::from([("r1", "herdr.hal-1")]);
+        let parent_of = HashMap::from([
+            ("c1", "p1"),
+            ("c2", "p1"),
+            ("orphan", "gone"),
+            // In another group, so it doesn't count.
+            ("r1", "p1"),
+        ]);
+        let order_of = |order: &[&str]| {
+            shown(live::order_spaces(
+                &ids(order),
+                &group_of,
+                &parent_of,
+                &groups,
+            ))
+        };
+
         assert_eq!(
-            keep_groups(within, &group_of, &groups),
-            ids(&["b", "a", "r1", "r2"])
+            order_of(&["p1", "p2", "c1", "c2", "orphan", "r1"]),
+            ["p1", "c1 < p1", "c2 < p1", "p2", "orphan", "r1"]
         );
+
+        // A parent moved below p2 takes its children with it.
+        let parent_moved = moved(
+            ids(&["p1", "c1", "c2", "p2", "orphan", "r1"]),
+            "p1".into(),
+            3,
+        );
+        assert_eq!(
+            shown(live::order_spaces(
+                &parent_moved,
+                &group_of,
+                &parent_of,
+                &groups
+            )),
+            ["p2", "p1", "c1 < p1", "c2 < p1", "orphan", "r1"]
+        );
+
+        // A child moved past its siblings stops at the end of them.
+        let child_moved = moved(
+            ids(&["p1", "c1", "c2", "p2", "orphan", "r1"]),
+            "c1".into(),
+            4,
+        );
+        assert_eq!(
+            shown(live::order_spaces(
+                &child_moved,
+                &group_of,
+                &parent_of,
+                &groups
+            )),
+            ["p1", "c2 < p1", "c1 < p1", "p2", "orphan", "r1"]
+        );
+    }
+
+    #[test]
+    fn nests_a_space_under_a_nested_one_beside_it_and_breaks_loops() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let order_of = |order: &[&str], parent_of: &HashMap<&str, &str>| {
+            shown(live::order_spaces(
+                &ids(order),
+                &HashMap::new(),
+                parent_of,
+                &[],
+            ))
+        };
+
+        // One level deep: g's parent c is nested itself, so g sits under p.
+        let deep = HashMap::from([("c", "p"), ("g", "c")]);
+        assert_eq!(order_of(&["g", "c", "p"], &deep), ["p", "g < p", "c < p"]);
+
+        // A loop counts as no parent, for the spaces on it and those leading
+        // to it, and no space goes missing.
+        let looped = HashMap::from([("a", "b"), ("b", "a"), ("x", "b")]);
+        assert_eq!(order_of(&["a", "b", "x"], &looped), ["a", "b", "x"]);
     }
 }

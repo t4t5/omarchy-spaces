@@ -27,10 +27,13 @@ use anyhow::Result;
 use rex_client as client;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+#[cfg(test)]
+use space_session::RENAME_TTL;
 use space_session::{
-    GroupAction, GroupReport, Handle, ProviderHosts, ProviderReport, WindowReport, groups_dir,
-    hyprland_alive, list_live_reports, process_started, providers_dir, remove_group_report,
-    remove_provider_report, shutting_down, windows_dir, write_group_report, write_provider_report,
+    GroupAction, GroupReport, Handle, LabelEchoes, PendingRename, ProviderHosts, ProviderReport,
+    WindowReport, groups_dir, hyprland_alive, list_live_reports, process_started, providers_dir,
+    remove_group_report, remove_provider_report, shutting_down, windows_dir, write_group_report,
+    write_provider_report,
 };
 
 use crate::attach::{current_exe_string, restore_argv};
@@ -39,7 +42,8 @@ use crate::config::{
 };
 use crate::rex::{self, LiveBlock, RexEvent, UndoCloser};
 use crate::spaces::{
-    self, GROUP_META_KEY, REX_HOST_META_KEY, REX_SESSION_META_KEY, SpaceEvent, SpaceInfo,
+    self, EXEC_META_KEY, GROUP_META_KEY, REX_HOST_META_KEY, REX_SESSION_META_KEY, SpaceEvent,
+    SpaceInfo,
 };
 
 const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(8);
@@ -58,14 +62,13 @@ const REMOTE_NEW_BLOCK_GRACE: Duration = Duration::from_millis(1500);
 const MOVE_SETTLE: Duration = Duration::from_millis(250);
 const TRANSFER_COOLDOWN: Duration = Duration::from_secs(5);
 const ADOPT_IN_FLIGHT_TTL: Duration = Duration::from_secs(15);
-/// How long a Rex session or window label the daemon set is expected back as
-/// Rex's `*_label_changed` echo, rather than taken for a rename made in Rex.
-const LABEL_ECHO_TTL: Duration = Duration::from_secs(5);
-/// How long a space or tab renamed in Rex has to show its new name in
-/// `space events` before Spaces' name is pushed back to Rex.
-const RENAME_TTL: Duration = Duration::from_secs(5);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(15);
+/// How often a watcher whose ssh login was refused checks whether a login
+/// has succeeded since (a new tab there, or `space-rex host login`).
+const REFUSED_CHECK: Duration = Duration::from_secs(2);
+/// A host's status while ssh can't log in to it without someone answering.
+const STATUS_CANT_LOG_IN: &str = "can't log in";
 const TICK_MAX: Duration = Duration::from_millis(500);
 
 pub struct DaemonOptions {
@@ -105,6 +108,10 @@ enum DaemonMsg {
     RexDisconnected {
         host: Option<String>,
         generation: u64,
+        /// ssh can't log in until someone answers it (see
+        /// [`rex_client::Error::SshRefused`]), so the watcher waits for a
+        /// login rather than retrying.
+        refused: bool,
     },
     Shutdown,
 }
@@ -262,67 +269,6 @@ struct Reconciler {
     meta_pushed: HashMap<String, String>,
 }
 
-/// Labels the daemon set on Rex sessions or windows, awaiting Rex's echo
-/// (`id -> [(label, until)]`).
-type LabelEchoes = HashMap<String, Vec<(String, Instant)>>;
-
-/// Notes that we set `label` on Rex session or window `id`, so Rex's echo of
-/// it isn't taken for a rename made in Rex.
-fn expect_echo(echoes: &mut LabelEchoes, id: &str, label: &str, now: Instant) {
-    echoes
-        .entry(id.to_string())
-        .or_default()
-        .push((label.to_string(), now + LABEL_ECHO_TTL));
-}
-
-/// Whether `label` on Rex session or window `id` is Rex echoing a label we
-/// set, rather than a rename made in Rex. Consumes that echo and any older.
-fn take_echo(echoes: &mut LabelEchoes, id: &str, label: &str, now: Instant) -> bool {
-    let Some(pending) = echoes.get_mut(id) else {
-        return false;
-    };
-    pending.retain(|(_, until)| *until > now);
-    let found = pending.iter().position(|(l, _)| l == label);
-    if let Some(i) = found {
-        pending.drain(..=i);
-    }
-    if pending.is_empty() {
-        echoes.remove(id);
-    }
-    found.is_some()
-}
-
-/// A Rex session or window renamed in Rex, waiting for its space or tab to
-/// follow.
-#[derive(Debug)]
-struct PendingRename {
-    /// The new name, or `None` when the label was cleared.
-    label: Option<String>,
-    /// Whether the `Action::RenameSpace` or `Action::RenameTab` was planned.
-    issued: bool,
-    until: Instant,
-}
-
-impl PendingRename {
-    fn new(label: Option<String>, now: Instant) -> Self {
-        Self {
-            label,
-            issued: false,
-            until: now + RENAME_TTL,
-        }
-    }
-
-    /// Whether a space or tab called `label` (`named` when someone named it)
-    /// already shows this rename. One that's called the new name after its
-    /// folder or window does, so it isn't named needlessly.
-    fn shown_by(&self, label: &str, named: bool) -> bool {
-        match self.label.as_deref() {
-            Some(l) => label == l,
-            None => !named,
-        }
-    }
-}
-
 impl Reconciler {
     #[cfg(test)]
     fn new(
@@ -374,8 +320,8 @@ impl Reconciler {
             transfer_cooldown: HashMap::new(),
             synced_labels: HashMap::new(),
             synced_window_labels: HashMap::new(),
-            session_label_echoes: HashMap::new(),
-            window_label_echoes: HashMap::new(),
+            session_label_echoes: LabelEchoes::default(),
+            window_label_echoes: LabelEchoes::default(),
             space_renames: HashMap::new(),
             tab_renames: HashMap::new(),
             meta_pushed: HashMap::new(),
@@ -489,9 +435,9 @@ impl Reconciler {
                         block.session_label = label.clone();
                     }
                 }
-                let echo = label.as_deref().is_some_and(|l| {
-                    take_echo(&mut self.session_label_echoes, &session_id, l, now)
-                });
+                let echo = label
+                    .as_deref()
+                    .is_some_and(|l| self.session_label_echoes.take(&session_id, l, now));
                 if !echo {
                     self.space_renames
                         .insert(session_id.clone(), PendingRename::new(label.clone(), now));
@@ -516,7 +462,7 @@ impl Reconciler {
                 }
                 let echo = label
                     .as_deref()
-                    .is_some_and(|l| take_echo(&mut self.window_label_echoes, &window_id, l, now));
+                    .is_some_and(|l| self.window_label_echoes.take(&window_id, l, now));
                 if !echo {
                     self.tab_renames
                         .insert(window_id.clone(), PendingRename::new(label.clone(), now));
@@ -808,12 +754,8 @@ impl Reconciler {
             {
                 self.synced_labels
                     .insert(session_id.to_string(), space.label.clone());
-                expect_echo(
-                    &mut self.session_label_echoes,
-                    session_id,
-                    &space.label,
-                    now,
-                );
+                self.session_label_echoes
+                    .expect(session_id, &space.label, now);
                 actions.push(Action::SyncLabel {
                     session_id: session_id.to_string(),
                     label: space.label.clone(),
@@ -906,7 +848,7 @@ impl Reconciler {
             {
                 self.synced_window_labels
                     .insert(window_id.clone(), label.to_string());
-                expect_echo(&mut self.window_label_echoes, &window_id, label, now);
+                self.window_label_echoes.expect(&window_id, label, now);
                 actions.push(Action::SyncWindowLabel {
                     session_id,
                     window_id,
@@ -1259,6 +1201,9 @@ impl Reconciler {
                     GROUP_META_KEY.into(),
                     serde_json::json!(spaces::host_group(host)),
                 );
+                space
+                    .meta
+                    .insert(EXEC_META_KEY.into(), spaces::host_exec(host));
             }
         }
     }
@@ -1390,10 +1335,12 @@ fn spawn_rex_watcher(
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            let refused = res.as_ref().is_err_and(is_ssh_refused);
             if tx
                 .send(DaemonMsg::RexDisconnected {
                     host: host.clone(),
                     generation,
+                    refused,
                 })
                 .is_err()
             {
@@ -1402,6 +1349,16 @@ fn spawn_rex_watcher(
             if let Err(err) = res {
                 let who = host.as_deref().unwrap_or("local");
                 eprintln!("space-rex: {who} Rex watch disconnected: {err:#}");
+            }
+            if refused {
+                // Retrying would only bring the key agent's prompt back.
+                // Wait until something logs in on purpose, then reconnect
+                // through that login.
+                if !wait_while_refused(&endpoint, &stop) {
+                    return;
+                }
+                backoff = RECONNECT_MIN;
+                continue;
             }
             let deadline = Instant::now() + backoff;
             while Instant::now() < deadline {
@@ -1416,6 +1373,33 @@ fn spawn_rex_watcher(
             backoff = (backoff * 2).min(RECONNECT_MAX);
         }
     });
+}
+
+/// Whether `err` says ssh can't log in until someone answers it.
+fn is_ssh_refused(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        matches!(
+            e.downcast_ref::<rex_client::Error>(),
+            Some(rex_client::Error::SshRefused { .. })
+        )
+    })
+}
+
+/// Waits until ssh logins to `endpoint` stop being refused. Returns `false`
+/// if the watcher was stopped first.
+fn wait_while_refused(endpoint: &rex_client::Endpoint, stop: &AtomicBool) -> bool {
+    loop {
+        let deadline = Instant::now() + REFUSED_CHECK;
+        while Instant::now() < deadline {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        if rex_client::ssh_refusal(endpoint).is_none() {
+            return true;
+        }
+    }
 }
 
 /// Offers discovering and adding hosts from the sidebar while the daemon runs;
@@ -1451,7 +1435,21 @@ fn publish_remote_group(
     report.online = Some(worker.online);
     report.status = (!worker.online).then(|| worker.status.to_string());
     report.new_command = Some(vec![current_exe_string(), "new".into(), name.to_string()]);
-    report.actions = vec![GroupAction {
+    report.actions = Vec::new();
+    if worker.status == STATUS_CANT_LOG_IN {
+        report.actions.push(GroupAction {
+            label: "Log in".into(),
+            command: vec![
+                current_exe_string(),
+                "host".into(),
+                "login".into(),
+                name.to_string(),
+            ],
+            // nf-md-key.
+            icon: Some("\u{f0306}".into()),
+        });
+    }
+    report.actions.push(GroupAction {
         label: "Remove host".into(),
         command: vec![
             current_exe_string(),
@@ -1461,7 +1459,7 @@ fn publish_remote_group(
         ],
         // nf-md-delete.
         icon: Some("\u{f01b4}".into()),
-    }];
+    });
     report.pid = Some(pid);
     report.started = started.map(String::from);
     if let Err(err) = write_group_report(dir, &report) {
@@ -1588,36 +1586,8 @@ pub fn run(opts: DaemonOptions) -> Result<()> {
     }
 
     let space_tx = tx.clone();
-    thread::spawn(move || {
-        let mut backoff = RECONNECT_MIN;
-        loop {
-            match spaces::spawn_events() {
-                Ok((mut child, events)) => {
-                    backoff = RECONNECT_MIN;
-                    for item in events {
-                        match item {
-                            Ok(ev) => {
-                                if space_tx.send(DaemonMsg::Space(ev)).is_err() {
-                                    let _ = child.kill();
-                                    let _ = child.wait();
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("space-rex: space events error: {err:#}");
-                                break;
-                            }
-                        }
-                    }
-                    let _ = child.wait();
-                }
-                Err(err) => {
-                    eprintln!("space-rex: can't start `space events`: {err:#}");
-                }
-            }
-            thread::sleep(backoff);
-            backoff = (backoff * 2).min(RECONNECT_MAX);
-        }
+    spaces::watch_events("space-rex", move |ev| {
+        space_tx.send(DaemonMsg::Space(ev)).is_ok()
     });
 
     let reports_dir = windows_dir();
@@ -1856,16 +1826,25 @@ fn apply_msg(
                 }
             }
         }
-        DaemonMsg::RexDisconnected { host, generation } => {
+        DaemonMsg::RexDisconnected {
+            host,
+            generation,
+            refused,
+        } => {
             let worker = match host.as_deref() {
                 None => Some(local),
                 Some(name) => host_workers.get_mut(name),
             };
             if let Some(worker) = worker.filter(|w| w.generation == generation) {
                 worker.reconciler.on_rex_disconnected();
-                let changed = worker.online || worker.status != "offline";
+                let status = if refused {
+                    STATUS_CANT_LOG_IN
+                } else {
+                    "offline"
+                };
+                let changed = worker.online || worker.status != status;
                 worker.online = false;
-                worker.status = "offline";
+                worker.status = status;
                 if changed && let Some(name) = host.as_deref() {
                     publish_remote_group(group_dir, name, worker, daemon_pid, daemon_started);
                 }
@@ -1896,12 +1875,7 @@ fn execute_action(
                 Ok(created) => {
                     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &block.session_id);
                     if let Some(ref host) = target.host {
-                        let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
-                        let _ = spaces::set_meta(
-                            &created.id,
-                            GROUP_META_KEY,
-                            &spaces::host_group(host),
-                        );
+                        spaces::tag_host(&created.id, host);
                     }
                     reconciler.note_adopted(&block.session_id, &created.id);
                     true
@@ -1963,8 +1937,7 @@ fn execute_action(
                 eprintln!("space-rex: failed to set meta on {space_id}: {err:#}");
             }
             if let Some(ref host) = target.host {
-                let _ = spaces::set_meta(&space_id, REX_HOST_META_KEY, host);
-                let _ = spaces::set_meta(&space_id, GROUP_META_KEY, &spaces::host_group(host));
+                spaces::tag_host(&space_id, host);
             }
             false
         }
@@ -2033,12 +2006,7 @@ fn execute_action(
                         let _ = spaces::set_meta(&dest_space_id, REX_SESSION_META_KEY, &new_sid);
                     }
                     if let Some(ref host) = target.host {
-                        let _ = spaces::set_meta(&dest_space_id, REX_HOST_META_KEY, host);
-                        let _ = spaces::set_meta(
-                            &dest_space_id,
-                            GROUP_META_KEY,
-                            &spaces::host_group(host),
-                        );
+                        spaces::tag_host(&dest_space_id, host);
                     }
                     reconciler.note_transferred(&block_id, &dest_space_id, &new_sid);
                     true
@@ -2078,8 +2046,7 @@ fn execute_action(
                 eprintln!("space-rex: failed to unlink {space_id}: {err:#}");
             }
             if target.host.is_some() {
-                let _ = spaces::remove_meta(&space_id, REX_HOST_META_KEY);
-                let _ = spaces::remove_meta(&space_id, GROUP_META_KEY);
+                spaces::untag_host(&space_id);
             }
             false
         }

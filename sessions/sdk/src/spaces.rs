@@ -1,13 +1,31 @@
-//! Typed Rust structures for Spaces' public JSON interfaces (`space ls --json`,
-//! `space current --json`, `space new/tab/terminal --json`, and `space events`).
+//! Typed Rust structures, label-sync helpers, and thin CLI client for Spaces'
+//! public interfaces (`space ls --json`, `space current --json`,
+//! `space new/tab/terminal --json`, `space meta`, `space rename`, and
+//! `space events`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::env;
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::protocol::Handle;
+
+/// General Spaces sidebar group metadata key (`space.meta["group"]`).
+pub const GROUP_META_KEY: &str = "group";
+
+/// Space metadata key holding how to run a command where a remote space lives
+/// (`space.meta["exec"]`): an argv prefix that takes `[--cwd <dir>] --
+/// <cmd...>` after it, such as `["space", "herdr", "exec", "box"]`. Absent for
+/// spaces on this computer. Spaces never reads it; scripts do.
+pub const EXEC_META_KEY: &str = "exec";
 
 fn null_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
 where
@@ -237,6 +255,317 @@ impl SpaceEvent {
             _ => Ok(Self::Other),
         }
     }
+}
+
+/// How long a label a provider daemon set on a remote/external session or tab
+/// is expected back as an echo, rather than taken for a rename made externally.
+pub const LABEL_ECHO_TTL: Duration = Duration::from_secs(5);
+/// How long an inbound space or tab rename has to appear in `space events`
+/// before Spaces' name is synced back out.
+pub const RENAME_TTL: Duration = Duration::from_secs(5);
+
+/// Labels a provider daemon set on external spaces/sessions or tabs, awaiting
+/// their echo (`id -> [(label, until)]`).
+#[derive(Debug, Default)]
+pub struct LabelEchoes(HashMap<String, Vec<(String, Instant)>>);
+
+impl LabelEchoes {
+    /// Notes that the daemon set `label` on `id`, so its echo isn't mistaken
+    /// for an external rename.
+    pub fn expect(&mut self, id: &str, label: &str, now: Instant) {
+        self.0
+            .entry(id.to_string())
+            .or_default()
+            .push((label.to_string(), now + LABEL_ECHO_TTL));
+    }
+
+    /// Whether `label` on `id` is an echo of a label we set. Consumes that
+    /// echo and any older entries.
+    pub fn take(&mut self, id: &str, label: &str, now: Instant) -> bool {
+        let Some(pending) = self.0.get_mut(id) else {
+            return false;
+        };
+        pending.retain(|(_, until)| *until > now);
+        let found = pending.iter().position(|(l, _)| l == label);
+        if let Some(i) = found {
+            pending.drain(..=i);
+        }
+        if pending.is_empty() {
+            self.0.remove(id);
+        }
+        found.is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// An external space or tab rename waiting for Spaces to reflect it.
+#[derive(Debug)]
+pub struct PendingRename {
+    /// The new name, or `None` when the label was cleared.
+    pub label: Option<String>,
+    /// Whether the rename command has already been planned.
+    pub issued: bool,
+    pub until: Instant,
+}
+
+impl PendingRename {
+    pub fn new(label: Option<String>, now: Instant) -> Self {
+        Self {
+            label,
+            issued: false,
+            until: now + RENAME_TTL,
+        }
+    }
+
+    /// Whether a space or tab called `label` (`named` when explicitly named)
+    /// already shows this rename.
+    pub fn shown_by(&self, label: &str, named: bool) -> bool {
+        match self.label.as_deref() {
+            Some(l) => label == l,
+            None => !named,
+        }
+    }
+}
+
+/// Resolves the `space` CLI binary, preferring a sibling next to the current
+/// executable over `PATH` (since `systemd --user` may not include
+/// `~/.cargo/bin` or `~/.local/bin`). `SPACES_BIN` overrides both, for tests.
+pub fn space_bin() -> PathBuf {
+    if let Some(path) = env::var_os("SPACES_BIN").filter(|s| !s.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("space");
+        if is_executable_file(&sibling) {
+            return sibling;
+        }
+    }
+    PathBuf::from("space")
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+pub fn ls() -> Result<SpaceList> {
+    let out = run_space(&["ls", "--json"])?;
+    serde_json::from_str(&out).context("parsing `space ls --json`")
+}
+
+pub fn current() -> Result<CurrentPlace> {
+    let out = run_space(&["current", "--json"])?;
+    serde_json::from_str(&out).context("parsing `space current --json`")
+}
+
+pub fn new_space(
+    dir: Option<&Path>,
+    name: Option<&str>,
+    silent: bool,
+    exec_argv: &[String],
+) -> Result<CreatedSpace> {
+    let mut args: Vec<String> = vec!["new".into(), "--json".into()];
+    if silent {
+        args.push("--silent".into());
+    }
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        args.push("--name".into());
+        args.push(name.to_string());
+    }
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if !exec_argv.is_empty() {
+        args.push("--exec".into());
+        args.push("--".into());
+        args.extend(exec_argv.iter().cloned());
+    }
+    let out = run_space_owned(&args)?;
+    serde_json::from_str(&out).context("parsing `space new --json`")
+}
+
+pub fn new_tab(
+    space: &str,
+    dir: Option<&Path>,
+    name: Option<&str>,
+    silent: bool,
+    exec_argv: &[String],
+) -> Result<CreatedTab> {
+    let mut args: Vec<String> = vec![
+        "tab".into(),
+        "new".into(),
+        "-s".into(),
+        space.to_string(),
+        "--json".into(),
+    ];
+    if silent {
+        args.push("--silent".into());
+    }
+    if let Some(name) = name.filter(|n| !n.is_empty()) {
+        args.push("--name".into());
+        args.push(name.to_string());
+    }
+    if let Some(dir) = dir.filter(|d| d.is_dir()) {
+        args.push("--dir".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if !exec_argv.is_empty() {
+        args.push("--exec".into());
+        args.push("--".into());
+        args.extend(exec_argv.iter().cloned());
+    }
+    let out = run_space_owned(&args)?;
+    serde_json::from_str(&out).context("parsing `space tab new --json`")
+}
+
+pub fn open_terminal(
+    space: Option<&str>,
+    beside: Option<&str>,
+    silent: bool,
+    exec_argv: &[String],
+) -> Result<CreatedTerminal> {
+    let mut args: Vec<String> = vec!["terminal".into(), "--json".into()];
+    if let Some(beside) = beside {
+        args.push("--beside".into());
+        args.push(beside.to_string());
+    } else if let Some(space) = space {
+        args.push("-s".into());
+        args.push(space.to_string());
+    }
+    if silent {
+        args.push("--silent".into());
+    }
+    if !exec_argv.is_empty() {
+        args.push("--exec".into());
+        args.push("--".into());
+        args.extend(exec_argv.iter().cloned());
+    }
+    let out = run_space_owned(&args)?;
+    serde_json::from_str(&out).context("parsing `space terminal --json`")
+}
+
+/// Names space `space`; an empty `name` has it called after its folder again.
+pub fn rename_space(space: &str, name: &str) -> Result<()> {
+    let _ = run_space(&["rename", "--", space, name])?;
+    Ok(())
+}
+
+/// Names tab `tab` (an id such as `s1:2`); an empty `name` unnames it.
+pub fn rename_tab(tab: &str, name: &str) -> Result<()> {
+    let _ = run_space(&["tab", "rename", "--", tab, name])?;
+    Ok(())
+}
+
+pub fn set_meta(space: &str, key: &str, value: &str) -> Result<()> {
+    let _ = run_space(&["meta", "set", "-s", space, key, value])?;
+    Ok(())
+}
+
+/// Sets `key` to a JSON value, rather than to a string as [`set_meta`] does.
+pub fn set_meta_json(space: &str, key: &str, value: &serde_json::Value) -> Result<()> {
+    let value = value.to_string();
+    let _ = run_space(&["meta", "set", "-s", space, key, &value, "--json"])?;
+    Ok(())
+}
+
+pub fn remove_meta(space: &str, key: &str) -> Result<()> {
+    let _ = run_space(&["meta", "rm", "-s", space, key])?;
+    Ok(())
+}
+
+/// Closes space `space` and whatever is still open in it.
+pub fn close_space(space: &str) -> Result<()> {
+    let _ = run_space(&["close", "--", space])?;
+    Ok(())
+}
+
+pub fn spawn_events() -> Result<(Child, impl Iterator<Item = Result<SpaceEvent>>)> {
+    let mut child = Command::new(space_bin())
+        .arg("events")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .context("spawning `space events`")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("`space events` has no stdout")?;
+    let lines = BufReader::new(stdout).lines().map(|line| {
+        let line = line.context("reading `space events`")?;
+        SpaceEvent::parse_line(&line)
+    });
+    Ok((child, lines))
+}
+
+/// Spawns a background thread that streams `space events` with exponential
+/// backoff, calling `on_event` for each parsed event until `on_event` returns
+/// `false`.
+pub fn watch_events(
+    log_prefix: &'static str,
+    mut on_event: impl FnMut(SpaceEvent) -> bool + Send + 'static,
+) {
+    const RECONNECT_MIN: Duration = Duration::from_secs(1);
+    const RECONNECT_MAX: Duration = Duration::from_secs(15);
+
+    thread::spawn(move || {
+        let mut backoff = RECONNECT_MIN;
+        loop {
+            match spawn_events() {
+                Ok((mut child, events)) => {
+                    backoff = RECONNECT_MIN;
+                    for item in events {
+                        match item {
+                            Ok(ev) => {
+                                if !on_event(ev) {
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    return;
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("{log_prefix}: space events error: {err:#}");
+                                break;
+                            }
+                        }
+                    }
+                    let _ = child.wait();
+                }
+                Err(err) => {
+                    eprintln!("{log_prefix}: can't start `space events`: {err:#}");
+                }
+            }
+            thread::sleep(backoff);
+            backoff = (backoff * 2).min(RECONNECT_MAX);
+        }
+    });
+}
+
+fn run_space(args: &[&str]) -> Result<String> {
+    let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    run_space_owned(&owned)
+}
+
+fn run_space_owned(args: &[String]) -> Result<String> {
+    let output = Command::new(space_bin())
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running `space {}`", args.join(" ")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            bail!("`space {}` exited with {}", args.join(" "), output.status);
+        }
+        bail!("`space {}` failed: {msg}", args.join(" "));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

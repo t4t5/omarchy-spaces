@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // The sidebar's header on the bar, drawn inside the shaded recess over the
 // rail: Omarchy's logo in the rail's icon column, and once the sidebar expands,
@@ -12,9 +13,9 @@ Item {
 
   property var sidebar: null
   property int barSize: Style.bar.sizeHorizontal
-  property color foreground: Color.bar.text
-  property color accent: Color.accent
-  property color hover: Color.menu.selectedBackground
+  property color foreground: Commons.Color.bar.text
+  property color accent: Commons.Color.accent
+  property color hover: Commons.Color.menu.selectedBackground
   property string screenName: ""
   signal toggleRequested()
   signal menuRequested()

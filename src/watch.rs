@@ -16,7 +16,9 @@
 //!
 //! An agent's `done` shows until you focus its window: then its turn is
 //! seen. What agents note has no turns: those are told apart here
-//! (`status::Turns`), and a new watch starts over. With `--sounds`, as the
+//! (`status::Turns`). Both are kept in the runtime directory
+//! (`status::Followed`), so a new watch goes on from where the last one
+//! stopped rather than showing seen turns again. With `--sounds`, as the
 //! plugin runs it, it plays a sound, if the config has them on, when an agent
 //! starts needing you or finishes while you aren't looking (`sound.rs`).
 //!
@@ -42,7 +44,7 @@ use crate::restore;
 use crate::session;
 use crate::spaces::Store;
 use crate::state::{self, Last};
-use crate::{events, kitty, sound, status, terminal, view};
+use crate::{events, sound, status, terminal, view};
 
 /// How often the active space's terminals' shells are read.
 const FAST: Duration = Duration::from_millis(200);
@@ -86,7 +88,6 @@ pub fn watch(sounds: bool) -> Result<()> {
     let mut shells: HashMap<String, (terminal::Place, Option<terminal::Shell>)> = HashMap::new();
     let mut reports_by_window: HashMap<String, Option<space_session::WindowReport>> =
         HashMap::new();
-    let mut kitty = kitty::Reader::default();
     let mut last = Last::load(&state_dir)?;
     // Saving the session is a convenience; the watch goes on without it.
     let mut saver = session::Saver::new(&state_dir, &hypr.instance)
@@ -102,14 +103,16 @@ pub fn watch(sounds: bool) -> Result<()> {
     );
     let mut desktop_entries = desktop::Cache::load();
     let mut last_seen = stamp(&state_dir.join("last"));
-    // The turn each agent was on when you last looked at it.
-    let mut seen: HashMap<String, u64> = HashMap::new();
+    // Each agent's turns, and the one it was on when you last looked at it,
+    // as the last watch left them.
+    let followed_file = paths::turns_file();
+    let mut followed = status::Followed::load(&followed_file);
+    let mut followed_saved = followed.to_json();
     // What each agent was last doing, to ring on a change.
     let mut words: HashMap<String, String> = HashMap::new();
     // When each window's effective status last changed (Unix ms).
     let mut status_since: HashMap<String, (status::Status, u64)> = HashMap::new();
     let mut seeded = false;
-    let mut turns = status::Turns::default();
     // `None` until the config can be read.
     let mut config = read_config();
     let mut config_seen = stamp(&paths::config_file());
@@ -187,23 +190,6 @@ pub fn watch(sounds: bool) -> Result<()> {
         }
         read_all = false;
 
-        // OSC 7501 status from Kitty's remote-control sockets (Omarchy sets
-        // `listen_on unix:${XDG_RUNTIME_DIR}/omarchy-kitty-{kitty_pid}`).
-        let live_pids: HashSet<u32> = snapshot.space_windows.iter().map(|w| w.place.pid).collect();
-        kitty.retain(&live_pids);
-        let mut refreshed_kitty = HashSet::new();
-        for window in &snapshot.space_windows {
-            let pid = window.place.pid;
-            if (refresh_all
-                || snapshot.active() == Some(window.space.as_str())
-                || kitty.has_status(pid)
-                || !kitty.is_known(pid))
-                && refreshed_kitty.insert(pid)
-            {
-                kitty.refresh(pid);
-            }
-        }
-
         // Visits change from other `space` commands.
         let visited = stamp(&state_dir.join("last"));
         if visited != last_seen {
@@ -222,23 +208,22 @@ pub fn watch(sounds: bool) -> Result<()> {
             |window| shells.get(&window.address)?.1.clone(),
             |window| reports_by_window.get(&window.address)?.clone(),
         );
-        live.apply_kitty(&snapshot, &kitty);
         let reports = status::read_reports(&status_dir, true);
         live.apply_reports(&snapshot, &reports, true);
-        turns.follow(live.agents_mut());
+        followed.turns.follow(live.agents_mut());
         // The agent in the window you're looking at is seen, as is a
         // space-level report for the space you're in.
         if let Some(focused) = &focused {
             for (window, agent) in live.agents() {
                 if window == focused {
-                    seen.insert(agent.process.clone(), agent.turn);
+                    followed.seen.insert(agent.process.clone(), agent.turn);
                 }
             }
         }
         if let Some(active) = snapshot.active() {
             for (space, agent) in live.space_agents() {
                 if space == active {
-                    seen.insert(agent.process.clone(), agent.turn);
+                    followed.seen.insert(agent.process.clone(), agent.turn);
                 }
             }
         }
@@ -276,9 +261,17 @@ pub fn watch(sounds: bool) -> Result<()> {
             .chain(live.space_agents())
             .map(|(_, a)| a.process.clone())
             .collect();
-        seen.retain(|key, _| live_keys.contains(key));
+        followed.seen.retain(|key, _| live_keys.contains(key));
         words.retain(|key, _| live_keys.contains(key));
-        live.set_statuses(|agent| seen.get(&agent.process) == Some(&agent.turn));
+        live.set_statuses(|agent| followed.seen.get(&agent.process) == Some(&agent.turn));
+        let followed_now = followed.to_json();
+        if followed_now != followed_saved {
+            // Keeping it is a convenience; the watch goes on without it.
+            if let Err(e) = state::write_atomic(&followed_file, &followed_now) {
+                eprintln!("space: warning: {e:#}");
+            }
+            followed_saved = followed_now;
+        }
         let status_changed = update_status_since(&mut status_since, &live.statuses, state::now());
 
         let mut store = Store::lock(&state_dir)?;
@@ -326,6 +319,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             &status_changed,
             &groups,
             &space_session::list_live_providers(&providers_dir, true),
+            config.as_ref().map(|c| &c.menu),
         ))?;
         if json != printed {
             // Nobody reading any more: done.

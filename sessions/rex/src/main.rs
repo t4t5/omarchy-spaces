@@ -55,12 +55,31 @@ enum Cmd {
     New {
         /// Host name from rex.toml (or endpoint) to create the session on.
         host: Option<String>,
+        /// Starting directory for the new session (local path, or remote path on `host`).
+        #[arg(long, short = 'd', value_name = "DIR")]
+        dir: Option<PathBuf>,
         /// Optional space/session name.
         #[arg(long, short = 'n')]
         name: Option<String>,
         /// Create the space without switching focus to it.
         #[arg(long)]
         silent: bool,
+        /// Print the created space as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a command on a remote Rex host, or here, and exit with its code:
+    /// what a remote space's `meta.exec` runs, for scripts. A remote host has
+    /// to be reached over ssh.
+    Exec {
+        /// Host name from rex.toml (or endpoint); omit for this computer.
+        host: Option<String>,
+        /// Folder to run it in (on `host`; default: its home).
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        /// The command and its arguments, run without a shell.
+        #[arg(last = true, required = true, value_name = "CMD")]
+        command: Vec<String>,
     },
     /// Attach interactively to a Rex block or session (run inside `space ... --exec`).
     Attach {
@@ -131,6 +150,13 @@ enum HostCmd {
         #[arg(long)]
         check: bool,
     },
+    /// Log in to a remote Rex host over ssh again after a refused login,
+    /// which asks your ssh agent once more. Terminals and the daemon then
+    /// reconnect through this login.
+    Login {
+        /// Name of the host to log in to.
+        name: String,
+    },
     /// Remove a remote Rex host from rex.toml.
     Rm {
         /// Name of the host to remove.
@@ -171,7 +197,13 @@ fn main() -> ExitCode {
             explicit_server,
             command,
         }),
-        Cmd::New { host, name, silent } => {
+        Cmd::New {
+            host,
+            dir,
+            name,
+            silent,
+            json,
+        } => {
             let cfg = RexConfig::load_or_default();
             let server_arg = host.or(explicit_server);
             resolve_target(
@@ -180,7 +212,18 @@ fn main() -> ExitCode {
                 explicit_socket.as_deref(),
                 socket,
             )
-            .and_then(|server| commands::new_space(server, name.as_deref(), silent))
+            .and_then(|server| commands::new_space(server, dir, name.as_deref(), silent, json))
+        }
+        Cmd::Exec { host, cwd, command } => {
+            let cfg = RexConfig::load_or_default();
+            let server_arg = host.or(explicit_server);
+            resolve_target(
+                &cfg,
+                server_arg.as_deref(),
+                explicit_socket.as_deref(),
+                socket,
+            )
+            .and_then(|server| commands::exec(server, cwd.as_deref(), &command))
         }
         Cmd::Attach {
             target,
@@ -252,6 +295,7 @@ fn main() -> ExitCode {
                 no_adopt,
                 no_close,
             }),
+            HostCmd::Login { name } => commands::host_login(&name),
             HostCmd::Rm { name } => commands::host_rm(&name),
             HostCmd::Ls { json } => commands::host_ls(json),
             HostCmd::Discover => commands::host_discover(),

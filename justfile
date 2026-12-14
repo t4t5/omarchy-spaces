@@ -8,17 +8,27 @@ install:
 
 # Build space-rex from this checkout and enable its background daemon (leaves your keybindings untouched)
 rex-install:
-    scripts/rex-install.sh
+    scripts/provider-install.sh rex
 
 # Stop and remove space-rex and its user service
-rex-uninstall:
+rex-uninstall: (_provider-uninstall "rex")
+
+# Build space-herdr from this checkout and enable its background daemon (leaves your keybindings untouched)
+herdr-install:
+    scripts/provider-install.sh herdr
+
+# Stop and remove space-herdr and its user service
+herdr-uninstall: (_provider-uninstall "herdr")
+
+_provider-uninstall provider:
     #!/usr/bin/env bash
     set -euo pipefail
-    systemctl --user disable --now space-rex.service 2>/dev/null || true
-    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/space-rex.service"
+    prog="space-{{provider}}"
+    systemctl --user disable --now "$prog.service" 2>/dev/null || true
+    rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$prog.service"
     systemctl --user daemon-reload 2>/dev/null || true
-    cargo uninstall space-rex 2>/dev/null || true
-    echo 'Removed space-rex and space-rex.service. Remove any [terminal] wrapper = ["space", "rex", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one.'
+    cargo uninstall "$prog" 2>/dev/null || true
+    echo "Removed $prog and $prog.service. Remove any [terminal] wrapper = [\"space\", \"{{provider}}\", ...] entry from ~/.config/omarchy-spaces/config.toml if you added one."
 
 # Add the tabs to the bar and the sidebar to the Omarchy shell, and load the Hyprland part
 setup:
@@ -67,15 +77,15 @@ uninstall:
     ./uninstall.sh
     cargo uninstall omarchy-spaces
 
-# Give the plugin that `omarchy plugin add` put there its `space` and `space-rex`, built here, while its version has no release to download
+# Give the plugin that `omarchy plugin add` put there its `space`, `space-rex`, and `space-herdr`, built here, while its version has no release to download
 install-unreleased:
     #!/usr/bin/env bash
     set -euo pipefail
     plugin=~/.config/omarchy/plugins/com.t4t5.spaces
     [[ -d $plugin && ! -L $plugin ]] || { echo "Add it first: omarchy plugin add https://github.com/t4t5/omarchy-spaces.git --enable" >&2; exit 1; }
     releases={{quote(justfile_directory())}}/target/releases
-    cargo build --release --locked -p omarchy-spaces -p space-rex
-    scripts/package.sh target/release/space target/release/space-rex "$(uname -m)" "$releases/v$(jq -r .version manifest.json)"
+    cargo build --release --locked -p omarchy-spaces -p space-rex -p space-herdr
+    scripts/package.sh target/release/space target/release/space-rex target/release/space-herdr "$(uname -m)" "$releases/v$(jq -r .version manifest.json)"
     SPACES_RELEASES="file://$releases" "$plugin/install.sh"
     # It carries on with its setup as it starts.
     omarchy restart shell
@@ -85,13 +95,13 @@ bump version:
     #!/usr/bin/env bash
     set -euo pipefail
     [[ {{quote(version)}} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Give a version such as 0.2.0, without the v" >&2; exit 1; }
-    sed -i 's/^version = ".*"$/version = "{{version}}"/' Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml
-    for pkg in omarchy-spaces space-session space-rex; do
+    sed -i 's/^version = ".*"$/version = "{{version}}"/' Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml sessions/herdr/Cargo.toml
+    for pkg in omarchy-spaces space-session space-rex space-herdr; do
       sed -i "/^name = \"$pkg\"$/{n;s/^version = \".*\"$/version = \"{{version}}\"/}" Cargo.lock
     done
     # install.sh reads it with a sed of its own, so the line stays as it is.
     sed -i 's/^  "version": ".*",$/  "version": "{{version}}",/' manifest.json
-    git commit --quiet -m "Release {{version}}" -- Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml Cargo.lock manifest.json
+    git commit --quiet -m "Release {{version}}" -- Cargo.toml sessions/sdk/Cargo.toml sessions/rex/Cargo.toml sessions/herdr/Cargo.toml Cargo.lock manifest.json
     git tag v{{version}}
     git show --stat --oneline HEAD
 
@@ -117,3 +127,13 @@ reload:
 # Go between spaces quickly, here, and check that the sidebar and bars keep up
 stress rounds="20":
     python3 scripts/stress.py {{rounds}}
+
+# Preview README as GitHub renders it (dark by default; `just readme-preview light`)
+readme-preview theme="dark":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.readme-preview.html
+    # Export next to the README so relative image paths keep working.
+    uvx grip --export --quiet --user "$(gh api user --jq .login)" --pass "$(gh auth token)" README.md "$out"
+    sed -i 's|<html lang="en">|<html lang="en" data-color-mode="{{theme}}" data-{{theme}}-theme="{{theme}}">|' "$out"
+    xdg-open "$out"

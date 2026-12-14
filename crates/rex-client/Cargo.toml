@@ -1,6 +1,6 @@
 [package]
 name = "rex-client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Sync Rust client for the Rex control and terminal data protocols"
@@ -13,7 +13,7 @@ categories = ["api-bindings", "network-programming", "command-line-interface"]
 [dependencies]
 data-encoding = "2.11.1"
 percent-encoding = "2.3.2"
-rustix = { version = "1.1.6", features = ["event", "process"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 shlex = "2.0.1"

@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 // The built-in sidebar search block (`"search"` in `sidebar.widgets`). Click
@@ -20,10 +21,10 @@ Item {
   property var screen: null
   property real textShown: 1
   property var settings: ({})
-  property color foreground: Color.bar.text
-  property color accent: Color.accent
-  property color hoverBackground: Color.menu.selectedBackground
-  property color selectedBackground: Color.menu.selectedBackground
+  property color foreground: Commons.Color.bar.text
+  property color accent: Commons.Color.accent
+  property color hoverBackground: Commons.Color.menu.selectedBackground
+  property color selectedBackground: Commons.Color.menu.selectedBackground
   property real highlightWidth: width
 
   readonly property int slot: root.sidebar ? root.sidebar.cell : 0
@@ -207,8 +208,8 @@ Item {
       anchors.fill: parent
       implicitWidth: addTipLabel.implicitWidth + 20
       implicitHeight: addTipLabel.implicitHeight + 14
-      color: Color.tooltip.background
-      borderSpec: Border.surfaceSpec("tooltip", "border", Color.tooltip.border, 1)
+      color: Commons.Color.tooltip.background
+      borderSpec: Border.surfaceSpec("tooltip", "border", Commons.Color.tooltip.border, 1)
       radius: Style.cornerRadius
 
       Text {
@@ -216,7 +217,7 @@ Item {
         anchors.centerIn: parent
         textFormat: Text.PlainText
         text: "Add a host"
-        color: Color.tooltip.text
+        color: Commons.Color.tooltip.text
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
       }

@@ -59,6 +59,13 @@ pub fn status_dir() -> PathBuf {
     runtime_dir().join("status")
 }
 
+/// `$XDG_RUNTIME_DIR/omarchy-spaces/turns.json`: which agents' turns
+/// `space watch` has followed and you've seen, so a new watch goes on from
+/// them (`status::Followed`).
+pub fn turns_file() -> PathBuf {
+    runtime_dir().join("turns.json")
+}
+
 /// `$XDG_RUNTIME_DIR/omarchy-spaces/windows/`: ephemeral runtime report files
 /// written by live window processes and the `space shell` adapter (`<pid>.json`).
 pub fn windows_dir() -> PathBuf {
@@ -89,16 +96,6 @@ pub fn restoring_file() -> PathBuf {
 /// exits before a window maps.
 pub fn restore_dir() -> PathBuf {
     runtime_dir().join("restore")
-}
-
-/// `$XDG_RUNTIME_DIR/omarchy-kitty-<pid>`: the remote-control socket Omarchy's
-/// default `/etc/xdg/kitty/kitty.conf` opens for each Kitty process.
-pub fn kitty_socket(pid: u32) -> PathBuf {
-    env::var_os("XDG_RUNTIME_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir)
-        .join(format!("omarchy-kitty-{pid}"))
 }
 
 /// A path as written in the config, `~/` meaning the home folder.

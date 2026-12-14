@@ -3,6 +3,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import Quickshell
 import qs.Commons
+import qs.Commons as Commons
 
 // Shows the apps open in a tab as icons, last used first.
 //
@@ -26,12 +27,12 @@ Item {
 
   property var tab: null
   property var settings: ({})
-  property color foreground: Color.bar.text
-  property color accent: Color.accent
+  property color foreground: Commons.Color.bar.text
+  property color accent: Commons.Color.accent
 
   readonly property string home: Quickshell.env("HOME") || ""
   readonly property string omarchyPath: Quickshell.env("OMARCHY_PATH") || "/usr/share/omarchy"
-  readonly property bool lightBar: 0.2126 * Color.bar.background.r + 0.7152 * Color.bar.background.g + 0.0722 * Color.bar.background.b > 0.5
+  readonly property bool lightBar: 0.2126 * Commons.Color.bar.background.r + 0.7152 * Commons.Color.bar.background.g + 0.0722 * Commons.Color.bar.background.b > 0.5
 
   readonly property int maxIcons: root.settings && typeof root.settings.max === "number" && root.settings.max > 0 ? Math.round(root.settings.max) : 3
   readonly property bool desktop: !(root.settings && root.settings.desktop === false)
@@ -99,7 +100,7 @@ Item {
   }
 
   readonly property var items: {
-    DesktopEntries.applications.values
+    var applications = DesktopEntries.applications.values
     if (!root.appsKey) return []
     var entries = root.appsKey.split("\n")
     var out = []

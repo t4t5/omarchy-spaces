@@ -189,9 +189,44 @@ enum Cmd {
     /// List, go to, and move windows across spaces and tabs.
     #[command(subcommand)]
     Window(WindowCmd),
+    /// Run custom menu entries configured in `config.toml`: what the plugin
+    /// runs when one is picked, and for it alone.
+    #[command(subcommand, hide = true)]
+    Menu(MenuCmd),
     /// External provider command: `space <name> [args...]` runs `space-<name> [args...]`.
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+enum MenuCmd {
+    /// Run a custom menu entry by index against a space or tab.
+    Run {
+        /// Which menu the entry belongs to (`space` or `tab`).
+        kind: MenuKindArg,
+        /// Zero-based index into `[[menu.space]]` or `[[menu.tab]]`.
+        index: usize,
+        /// Target space id/name (for `space`) or tab id (for `tab`).
+        target: String,
+        /// Expected entry label, to guard against config edits between open and click.
+        #[arg(long)]
+        label: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum MenuKindArg {
+    Space,
+    Tab,
+}
+
+impl From<MenuKindArg> for commands::MenuKind {
+    fn from(kind: MenuKindArg) -> Self {
+        match kind {
+            MenuKindArg::Space => commands::MenuKind::Space,
+            MenuKindArg::Tab => commands::MenuKind::Tab,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -552,6 +587,12 @@ fn main() -> ExitCode {
         Cmd::Window(WindowCmd::Tab { n, silent, window }) => {
             commands::window_to_tab(n, silent, window.as_deref())
         }
+        Cmd::Menu(MenuCmd::Run {
+            kind,
+            index,
+            target,
+            label,
+        }) => commands::menu_run(kind.into(), index, target, label),
         Cmd::External(_) => unreachable!("handled before match"),
     };
 

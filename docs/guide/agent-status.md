@@ -14,7 +14,7 @@ A space shows whichever of its agents most needs you.
 
 These work out of the box, with nothing to set up:
 
-- **Any OSC 7501 agent or tool** (such as **Pi**, **OpenCode**, Terraform, or agents over SSH) in terminals opened by Spaces — `space shell` runs a transparent pass-through PTY that reads OSC 7501 in-band across Foot, Ghostty, Alacritty, and Kitty. Bind `SUPER + RETURN` to `spaces.terminal()` (see [Keys](keys.md)) so split terminals you open with `Super+Return` go through `space shell` too. On Kitty 0.50+ on Omarchy, Spaces also reads OSC 7501 directly from Omarchy's `$XDG_RUNTIME_DIR/omarchy-kitty-<pid>` sockets for terminals opened outside `space`.
+- **Any OSC 7501 agent or tool** (such as **Pi**, **OpenCode**, Terraform, or agents over SSH) in terminals opened by Spaces — `space shell` runs a transparent pass-through PTY that reads OSC 7501 in-band across Foot, Ghostty, Alacritty, and Kitty. Bind `SUPER + RETURN` to `spaces.terminal()` (see [Keys](keys.md)) so split terminals you open with `Super+Return` go through `space shell` too. Terminals opened outside `space` don't report OSC 7501; a script in one can still use `space status`.
 - **Claude Code**
 - **Antigravity CLI**
 - **Codex CLI**

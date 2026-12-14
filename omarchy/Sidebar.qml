@@ -361,15 +361,16 @@ Item {
     if (index >= 0) root.activate(index, true)
   }
 
-  // Moves the space at `from` in the list to `to`, where a drag dropped it.
-  // The list shows the new order at once rather than waiting for `space
-  // watch` to print it, so the row doesn't jump back first. Only the whole
-  // list is dragged, never a search's, whose order is the search's own.
+  // Moves the space at `from` in the list to `to`, where a drag dropped it,
+  // with the spaces nested under it. The list shows the new order at once
+  // rather than waiting for `space watch` to print it, so the row doesn't
+  // jump back first. Only the whole list is dragged, never a search's, whose
+  // order is the search's own.
   function reorder(from, to) {
     if (from === to || root.filterText !== "") return
     var row = root.rows[from]
     if (!row || row.id === "home" || to < 1) return
-    root.pendingOrder = Spaces.moveRow(root.rows, from, to).map(function(r) { return r.id })
+    root.pendingOrder = Spaces.moveSpace(root.rows, from, to).map(function(r) { return r.id })
     root.picked = row.id
     ordering.restart()
     // Positions count from the first space below home.

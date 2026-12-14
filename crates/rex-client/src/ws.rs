@@ -4,14 +4,12 @@
 //! the transports (including `ssh <target> rex __internal dial-stdio`) and a
 //! small blocking/non-blocking API that fits a `poll()` loop.
 
-use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::time::Duration;
 
 use rustix::event::{self, PollFd, PollFlags, Timespec};
@@ -23,6 +21,7 @@ use tungstenite::protocol::{Message as WsMessage, WebSocketConfig};
 
 use crate::endpoint::{Endpoint, check_ssh_socket, check_ssh_target};
 use crate::error::{Error, InvalidEndpoint, Result};
+use crate::ssh::Ssh;
 
 /// A message received by [`WebSocket::recv`] or [`WebSocket::try_recv`].
 /// Fragmented messages arrive whole, and pings and pongs are answered and
@@ -69,32 +68,15 @@ struct SshStream {
 
 impl SshStream {
     fn spawn(
+        ssh: &Ssh,
         target: &str,
         port: Option<u16>,
         socket: Option<&str>,
         timeout: Option<Duration>,
     ) -> io::Result<Self> {
-        let custom_ssh = std::env::var("REX_SSH").ok().filter(|s| !s.is_empty());
-        let multiplex =
-            custom_ssh.is_none() && std::env::var("REX_SSH_MULTIPLEX").as_deref() != Ok("0");
-        let ssh = custom_ssh.unwrap_or_else(|| "ssh".into());
-        let mut cmd = Command::new(&ssh);
+        let mut cmd = ssh.command(port, timeout);
         cmd.arg("-T")
-            .args(["-o", "BatchMode=yes"])
-            .args(["-o", "ServerAliveInterval=15"])
-            .args(["-o", "ServerAliveCountMax=2"]);
-        if let Some(secs) = timeout.map(|d| d.as_secs().max(1)) {
-            cmd.args(["-o", &format!("ConnectTimeout={secs}")]);
-        }
-        if multiplex && let Some(control_path) = ssh_control_path() {
-            cmd.args(["-o", "ControlMaster=auto"])
-                .args(["-o", "ControlPersist=60"])
-                .args(["-o", &format!("ControlPath={control_path}")]);
-        }
-        if let Some(p) = port {
-            cmd.args(["-p", &p.to_string()]);
-        }
-        cmd.arg("--")
+            .arg("--")
             .arg(target)
             .arg(remote_dial_command(socket)?)
             .stdin(Stdio::piped())
@@ -102,7 +84,7 @@ impl SshStream {
             .stderr(Stdio::null());
         let mut child = cmd
             .spawn()
-            .map_err(|e| io::Error::new(e.kind(), format!("can't spawn `{ssh}`: {e}")))?;
+            .map_err(|e| io::Error::new(e.kind(), format!("can't spawn `{}`: {e}", ssh.program)))?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(io::Error::other("ssh stdio missing"));
         };
@@ -158,22 +140,6 @@ fn remote_dial_command(socket: Option<&str>) -> io::Result<String> {
     shlex::try_join(words).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-/// Directory for OpenSSH `ControlMaster` sockets, short enough that
-/// `<dir>/ssh-%C` stays safely under the ~104-byte Unix `sun_path` limit.
-fn ssh_control_path() -> Option<String> {
-    let uid = rustix::process::geteuid().as_raw();
-    let dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|d| !d.is_empty())
-        .map(|d| PathBuf::from(d).join("rex"))
-        .filter(|p| p.as_os_str().len() <= 50)
-        .unwrap_or_else(|| PathBuf::from(format!("/tmp/rex-ssh-{uid}")));
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(&dir).ok()?;
-    let path = dir.join("ssh-%C");
-    path.to_str().map(String::from)
-}
-
 enum Stream {
     Unix(UnixStream),
     Tcp(TcpStream),
@@ -226,8 +192,11 @@ impl Transport {
                 if *port == Some(0) {
                     return Err(InvalidEndpoint("SSH port must be non-zero".into()).into());
                 }
+                let ssh = Ssh::from_env();
+                ssh.ensure_login(target, *port, timeout, false)
+                    .map_err(|e| e.into_error(endpoint))?;
                 Stream::Ssh(
-                    SshStream::spawn(target, *port, socket.as_deref(), timeout)
+                    SshStream::spawn(&ssh, target, *port, socket.as_deref(), timeout)
                         .map_err(connect_err)?,
                 )
             }

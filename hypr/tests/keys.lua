@@ -219,6 +219,76 @@ equal(dispatched[before + 7][2].workspace, "name:s1:4")
 spaces.move_window_to_tab(3)()
 equal(dispatched[before + 8][2].workspace, "name:s1:4")
 
+-- Window drag-to-space bindings: tag window rule, cursor hit-test, and
+-- start/end/cancel notifications without Lua polling.
+local rules, execs, drag_binds = {}, {}, {}
+local cursor = { x = 200, y = 200 }
+local ws_windows = {}
+monitor.position = { x = 0, y = 0 }
+monitor.active_workspace = {
+  name = "s1:1",
+  get_windows = function()
+    return ws_windows
+  end,
+}
+hl.window_rule = function(rule)
+  rules[#rules + 1] = rule
+end
+hl.exec_cmd = function(cmd)
+  execs[#execs + 1] = cmd
+end
+hl.get_cursor_pos = function()
+  return cursor
+end
+hl.get_monitor_at_cursor = function()
+  return monitor
+end
+o.bind = function(keys, desc, action, opts)
+  drag_binds[#drag_binds + 1] = { keys = keys, desc = desc, action = action, opts = opts or {} }
+end
+
+spaces.bind_window_drop()
+equal(#rules, 1)
+equal(rules[1].match.tag, "omarchy-spaces-drag")
+equal(#drag_binds, 2)
+equal(drag_binds[1].keys, "SUPER + mouse:272")
+equal(drag_binds[1].opts.non_consuming, true)
+equal(drag_binds[2].desc, nil)
+equal(drag_binds[2].opts.release, true)
+equal(drag_binds[2].opts.transparent, true)
+equal(drag_binds[2].opts.ignore_mods, true)
+equal(drag_binds[2].opts.non_consuming, true)
+
+local press, release = drag_binds[1].action, drag_binds[2].action
+
+-- Pressing on empty desktop or a fullscreen window starts nothing.
+ws_windows = {
+  { address = "0xfull", class = "mpv", at = { x = 0, y = 0 }, size = { x = 500, y = 500 }, fullscreen = 2 },
+}
+press()
+equal(#execs, 0)
+
+-- Pressing picks the floating window under the pointer over a tiled one beneath it.
+ws_windows = {
+  { address = "0xtiled", class = "kitty", at = { x = 45, y = 28 }, size = { x = 800, y = 600 }, floating = false, focus_history_id = 0 },
+  { address = "0xfloat", class = "chromium", at = { x = 100, y = 100 }, size = { x = 300, y = 300 }, floating = true, focus_history_id = 1 },
+}
+cursor = { x = 200, y = 200 }
+press()
+equal(#execs, 1)
+local start_id = execs[1]:match("dragWindow 'start (%S+) 0xfloat chromium'$")
+assert(start_id, "unexpected start command: " .. tostring(execs[1]))
+
+cursor = { x = 20, y = 150 }
+release()
+equal(#execs, 2)
+equal(execs[2], call .. "dragWindow 'end " .. start_id .. " 0xfloat eDP-1 20 150'")
+
+-- Pressing on the sidebar (outside all windows) starts nothing.
+cursor = { x = 15, y = 150 }
+press()
+equal(#execs, 2)
+
 -- What `space` itself calls (src/hypr.rs).
 equal(type(spaces.internal.sync), "function")
 equal(type(spaces.internal.show), "function")

@@ -5,6 +5,7 @@ mod data;
 mod endpoint;
 mod error;
 mod event;
+mod ssh;
 mod types;
 mod view;
 mod ws;
@@ -19,7 +20,8 @@ pub use data::{
 };
 pub use endpoint::{Endpoint, discover_socket, parse_socket_address};
 pub use error::{Error, InvalidEndpoint, Result};
-pub use event::{BlockEvent, Event, SessionEvent};
+pub use event::{BlockEvent, Event, PerformRequest, SessionEvent};
+pub use ssh::{ssh_command, ssh_login, ssh_refusal};
 pub use types::{
     ApiError, BlockProcess, NewSession, ProcessInfo, ProgramStatusRecord, RexSession,
     ShellBlockOptions, ViewBlock, Welcome,

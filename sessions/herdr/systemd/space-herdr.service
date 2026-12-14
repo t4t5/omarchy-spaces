@@ -1,0 +1,13 @@
+[Unit]
+Description=Omarchy Spaces session provider daemon for Herdr (herdr-core)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/space-herdr daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

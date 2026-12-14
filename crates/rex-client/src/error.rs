@@ -31,6 +31,13 @@ pub enum Error {
         source: io::Error,
     },
 
+    /// ssh can't log in to the server until someone answers it: their key
+    /// agent refused the key or nobody approved it in time, or ssh needs a
+    /// passphrase or a new host key. Connecting fails with this, without
+    /// asking again, until [`ssh_login`](crate::ssh_login) succeeds.
+    #[error("can't log in to {endpoint}: {reason}")]
+    SshRefused { endpoint: String, reason: String },
+
     /// Reading from or writing to an open connection failed, including
     /// timeouts. `during` says what the client was doing.
     #[error("{during}")]

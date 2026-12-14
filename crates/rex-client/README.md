@@ -50,6 +50,8 @@ loop {
 
 `RexControl` is `AsFd`, so you can wait on it with `poll()` alongside other inputs and read events with `try_next_event`. To stream a block's terminal output, use `open_terminal_stream`.
 
+To run a command on an SSH endpoint's host, `ssh_command` gives an `ssh` command that shares the login the client's connections use: append the remote command line.
+
 ## Licence
 
 MIT

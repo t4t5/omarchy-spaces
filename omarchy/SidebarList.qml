@@ -38,6 +38,7 @@ Item {
 
   property var sidebar: null
   property var controller: null
+  property var windowDrag: null
   property var settings: ({})
   property color foreground: Commons.Color.bar.text
   // How much of it shows, from its left edge.
@@ -195,6 +196,27 @@ Item {
     root.dragMax = 0
     root.dragDy = 0
   }
+
+  // The shown items, kept in place as `space watch` updates them (see
+  // Spaces.syncModel), so a row isn't remade each time its space changes.
+  ListModel {
+    id: entries
+  }
+
+  function syncEntries() {
+    Spaces.syncModel(entries, root.sidebar ? root.sidebar.shownItems : [])
+  }
+
+  onSidebarChanged: root.syncEntries()
+
+  Connections {
+    target: root.sidebar
+    function onShownItemsChanged() { root.syncEntries() }
+  }
+
+  // Set while a drop moves the rows, so the ones aside jump to their new
+  // places rather than sliding back from the old.
+  property bool settling: false
 
   function reveal() {
     if (root.sidebar.selectedItemIndex >= 0) list.positionViewAtIndex(root.sidebar.selectedItemIndex, ListView.Contain)
@@ -367,7 +389,7 @@ Item {
     ListView {
       id: list
       anchors.fill: parent
-      model: root.sidebar.shownItems
+      model: entries
       clip: true
       spacing: 0
       boundsBehavior: Flickable.StopAtBounds
@@ -375,14 +397,29 @@ Item {
 
         delegate: Item {
           id: entryItem
-          required property var modelData
+          required property string json
           required property int index
+          readonly property var modelData: JSON.parse(json)
 
           readonly property string kind: modelData.kind || "space"
           readonly property bool isGroup: kind === "group"
           readonly property bool isEmpty: kind === "empty"
           readonly property bool isSpace: kind === "space"
           readonly property var row: isSpace ? modelData.row : null
+          // Nested under the space above (Spaces nests one level).
+          readonly property bool nested: isSpace && Number(modelData.depth) > 0
+          readonly property bool bareNestedIcon: nested && !!icon && !imageIcon
+          // Collapsed, every space centres its badge on the rail. Expanded, a
+          // nested one lines its badge up with its parent's name, its own
+          // name just after it.
+          readonly property real collapsedBadgeX: (root.slot - root.badgeSize) / 2
+          readonly property real expandedBadgeW: bareNestedIcon ? Math.round(root.badgeSize * 0.58) : root.badgeSize
+          readonly property real expandedBadgeX: nested ? root.textX : collapsedBadgeX
+          readonly property real badgeX: collapsedBadgeX + (expandedBadgeX - collapsedBadgeX) * root.expansion
+          readonly property real badgeW: root.badgeSize + (expandedBadgeW - root.badgeSize) * root.expansion
+          readonly property real labelLeft: nested
+            ? root.textX + (expandedBadgeX + expandedBadgeW + Style.spacing.xs - root.textX) * root.expansion
+            : root.textX
           readonly property int groupTopGap: isGroup && !modelData.first ? Style.spacing.xs : 0
 
           readonly property bool selected: isSpace && !!row && row.id === root.sidebar.selectedSpaceId
@@ -395,6 +432,11 @@ Item {
           readonly property string icon: isSpace && !!row ? (picking && root.controller.iconPreview ? root.controller.iconPreview : row.icon) : ""
           readonly property bool imageIcon: isSpace && !home && Spaces.isImageIcon(icon)
           readonly property bool home: isSpace && !!row && row.id === "home"
+          // A window being dragged over this screen's sidebar would go here if let go of now.
+          readonly property bool dropTarget: isSpace && !!row && !!root.windowDrag && !!root.screen
+            && root.windowDrag.hoverScreen === root.screen.name
+            && root.windowDrag.hoverSpace !== ""
+            && root.windowDrag.hoverSpace === row.id && !row.active
           readonly property color hue: !isSpace || home ? root.foreground
             : (Spaces.badgeColor(row.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
           readonly property bool dragged: isSpace && root.dragFrom === index
@@ -402,7 +444,7 @@ Item {
           readonly property var space: isSpace && root.hasWidgets ? Spaces.publicSpaceRow(row) : null
           // Aside, to open the gap a dragged row would drop into.
           property real shift: isSpace ? Spaces.dragShift(index, root.dragFrom, root.dragTo, root.pitch) : 0
-          Behavior on shift { NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
+          Behavior on shift { enabled: !root.settling; NumberAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic } }
 
           width: ListView.view.width
           height: isGroup ? root.groupHeaderHeight + groupTopGap
@@ -647,23 +689,26 @@ Item {
             // pointer, or while the row is being renamed or has its menu open.
             Highlight {
               held: !!entryItem.row && entryItem.row.active
-              lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged
+              lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged || entryItem.dropTarget
                 || (!(root.controller && root.controller.menuRow) && !(root.controller && root.controller.iconRow) && entryItem.selected && (root.sidebar.searching || rowMouse.containsMouse))
-              border.width: entryItem.renaming ? 1 : 0
+              border.width: entryItem.renaming || entryItem.dropTarget ? 1 : 0
               border.color: root.accent
             }
 
             // Its badge: two letters on a tint of its colour, or the icon you
             // picked for it, a glyph in its colour or an emoji; a house for
-            // home, which is no folder's.
+            // home, which is no folder's. A nested space's glyph or emoji
+            // drops its tint as the sidebar expands, to sit beside its name.
             Rectangle {
               id: badge
-              x: (root.slot - width) / 2
+              x: entryItem.badgeX
               anchors.verticalCenter: parent.verticalCenter
-              width: root.badgeSize
+              width: entryItem.badgeW
               height: root.badgeSize
               radius: root.sidebar.badgeRadius
-              color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b, entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
+              color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b,
+                (entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
+                * (entryItem.bareNestedIcon ? (1 - root.expansion) : 1))
               opacity: !!entryItem.row && entryItem.row.active ? 1 : 1 - 0.45 * (1 - root.expansion)
 
               // The space you're in, on the rail: bordered in the theme's
@@ -700,8 +745,9 @@ Item {
                 anchors.fill: parent
                 // A house (nf-md-home_outline).
                 text: entryItem.home ? "\u{f06a1}" : (!entryItem.imageIcon && entryItem.icon) || Spaces.monogram(entryItem.row ? entryItem.row.label : "")
-                color: entryItem.hue
-                opacity: entryItem.home ? 0.8 : 1
+                color: entryItem.bareNestedIcon && root.expansion > 0.5 ? root.foreground : entryItem.hue
+                opacity: entryItem.home ? 0.8
+                  : (entryItem.bareNestedIcon && root.expansion > 0.5 ? (!!entryItem.row && entryItem.row.active ? 0.85 : 0.55) : 1)
                 font.family: root.fontFamily
                 font.pixelSize: entryItem.home ? Style.font.icon
                   : letters ? Math.round(root.badgeSize * 0.42)
@@ -724,7 +770,7 @@ Item {
             // Its name, centred, or above its widgets when any of them shows.
             Item {
               anchors.fill: parent
-              anchors.leftMargin: root.textX
+              anchors.leftMargin: entryItem.labelLeft
               anchors.rightMargin: Style.spacing.rowPaddingX
               opacity: root.textShown
 
@@ -887,7 +933,9 @@ Item {
                 }
                 if (!entryItem.dragged) return
                 root.dragDy = dy
-                root.dragTo = Spaces.dropIndexInBounds(entryItem.index, dy, root.pitch, root.dragMin, root.dragMax)
+                var items = root.sidebar.shownItems
+                root.dragTo = Spaces.snapDrop(items, entryItem.index,
+                  Spaces.dropIndexInBounds(entryItem.index, dy, root.pitch, root.dragMin, root.dragMax))
               }
               onReleased: {
                 if (!entryItem.dragged) return
@@ -896,9 +944,11 @@ Item {
                 var items = root.sidebar.shownItems
                 var fromId = items[from] && items[from].row ? items[from].row.id : ""
                 var toId = items[to] && items[to].row ? items[to].row.id : ""
+                // The rows move to the new order as the drag ends, in one go.
+                root.settling = true
+                if (fromId && toId && fromId !== toId) root.sidebar.reorderById(fromId, toId)
                 root.endDrag()
-                // Later: the new order makes new rows, this one among them.
-                if (fromId && toId && fromId !== toId) Qt.callLater(root.sidebar.reorderById, fromId, toId)
+                root.settling = false
               }
               onCanceled: if (entryItem.dragged) root.endDrag()
               onClicked: function(mouse) {
@@ -974,4 +1024,23 @@ Item {
         font.pixelSize: Style.font.body
       }
     }
+
+  // Whether a point on this screen (in its logical pixels) is over this
+  // sidebar, and which space row it lands on (WindowDrag.qml).
+  function dropAt(x, y) {
+    var at = root.mapFromItem(null, x, y)
+    if (at.x < 0 || at.x >= root.shownWidth || at.y < 0 || at.y >= root.height)
+      return { over: false, space: "" }
+    var inList = list.mapFromItem(null, x, y)
+    if (inList.y < 0 || inList.y >= list.height)
+      return { over: true, space: "" }
+    var entry = list.itemAt(list.contentX + Math.max(0, Math.min(inList.x, list.width - 1)), list.contentY + inList.y)
+    return { over: true, space: entry && entry.isSpace && entry.row ? String(entry.row.id || "") : "" }
+  }
+
+  Component.onCompleted: {
+    root.syncEntries()
+    if (root.windowDrag && root.screen) root.windowDrag.addTarget(root.screen.name, root)
+  }
+  Component.onDestruction: if (root.windowDrag && root.screen) root.windowDrag.removeTarget(root.screen.name, root)
 }

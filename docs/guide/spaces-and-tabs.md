@@ -10,7 +10,7 @@ A **space** holds one piece of work. Each space has its own **tabs**, and each t
 
 **Moving.** Drag a space up or down the sidebar. `home` stays first.
 
-**Closing.** A space stays until you close it. Closing its last window, however it goes (`super+w`, `exit`, the app quitting), leaves it empty, with its name and icon, and going back to it opens an empty tab. To close the space, right-click it and choose Close space. Its windows close with it, and you go back to the space you were in before. Each app is asked to close, as `super+w` does, so it can still stop to save; if one does, the space stays with what's still open.
+**Closing.** A space stays until you close it. Closing its last window, however it goes (`super+w`, `exit`, the app quitting), leaves it empty, with its name and icon, and going back to it opens an empty tab, with the name you gave the tab you left it on. To close the space, right-click it and choose Close space. Its windows close with it, and you go back to the space you were in before. Each app is asked to close, as `super+w` does, so it can still stop to save; if one does, the space stays with what's still open.
 
 ## Tabs
 

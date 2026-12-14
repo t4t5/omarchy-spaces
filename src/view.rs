@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::Serialize;
 use space_session::{GroupAction, GroupReport, ProviderHosts, ProviderReport};
 
+use crate::config;
 use crate::live::{Live, Row, Screen, Snapshot, TerminalRow};
 use crate::name;
 use crate::status::Status;
@@ -40,6 +41,33 @@ pub(crate) struct State<'a> {
     /// (`providers/<id>.json`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     providers: Vec<Provider<'a>>,
+    /// Custom entries for the space and tab right-click menus (`config.toml`).
+    #[serde(skip_serializing_if = "Menu::is_empty")]
+    menu: Menu<'a>,
+}
+
+/// Custom entries for the space and tab right-click menus.
+#[derive(Debug, Default, Serialize)]
+struct Menu<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    space: Vec<MenuItem<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tab: Vec<MenuItem<'a>>,
+}
+
+impl Menu<'_> {
+    fn is_empty(&self) -> bool {
+        self.space.is_empty() && self.tab.is_empty()
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct MenuItem<'a> {
+    label: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    when: Option<&'a str>,
 }
 
 /// A running session provider, and what it offers.
@@ -139,6 +167,9 @@ struct Space<'a> {
     folder: Option<&'a Path>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     meta: &'a BTreeMap<String, serde_json::Value>,
+    /// The space it's nested under, right above it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<&'a str>,
     active: bool,
     windows: Option<u32>,
     /// How many tabs it has: the most on any one monitor, as that monitor's
@@ -157,6 +188,7 @@ pub(crate) fn state<'a>(
     status_changed_at: &HashMap<String, u64>,
     groups: &'a [GroupReport],
     providers: &'a [ProviderReport],
+    menu: Option<&'a config::Menu>,
 ) -> State<'a> {
     let focused = snapshot.screens.iter().find(|screen| screen.focused);
     State {
@@ -184,7 +216,26 @@ pub(crate) fn state<'a>(
                 })
             })
             .collect(),
+        menu: menu.map(custom_menu).unwrap_or_default(),
     }
+}
+
+fn custom_menu(menu: &config::Menu) -> Menu<'_> {
+    Menu {
+        space: menu_items(&menu.space),
+        tab: menu_items(&menu.tab),
+    }
+}
+
+fn menu_items(entries: &[config::MenuEntry]) -> Vec<MenuItem<'_>> {
+    entries
+        .iter()
+        .map(|e| MenuItem {
+            label: &e.label,
+            icon: e.icon.as_deref(),
+            when: e.when.as_deref(),
+        })
+        .collect()
 }
 
 fn group(report: &GroupReport) -> Group<'_> {
@@ -267,6 +318,7 @@ fn space<'a>(
         icon: row.icon.as_deref(),
         folder: row.folder.as_ref().map(|f| f.path()),
         meta: &row.meta,
+        parent: row.parent.as_deref(),
         active: row.active,
         windows: row.windows,
         tabs: u32::try_from(tabs).unwrap_or(u32::MAX),
@@ -293,7 +345,9 @@ mod tests {
             named: false,
             icon: None,
             folder: None,
+            folder_remote: false,
             meta: BTreeMap::new(),
+            parent: None,
             active: false,
             windows: None,
             workspaces: None,
@@ -315,7 +369,7 @@ mod tests {
             shows: name::locate(-5, "chat"),
         });
         let live = Live::default();
-        let state = state(&snapshot, &live, &[], &HashMap::new(), &[], &[]);
+        let state = state(&snapshot, &live, &[], &HashMap::new(), &[], &[], None);
         assert_eq!(state.focused, Some("eDP-1"));
         assert_eq!(state.monitors[0].space, HOME);
         assert_eq!(state.monitors[0].tab, None);
@@ -350,6 +404,7 @@ mod tests {
             &HashMap::new(),
             &[],
             &[],
+            None,
         );
         assert_eq!(state.spaces[0].tabs, 3, "the most on one monitor");
         assert_eq!(state.spaces[1].tabs, 0, "none for an empty space");

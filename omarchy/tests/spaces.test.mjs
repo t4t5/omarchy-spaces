@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemIndexOfSpace, groupDragBounds, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, tabCountLabel } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint, tabCountLabel } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -30,7 +30,7 @@ test("parses a line of space watch", () => {
   assert.deepEqual(state.monitors.map((m) => [m.name, m.space, m.tab, m.refresh, m.tiled]), [["eDP-1", "s1", "s1:2", 120, true], ["DP-1", "s1", "s1:11", 60, false]])
   const rows = state.spaces
   assert.equal(rows.length, 4)
-  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, active: false, windows: 4, tabs: 0, leftAt: 1000, status: "", terminals: [] })
+  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, parent: "", active: false, windows: 4, tabs: 0, leftAt: 1000, status: "", terminals: [] })
   assert.equal(rows[3].windows, -1, "no count without Hyprland")
   assert.equal(rows[3].named, true)
   assert.deepEqual(rowsOf([{ label: "x" }]), [], "rows without an id are dropped")
@@ -207,6 +207,96 @@ test("shares the bar's room between tabs, short ones whole", () => {
   assert.equal(fairCap([], 10), Infinity)
 })
 
+test("progressively compresses tabs before overflowing into scroll", () => {
+  const opts = { normalPadding: 12, compactPadding: 6, minLabelRoom: 30 }
+  const tabs = [
+    { natural: 70, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 110, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 110, compact: 30, canDropLabel: true, active: true, editing: false },
+  ]
+  // Stage 0: fits at normalPadding (290 + 3*24 = 362).
+  assert.deepEqual(tabLayout(tabs, 400, opts), {
+    padding: 12,
+    widths: [94, 134, 134],
+    showLabels: [true, true, true],
+    overflow: false,
+  })
+  assert.deepEqual(tabLayout(tabs, Infinity, opts), {
+    padding: 12,
+    widths: [94, 134, 134],
+    showLabels: [true, true, true],
+    overflow: false,
+  })
+
+  // Stage 1a: tighter padding alone keeps all titles whole (290 + 3*12 = 326 <= 344 < 362).
+  const tightPad = tabLayout(tabs, 344, opts)
+  assert.equal(tightPad.padding, 9)
+  assert.deepEqual(tightPad.widths, [88, 128, 128])
+  assert.deepEqual(tightPad.showLabels, [true, true, true])
+  assert.equal(tightPad.overflow, false)
+
+  // Stage 1b: fair eliding over label room while every label stays >= minLabelRoom.
+  // contentRoom = 276 - 36 = 240; compacts = 90; extraRoom = 150.
+  // extras = [40, 80, 80] -> fairCap([40, 80, 80], 150) = 55 (>= 30).
+  const elided = tabLayout(tabs, 276, opts)
+  assert.equal(elided.padding, 6)
+  assert.deepEqual(elided.widths, [82, 97, 97])
+  assert.deepEqual(elided.showLabels, [true, true, true])
+  assert.equal(elided.overflow, false)
+
+  // Stage 2 (active keeps title): contentRoom = 216 - 36 = 180; compacts = 90; extraRoom = 90.
+  // Stage 1b would give [30, 30, 30] — still >= 30! Push tighter: room = 200 -> contentRoom = 164 -> extraRoom = 74 -> extraCap = 24.67 < 30.
+  // Inactive tabs drop labels to compact (30), active gets 30 + 74 = 104 (full natural is 110).
+  const activeKept = tabLayout(tabs, 200, opts)
+  assert.equal(activeKept.padding, 6)
+  assert.deepEqual(activeKept.widths, [42, 42, 116])
+  assert.deepEqual(activeKept.showLabels, [false, false, true])
+  assert.equal(activeKept.overflow, false)
+
+  // Stage 2 (even active drops title): room = 140 -> contentRoom = 104 -> spare = 14 < 30.
+  const allCompact = tabLayout(tabs, 140, opts)
+  assert.equal(allCompact.padding, 6)
+  assert.deepEqual(allCompact.widths, [42, 42, 42])
+  assert.deepEqual(allCompact.showLabels, [false, false, false])
+  assert.equal(allCompact.overflow, false)
+
+  // Stage 3 (overflow): room = 100 < 3 * 42 = 126 -> keep compact widths, flag overflow.
+  const overflowed = tabLayout(tabs, 100, opts)
+  assert.equal(overflowed.padding, 6)
+  assert.deepEqual(overflowed.widths, [42, 42, 42])
+  assert.deepEqual(overflowed.showLabels, [false, false, false])
+  assert.equal(overflowed.overflow, true)
+
+  // Short labels below minLabelRoom that aren't truncated stay in Stage 1b.
+  const withShort = [
+    { natural: 45, compact: 30, canDropLabel: true, active: false, editing: false }, // 15px full label ("go")
+    { natural: 110, compact: 30, canDropLabel: true, active: true, editing: false },
+  ]
+  const shortKept = tabLayout(withShort, 150, opts)
+  // contentRoom = 126, compacts = 60, extraRoom = 66, extras = [15, 80] -> extraCap = 51 (>= 30).
+  assert.deepEqual(shortKept.showLabels, [true, true])
+  assert.equal(shortKept.widths[0], 57, "short full label stays intact")
+  assert.equal(shortKept.widths[1], 93, "long label elides cleanly")
+
+  // Editing tab always keeps its full width even under extreme crowding.
+  const withEdit = [
+    { natural: 90, compact: 30, canDropLabel: true, active: false, editing: false },
+    { natural: 140, compact: 30, canDropLabel: true, active: true, editing: true },
+  ]
+  const edited = tabLayout(withEdit, 120, opts)
+  assert.equal(edited.widths[1], 152, "editing tab keeps natural + 2*compactPadding")
+  assert.equal(edited.overflow, true)
+})
+
+test("scrolls the tab strip just enough to keep the active tab in view", () => {
+  assert.equal(scrollIntoView(40, 200, 180, 100, 40, 16), 0, "no scroll when content fits")
+  assert.equal(scrollIntoView(50, 200, 400, 100, 40, 16), 50, "already visible with margin")
+  assert.equal(scrollIntoView(0, 200, 400, 220, 40, 16), 76, "scrolls right to reveal tab plus fade margin")
+  assert.equal(scrollIntoView(150, 200, 400, 100, 40, 16), 84, "scrolls left to reveal tab plus fade margin")
+  assert.equal(scrollIntoView(0, 200, 400, 360, 40, 16), 200, "clamps at max scroll")
+  assert.equal(scrollIntoView(100, 200, 400, 0, 40, 16), 0, "clamps at zero")
+})
+
 test("eases along a cubic Bézier as Hyprland does", () => {
   const linear = [0, 0, 1, 1]
   assert.ok(Math.abs(ease(linear, 0.25) - 0.25) < 1e-9)
@@ -329,7 +419,7 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   assert.deepEqual(publicSpace(state, "s2"), { id: "s2", label: "s2", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] })
   assert.deepEqual(publicSpace(EMPTY, "s9"), { id: "s9", label: "s9", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before it's in spaces")
   assert.deepEqual(publicSpace(EMPTY, ""), { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before space watch")
-  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
+  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, parent: "", status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
   assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", title: "", status: "", statusChangedAt: 0 })
 
   const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, apps: [{ class: "kitty" }], active: true, pid: 99 })
@@ -628,6 +718,42 @@ test("drags spaces, never home, only past the threshold", () => {
   assert.deepEqual(moveRow(["h", "a", "b", "c"], 3, 1), ["h", "c", "a", "b"])
 })
 
+test("parses window drag commands, Hyprland cursorpos, and screen coordinates", () => {
+  assert.deepEqual(parseDragCommand("start 1-1 0x55a4 org.gnome.Nautilus"), {
+    action: "start", id: "1-1", address: "0x55a4", appClass: "org.gnome.Nautilus",
+  })
+  assert.deepEqual(parseDragCommand("start 1-2 abc My App"), {
+    action: "start", id: "1-2", address: "0xabc", appClass: "My App",
+  })
+  assert.deepEqual(parseDragCommand("start 1-3 0x1"), {
+    action: "start", id: "1-3", address: "0x1", appClass: "",
+  })
+  assert.deepEqual(parseDragCommand("end 1-1 0x55a4 eDP-1 24 180"), {
+    action: "end", id: "1-1", address: "0x55a4", monitor: "eDP-1", x: 24, y: 180,
+  })
+  assert.deepEqual(parseDragCommand("cancel 1-1 0x55a4"), {
+    action: "cancel", id: "1-1", address: "0x55a4",
+  })
+  assert.equal(parseDragCommand("start 1-1 not-hex kitty"), null)
+  assert.equal(parseDragCommand("end 1-1 0x1 eDP-1 10"), null)
+  assert.equal(parseDragCommand("end 1-1 0x1 eDP-1 nan 10"), null)
+  assert.equal(parseDragCommand("bogus 1-1 0x1"), null)
+  assert.equal(parseDragCommand(""), null)
+
+  assert.deepEqual(parseCursorPos("393, 387"), { x: 393, y: 387 })
+  assert.deepEqual(parseCursorPos("-12, 48.5\n"), { x: -12, y: 48.5 })
+  assert.deepEqual(parseCursorPos('\n{\n    "x": 422,\n    "y": 410\n'), { x: 422, y: 410 })
+  assert.equal(parseCursorPos("bad"), null)
+
+  const screens = [
+    { name: "DP-1", x: -1920, y: 0, width: 1920, height: 1080 },
+    { name: "eDP-1", x: 0, y: 0, width: 1440, height: 960 },
+  ]
+  assert.deepEqual(screenAtPoint(screens, 20, 100), { name: "eDP-1", x: 20, y: 100 })
+  assert.deepEqual(screenAtPoint(screens, -1900, 50), { name: "DP-1", x: 20, y: 50 })
+  assert.equal(screenAtPoint(screens, 2000, 50), null)
+})
+
 test("parses sidebar groups, collapses sections, flattens search, and bounds drag within a group", () => {
   const state = parseState(line([
     { id: "home", label: "home" },
@@ -793,6 +919,177 @@ test("adds hosts through the providers that offer it", () => {
   assert.equal(addFailure("", cmd), "Couldn't add it.")
   assert.equal(suggestedCommand("Run `ssh -p 2222 me@nas` in a terminal, then `x`."), "ssh -p 2222 me@nas")
   assert.equal(suggestedCommand("Couldn't reach vps."), "")
+})
+
+test("parses custom menu entries and inserts them before Close", () => {
+  const state = parseState(line([
+    { id: "home", label: "home", windows: 1 },
+    { id: "s1", label: "app", windows: 2 },
+    { id: "s2", label: "feat", windows: 1, meta: { worktree: true, group: "herdr.hal-1", "herdr.machine": "hal-1", git: { branch: "feat", dirty: false } } },
+  ], {
+    menu: {
+      space: [
+        { label: "Open folder", icon: "󰉋", when: "!meta.group" },
+        { label: "New worktree" },
+        { label: "Remove worktree", when: "meta.worktree" },
+        { label: "" },
+      ],
+      tab: [
+        { label: "Open terminal here", when: "!meta.group" },
+        { label: "Always" },
+      ],
+    },
+  }))
+  assert.deepEqual(state.menu, {
+    space: [
+      { index: 0, label: "Open folder", icon: "󰉋", when: "!meta.group" },
+      { index: 1, label: "New worktree", icon: "", when: "" },
+      { index: 2, label: "Remove worktree", icon: "", when: "meta.worktree" },
+    ],
+    tab: [
+      { index: 0, label: "Open terminal here", icon: "", when: "!meta.group" },
+      { index: 1, label: "Always", icon: "", when: "" },
+    ],
+  })
+  assert.deepEqual(parseState(line([])).menu, { space: [], tab: [] })
+
+  assert.deepEqual(rowActions(state.spaces[0], state.menu.space), [], "home keeps having no menu")
+
+  // Local non-worktree space: sees Open folder (0) and New worktree (1), not Remove worktree (2).
+  const spaceMenu = rowActions(state.spaces[1], state.menu.space)
+  assert.deepEqual(spaceMenu.map((a) => a.id), ["rename", "icon", "custom:0", "custom:1", "close"])
+  assert.equal(spaceMenu[2].label, "Open folder")
+  assert.equal(spaceMenu[2].icon, "󰉋")
+  assert.equal(spaceMenu[2].separatorBefore, false)
+  assert.equal(spaceMenu[3].label, "New worktree")
+  assert.equal(spaceMenu[3].icon, "")
+  assert.equal(spaceMenu[4].separatorBefore, true)
+
+  // Remote worktree space: skips Open folder (0), keeps original indices 1 and 2 for New/Remove worktree.
+  const wtMenu = rowActions(state.spaces[2], state.menu.space)
+  assert.deepEqual(wtMenu.map((a) => a.id), ["rename", "icon", "custom:1", "custom:2", "close"])
+  assert.equal(wtMenu[3].label, "Remove worktree")
+
+  // matchesWhen: truthiness, negation, literal dotted keys, nested paths, and exact string match.
+  const meta = state.spaces[2].meta
+  assert.equal(matchesWhen("", meta), true)
+  assert.equal(matchesWhen("meta.worktree", meta), true)
+  assert.equal(matchesWhen("!meta.worktree", meta), false)
+  assert.equal(matchesWhen("meta.herdr.machine", meta), true)
+  assert.equal(matchesWhen("meta.herdr.machine=hal-1", meta), true)
+  assert.equal(matchesWhen("meta.herdr.machine=vps", meta), false)
+  assert.equal(matchesWhen("!meta.herdr.machine=vps", meta), true)
+  assert.equal(matchesWhen("meta.git", meta), true)
+  assert.equal(matchesWhen("meta.git.branch=feat", meta), true)
+  assert.equal(matchesWhen("meta.git.dirty", meta), false)
+  assert.equal(matchesWhen("invalid", meta), false)
+
+  const monitor = state.monitors[0]
+  const tabMenu = tabActions(monitor.tabs[0], monitor, true, state.menu.tab, state.spaces[1].meta)
+  assert.deepEqual(tabMenu.map((a) => a.id), ["rename-tab", "move-tab", "custom:0", "custom:1", "close-tab"])
+  assert.equal(tabMenu[2].label, "Open terminal here")
+  assert.equal(tabMenu[2].separatorBefore, false)
+  assert.equal(tabMenu[4].separatorBefore, true)
+
+  const remoteTabMenu = tabActions(monitor.tabs[0], monitor, true, state.menu.tab, state.spaces[2].meta)
+  assert.deepEqual(remoteTabMenu.map((a) => a.id), ["rename-tab", "move-tab", "custom:1", "close-tab"])
+
+  const skipped = parseState(line([{ id: "s1", label: "app", windows: 1 }], {
+    menu: { space: [{ label: "" }, { label: "After blank" }] },
+  }))
+  assert.equal(rowActions(skipped.spaces[0], skipped.menu.space)[2].id, "custom:1")
+})
+
+test("nests spaces one level, and drags them as Spaces orders them", () => {
+  const row = (id, parent = "") => ({ id, label: id, meta: {}, parent })
+  // As `space watch` prints them: p1 with c1 and c2 under it, then p2 with d1.
+  const rows = [row("home"), row("p1"), row("c1", "p1"), row("c2", "p1"), row("p2"), row("d1", "p2"), row("p3")]
+  assert.equal(parseState(line(rows.map((r) => ({ id: r.id, parent: r.parent || undefined }))))
+    .spaces.map((r) => r.parent).join(","), ",,p1,p1,,p2,")
+
+  const items = sidebarItems(rows, [], [], "")
+  assert.deepEqual(items.map((i) => [i.row.id, i.parent, i.depth]), [
+    ["home", "", 0], ["p1", "", 0], ["c1", "p1", 1], ["c2", "p1", 1], ["p2", "", 0], ["d1", "p2", 1], ["p3", "", 0],
+  ])
+  assert.deepEqual(sidebarItems(rows, [], [], "c").map((i) => i.depth), [0, 0], "a search's results aren't nested")
+
+  // A nested space drags among its parent's others; one at the top, among all.
+  assert.deepEqual(groupDragBounds(items, 2), { min: 2, max: 3 })
+  assert.deepEqual(groupDragBounds(items, 5), { min: 5, max: 5 })
+  assert.deepEqual(groupDragBounds(items, 1), { min: 1, max: 6 })
+
+  // One at the top drops past whole spaces with what's under them.
+  assert.equal(snapDrop(items, 1, 2), 1, "down onto own child c1: stays put")
+  assert.equal(snapDrop(items, 1, 3), 1, "down onto own child c2: stays put")
+  assert.equal(snapDrop(items, 1, 5), 5, "down onto d1: after p2's")
+  assert.equal(snapDrop(items, 1, 4), 5, "down onto p2: after p2's too")
+  assert.equal(snapDrop(items, 6, 3), 1, "up onto c2: before p1")
+  assert.equal(snapDrop(items, 6, 4), 4, "up onto p2: before it")
+  assert.equal(snapDrop(items, 2, 3), 3, "a nested one isn't snapped")
+
+  // And the list shows at once what `space reorder` will make of it.
+  const ids = (list) => list.map((r) => r.id)
+  assert.deepEqual(ids(moveSpace(rows, 1, 5)), ["home", "p2", "d1", "p1", "c1", "c2", "p3"])
+  assert.deepEqual(ids(moveSpace(rows, 6, 1)), ["home", "p3", "p1", "c1", "c2", "p2", "d1"])
+  assert.deepEqual(ids(moveSpace(rows, 4, 6)), ["home", "p1", "c1", "c2", "p3", "p2", "d1"])
+  assert.deepEqual(ids(moveSpace(rows, 2, 3)), ["home", "p1", "c2", "c1", "p2", "d1", "p3"])
+  assert.deepEqual(ids(moveSpace(rows, 3, 2)), ["home", "p1", "c2", "c1", "p2", "d1", "p3"])
+})
+
+// A ListModel as syncModel uses it, which counts what it was asked to do.
+const fakeModel = (entries = []) => {
+  const rows = entries.map((e) => ({ ...e }))
+  const ops = { insert: 0, remove: 0, move: 0, set: 0 }
+  return {
+    rows, ops,
+    get count() { return rows.length },
+    get: (i) => rows[i],
+    insert: (i, e) => { ops.insert++; rows.splice(i, 0, { ...e }) },
+    remove: (i, n) => { ops.remove++; rows.splice(i, n) },
+    move: (from, to, n) => { ops.move++; rows.splice(to, 0, ...rows.splice(from, n)) },
+    setProperty: (i, k, v) => { ops.set++; rows[i] = { ...rows[i], [k]: v } },
+  }
+}
+const synced = (items, model = fakeModel()) => { syncModel(model, items); return model }
+const shown = (model) => model.rows.map((r) => [r.key, JSON.parse(r.json)])
+
+test("gives each item a key no other has", () => {
+  assert.deepEqual(itemKeys([{ key: "a" }, { key: "b" }, { key: "a" }, {}, null]), ["a", "b", "a#1", "#3", "#4"])
+  assert.deepEqual(itemKeys(null), [])
+})
+
+test("fills an empty model with the items", () => {
+  const items = [{ key: "group:local", kind: "group" }, { key: "space:s1", row: { id: "s1" } }]
+  assert.deepEqual(shown(synced(items)), items.map((item) => [item.key, item]))
+})
+
+test("updates only the rows that changed, keeping every row", () => {
+  const before = [{ key: "space:s1", row: { title: "⠋ x" } }, { key: "space:s2", row: { title: "y" } }]
+  const model = synced(before)
+  model.ops.insert = 0
+  const after = [{ key: "space:s1", row: { title: "⠙ x" } }, { key: "space:s2", row: { title: "y" } }]
+  synced(after, model)
+  assert.deepEqual(model.ops, { insert: 0, remove: 0, move: 0, set: 1 })
+  assert.deepEqual(shown(model), after.map((item) => [item.key, item]))
+})
+
+test("leaves the model as it is when nothing changed", () => {
+  const items = [{ key: "a", n: 1 }, { key: "b", n: 2 }]
+  const model = synced(items)
+  model.ops.insert = 0
+  synced(JSON.parse(JSON.stringify(items)), model)
+  assert.deepEqual(model.ops, { insert: 0, remove: 0, move: 0, set: 0 })
+})
+
+test("moves, removes and inserts rows to match a new order", () => {
+  const key = (k) => ({ key: k })
+  const model = synced(["a", "b", "c", "d"].map(key))
+  model.ops.insert = 0
+  synced(["d", "a", "e", "c"].map(key), model)
+  assert.deepEqual(model.rows.map((r) => r.key), ["d", "a", "e", "c"])
+  assert.deepEqual(model.ops, { insert: 1, remove: 1, move: 1, set: 0 })
+  synced([], model)
+  assert.equal(model.count, 0)
 })
 
 test("tabCountLabel shows the count only past one tab", () => {

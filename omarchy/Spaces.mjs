@@ -5,7 +5,7 @@
 const VERSION = 2
 
 // Before there is any.
-export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], providers: [] }
+export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], providers: [], menu: { space: [], tab: [] } }
 const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
 
 // A line of `space watch`, or throws with a readable message:
@@ -65,6 +65,7 @@ export function parseState(text) {
         icon: typeof row.icon === "string" ? row.icon : "",
         folder: typeof row.folder === "string" ? row.folder : "",
         meta: plainObject(row.meta),
+        parent: typeof row.parent === "string" ? row.parent : "",
         active: row.active === true,
         windows: typeof row.windows === "number" ? row.windows : -1,
         tabs: number(row.tabs),
@@ -74,7 +75,28 @@ export function parseState(text) {
       })),
     groups: parseGroups(state.groups),
     providers: parseProviders(state.providers),
+    menu: parseMenu(state.menu),
   }
+}
+
+function parseMenu(menu) {
+  const items = (list) => {
+    if (!Array.isArray(list)) return []
+    const out = []
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i]
+      if (!item || typeof item.label !== "string" || item.label === "") continue
+      out.push({
+        index: i,
+        label: item.label,
+        icon: typeof item.icon === "string" ? item.icon : "",
+        when: typeof item.when === "string" ? item.when : "",
+      })
+    }
+    return out
+  }
+  if (!menu || typeof menu !== "object") return { space: [], tab: [] }
+  return { space: items(menu.space), tab: items(menu.tab) }
 }
 
 // The running providers that offer adding hosts, each needing at least a
@@ -335,10 +357,50 @@ export function filterRows(rows, query) {
     .map((entry) => entry.row)
 }
 
+// Looks up `key` in a space's `meta` object: literal key first (for flat
+// dotted keys such as `herdr.machine` or `rex.host`), then dot-separated path
+// across nested plain objects (such as `git.branch`).
+function metaValue(meta, key) {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta) || !key) return undefined
+  if (Object.prototype.hasOwnProperty.call(meta, key)) return meta[key]
+  let cur = meta
+  for (const part of key.split(".")) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur) || !Object.prototype.hasOwnProperty.call(cur, part)) {
+      return undefined
+    }
+    cur = cur[part]
+  }
+  return cur
+}
+
+// Whether a custom menu entry's `when` condition (`meta.<key>`, `!meta.<key>`,
+// or `meta.<key>=<value>`) holds for a space's `meta` object.
+export function matchesWhen(when, meta) {
+  const raw = String(when || "").trim()
+  if (!raw) return true
+  const negate = raw.startsWith("!")
+  const expr = negate ? raw.slice(1) : raw
+  if (!expr.startsWith("meta.")) return false
+  const rest = expr.slice(5)
+  const eq = rest.indexOf("=")
+  const key = eq >= 0 ? rest.slice(0, eq) : rest
+  if (!key) return false
+  const value = metaValue(meta, key)
+  let matched
+  if (eq >= 0) {
+    const expected = rest.slice(eq + 1)
+    matched = value !== undefined && value !== null && String(value) === expected
+  } else {
+    matched = value !== undefined && value !== null && value !== false && value !== "" && value !== 0
+  }
+  return negate ? !matched : matched
+}
+
 // A row's right-click menu: which actions apply, and why not when one
 // doesn't. `home` has none. Icons are Nerd Font glyphs: a pencil, a smiley,
-// a broom, a cross.
-export function rowActions(row) {
+// a broom, a cross. `custom` holds the user's `[[menu.space]]` entries, shown
+// after the built-in ones above the separator before Close.
+export function rowActions(row, custom) {
   if (!row || row.id === "home") return []
   const windows = row.windows > 0 ? row.windows : 0
   // An empty space stays until it's closed. Without Hyprland, nothing closes.
@@ -349,6 +411,21 @@ export function rowActions(row) {
   ]
   if (row.icon) {
     actions.push({ id: "clear-icon", icon: "\u{f00e2}", label: "Remove icon", enabled: true, hint: "", separatorBefore: false })
+  }
+  const extra = toArray(custom)
+  for (let i = 0; i < extra.length; i++) {
+    const item = extra[i]
+    if (!item || typeof item.label !== "string" || !item.label) continue
+    if (item.when && !matchesWhen(item.when, row.meta)) continue
+    const idx = Number.isInteger(item.index) ? item.index : i
+    actions.push({
+      id: "custom:" + idx,
+      icon: typeof item.icon === "string" ? item.icon : "",
+      label: item.label,
+      enabled: true,
+      hint: "",
+      separatorBefore: false,
+    })
   }
   actions.push({
     id: "close",
@@ -381,11 +458,12 @@ export function groupActions(group) {
 // double-clicking it does, move it to another space, of which there may be
 // none (`elsewhere`), or close it. An empty tab is only there while
 // you're on it, so closing it takes another tab to go to: closing a tab
-// never ends its space.
-export function tabActions(tab, model, elsewhere) {
+// never ends its space. `custom` holds the user's `[[menu.tab]]` entries,
+// shown after the built-in ones above the separator before Close.
+export function tabActions(tab, model, elsewhere, custom, meta) {
   if (!tab) return []
   const leavable = model.tabs.some((t) => t.id !== tab.id && t.windows > 0)
-  return [
+  const actions = [
     { id: "rename-tab", icon: "\u{f0cb6}", label: "Rename", enabled: true, hint: "", separatorBefore: false },
     {
       id: "move-tab",
@@ -395,15 +473,31 @@ export function tabActions(tab, model, elsewhere) {
       hint: "",
       separatorBefore: false,
     },
-    {
-      id: "close-tab",
-      icon: "\u{f0156}",
-      label: "Close tab",
-      enabled: tab.windows > 0 || (tab.active && leavable),
-      hint: "",
-      separatorBefore: true,
-    },
   ]
+  const extra = toArray(custom)
+  for (let i = 0; i < extra.length; i++) {
+    const item = extra[i]
+    if (!item || typeof item.label !== "string" || !item.label) continue
+    if (item.when && !matchesWhen(item.when, meta)) continue
+    const idx = Number.isInteger(item.index) ? item.index : i
+    actions.push({
+      id: "custom:" + idx,
+      icon: typeof item.icon === "string" ? item.icon : "",
+      label: item.label,
+      enabled: true,
+      hint: "",
+      separatorBefore: false,
+    })
+  }
+  actions.push({
+    id: "close-tab",
+    icon: "\u{f0156}",
+    label: "Close tab",
+    enabled: tab.windows > 0 || (tab.active && leavable),
+    hint: "",
+    separatorBefore: true,
+  })
+  return actions
 }
 
 // What to ask before closing a tab, for the windows that go with it; "" when
@@ -684,6 +778,188 @@ export function fairCap(widths, room) {
     left -= sorted[i]
   }
   return Infinity
+}
+
+// Lays out a horizontal strip of tabs into `room` pixels (the room left for
+// the tabs themselves, after spacing, empty numbers and `+`), inspired by
+// browser tab strips:
+//   1. When all tabs fit at `normalPadding`, each keeps its full width.
+//   2. As room tightens, horizontal padding narrows down to `compactPadding`
+//      before any title is cut short.
+//   3. Next, the longest titles elide fairly (`fairCap` over label room),
+//      keeping short ones whole and avoiding jitter while all labels stay
+//      readable.
+//   4. Once `fairCap` would squeeze a labeled tab below `minLabelRoom`,
+//      inactive tabs drop their labels cleanly to their `compact` width
+//      (numeral + icons + dot) so the active tab can keep its title.
+//   5. If even the active tab's remaining room is below `minLabelRoom`, it
+//      drops its label too. Tabs never shrink past `compact`: when those still
+//      exceed `room`, `overflow` is true so the strip scrolls horizontally.
+//
+// Each item is `{ natural, compact, canDropLabel, active, editing }` where
+// `natural` and `compact` are inner content widths (excluding left/right
+// padding). Returns `{ padding, widths, showLabels, overflow }`.
+export function tabLayout(items, room, opts) {
+  const list = toArray(items)
+  const count = list.length
+  const normalPadding = Math.max(0, Number(opts && opts.normalPadding) || 0)
+  const compactPadding = Math.min(normalPadding, Math.max(0, Number(opts && opts.compactPadding) || 0))
+  const minLabelRoom = Math.max(0, Number(opts && opts.minLabelRoom) || 0)
+
+  if (count === 0) {
+    return { padding: normalPadding, widths: [], showLabels: [], overflow: false }
+  }
+
+  const naturals = list.map((t) => Math.max(0, Number(t && t.natural) || 0))
+  const compacts = list.map((t, i) => Math.min(naturals[i], Math.max(0, Number(t && t.compact) || 0)))
+  const editing = list.map((t) => !!(t && t.editing))
+  const active = list.map((t) => !!(t && t.active))
+  const canDrop = list.map((t, i) => !!(t && t.canDropLabel) && !editing[i] && naturals[i] > compacts[i])
+
+  const naturalSum = naturals.reduce((a, b) => a + b, 0)
+  const normalTotal = naturalSum + count * normalPadding * 2
+
+  // Stage 0: everything fits at normal padding.
+  if (!(room < normalTotal)) {
+    return {
+      padding: normalPadding,
+      widths: naturals.map((w) => w + normalPadding * 2),
+      showLabels: list.map(() => true),
+      overflow: false,
+    }
+  }
+
+  // Stage 1a: tightening padding alone is enough — keep every title whole.
+  const compactPadTotal = naturalSum + count * compactPadding * 2
+  if (room >= compactPadTotal) {
+    const pad = Math.max(compactPadding, Math.min(normalPadding, (room - naturalSum) / (count * 2)))
+    return {
+      padding: pad,
+      widths: naturals.map((w) => w + pad * 2),
+      showLabels: list.map(() => true),
+      overflow: false,
+    }
+  }
+
+  const pad = compactPadding
+  const contentRoom = Math.max(0, room - count * pad * 2)
+
+  // Editing tabs always keep their natural width so typing isn't cut short.
+  let editingRoom = 0
+  const flexIndices = []
+  for (let i = 0; i < count; i++) {
+    if (editing[i]) editingRoom += naturals[i]
+    else flexIndices.push(i)
+  }
+  const flexRoom = Math.max(0, contentRoom - editingRoom)
+  const flexCompactSum = flexIndices.reduce((sum, i) => sum + compacts[i], 0)
+
+  // Stage 1b: fair title eliding over label room while every labeled tab stays
+  // readable (`>= minLabelRoom` when truncated).
+  if (flexRoom >= flexCompactSum) {
+    const extras = flexIndices.map((i) => naturals[i] - compacts[i])
+    const extraCap = fairCap(extras, flexRoom - flexCompactSum)
+    const stage1Widths = naturals.slice()
+    let stage1Ok = true
+    for (let k = 0; k < flexIndices.length; k++) {
+      const i = flexIndices[k]
+      const extra = extras[k]
+      const given = Math.min(extra, extraCap)
+      stage1Widths[i] = compacts[i] + given
+      if (canDrop[i] && given < extra && given < minLabelRoom) {
+        stage1Ok = false
+        break
+      }
+    }
+    if (stage1Ok) {
+      const totalWidth = stage1Widths.reduce((a, b) => a + b, 0) + count * pad * 2
+      return {
+        padding: pad,
+        widths: stage1Widths.map((w) => w + pad * 2),
+        showLabels: list.map(() => true),
+        overflow: totalWidth > room + 0.5,
+      }
+    }
+  }
+
+  // Stage 2: drop labels on inactive droppable tabs, giving the active tab
+  // whatever room remains so it keeps its title while it stays readable.
+  const widths = new Array(count)
+  const showLabels = new Array(count).fill(true)
+  let activeIndex = -1
+  let baseTotal = 0
+  for (let i = 0; i < count; i++) {
+    if (editing[i]) {
+      widths[i] = naturals[i]
+      baseTotal += naturals[i]
+    } else if (active[i] && canDrop[i] && activeIndex < 0) {
+      activeIndex = i
+      widths[i] = compacts[i]
+      baseTotal += compacts[i]
+    } else if (canDrop[i]) {
+      widths[i] = compacts[i]
+      showLabels[i] = false
+      baseTotal += compacts[i]
+    } else {
+      widths[i] = compacts[i]
+      baseTotal += compacts[i]
+    }
+  }
+
+  if (activeIndex >= 0) {
+    const spare = contentRoom - baseTotal
+    const needed = naturals[activeIndex] - compacts[activeIndex]
+    if (spare >= needed) {
+      widths[activeIndex] = naturals[activeIndex]
+      showLabels[activeIndex] = true
+      baseTotal += needed
+    } else if (spare >= minLabelRoom) {
+      widths[activeIndex] = compacts[activeIndex] + spare
+      showLabels[activeIndex] = true
+      baseTotal += spare
+    } else {
+      showLabels[activeIndex] = false
+    }
+  }
+
+  // Non-droppable tabs (e.g. labels-only tabs with numerals and icons off)
+  // can expand into any room left over.
+  const nonDroppable = flexIndices.filter((i) => !canDrop[i] && naturals[i] > widths[i])
+  if (nonDroppable.length > 0 && contentRoom > baseTotal) {
+    const spareRoom = contentRoom - baseTotal + nonDroppable.reduce((s, i) => s + widths[i], 0)
+    const ndCap = fairCap(nonDroppable.map((i) => naturals[i]), spareRoom)
+    for (const i of nonDroppable) {
+      const next = Math.max(widths[i], Math.min(naturals[i], ndCap))
+      baseTotal += next - widths[i]
+      widths[i] = next
+    }
+  }
+
+  // Stage 3: if compact tabs (plus any editing tab) still exceed `room`, keep
+  // them at their compact widths and report `overflow: true` so the strip
+  // scrolls horizontally.
+  const totalWidth = baseTotal + count * pad * 2
+  return {
+    padding: pad,
+    widths: widths.map((w) => w + pad * 2),
+    showLabels,
+    overflow: totalWidth > room + 0.5,
+  }
+}
+
+// Horizontal scroll offset that keeps `[itemStart, itemStart + itemWidth]`
+// inside a `viewWidth` viewport of `contentWidth`, leaving `margin` pixels
+// clear on whichever side has more content (for edge fades).
+export function scrollIntoView(scrollX, viewWidth, contentWidth, itemStart, itemWidth, margin) {
+  const maxScroll = Math.max(0, contentWidth - viewWidth)
+  if (maxScroll <= 0) return 0
+  let x = Math.max(0, Math.min(maxScroll, Number(scrollX) || 0))
+  const pad = Math.min(Math.max(0, Number(margin) || 0), Math.max(0, (viewWidth - itemWidth) / 2))
+  const start = Number(itemStart) || 0
+  const end = start + Math.max(0, Number(itemWidth) || 0)
+  if (start - pad < x) x = start - pad
+  else if (end + pad > x + viewWidth) x = end + pad - viewWidth
+  return Math.max(0, Math.min(maxScroll, x))
 }
 
 // How far along a cubic Bézier easing is at `x` (0 to 1) of its time, as
@@ -1054,7 +1330,7 @@ export function publicSpace(state, id) {
 // for a widget under its name in the sidebar.
 export function publicSpaceRow(row) {
   if (!row) {
-    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", active: false, windows: -1, leftAt: 0, terminals: [] }
+    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, parent: "", status: "", active: false, windows: -1, leftAt: 0, terminals: [] }
   }
   return {
     id: String(row.id || ""),
@@ -1063,6 +1339,7 @@ export function publicSpaceRow(row) {
     icon: typeof row.icon === "string" ? row.icon : "",
     folder: typeof row.folder === "string" ? row.folder : "",
     meta: plainObject(row.meta),
+    parent: typeof row.parent === "string" ? row.parent : "",
     status: status(row.status),
     active: row.active === true,
     windows: typeof row.windows === "number" ? row.windows : -1,
@@ -1255,6 +1532,91 @@ export function moveRow(rows, from, to) {
   return out
 }
 
+// The rows with the space at `from` moved to where `to` is, taking the spaces
+// nested under it along, as `space reorder` does: the order Spaces will
+// print, so the list can show it at once.
+export function moveSpace(rows, from, to) {
+  const row = rows[from]
+  if (!row || from === to || !rows[to]) return rows.slice()
+  const block = rows.filter((r, i) => i === from || (r.parent && r.parent === row.id))
+  const target = rows[to]
+  const rest = rows.filter((r) => !block.includes(r))
+  let at = rest.indexOf(target)
+  if (at < 0) return rows.slice()
+  // Down, it goes after the target and what's nested under it; up, before.
+  if (to > from) {
+    at += 1
+    while (at < rest.length && target.parent === "" && rest[at].parent === target.id) at++
+  }
+  rest.splice(at, 0, ...block)
+  return rest
+}
+
+function normalizeAddress(raw) {
+  const s = String(raw || "").trim()
+  if (!s) return ""
+  const addr = s.startsWith("0x") || s.startsWith("0X") ? "0x" + s.slice(2) : "0x" + s
+  return /^0x[0-9a-fA-F]+$/.test(addr) ? addr : ""
+}
+
+// Parses a `dragWindow` shell call from `hypr/omarchy-spaces.lua`:
+//   "start <id> <address> [class...]"
+//   "end <id> <address> <monitor> <x> <y>"
+//   "cancel <id> <address>"
+export function parseDragCommand(arg) {
+  const parts = String(arg || "").trim().split(/\s+/)
+  if (parts.length < 3) return null
+  const action = parts[0]
+  const id = parts[1]
+  const address = normalizeAddress(parts[2])
+  if (!id || !address) return null
+  if (action === "start") {
+    return { action, id, address, appClass: parts.slice(3).join(" ") }
+  }
+  if (action === "end") {
+    if (parts.length !== 6) return null
+    const x = Number(parts[4])
+    const y = Number(parts[5])
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    return { action, id, address, monitor: parts[3], x, y }
+  }
+  if (action === "cancel") {
+    return { action, id, address }
+  }
+  return null
+}
+
+// Parses Hyprland's `cursorpos` ("393, 387") or `j/cursorpos` (`{"x":393,"y":387}`)
+// reply into `{ x, y }`.
+export function parseCursorPos(text) {
+  const s = String(text || "").trim()
+  const json = s.match(/"x"\s*:\s*(-?\d+(?:\.\d+)?)[\s\S]*?"y"\s*:\s*(-?\d+(?:\.\d+)?)/)
+  if (json) {
+    const x = Number(json[1])
+    const y = Number(json[2])
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null
+  }
+  const match = s.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/)
+  if (!match) return null
+  const x = Number(match[1])
+  const y = Number(match[2])
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null
+}
+
+// Maps global logical pointer coordinates `(gx, gy)` to the screen containing
+// them, returning `{ name, x, y }` in that screen's logical coordinates.
+export function screenAtPoint(screens, gx, gy) {
+  if (!screens) return null
+  for (let i = 0; i < screens.length; i++) {
+    const s = screens[i]
+    if (!s) continue
+    if (gx >= s.x && gx < s.x + s.width && gy >= s.y && gy < s.y + s.height) {
+      return { name: String(s.name || ""), x: gx - s.x, y: gy - s.y }
+    }
+  }
+  return null
+}
+
 // ---------------------------------------------------------------- groups
 //
 // When providers report groups (`groups/<id>.json`) or any space has
@@ -1315,21 +1677,24 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
   const list = Array.isArray(rows) ? rows : []
   const query = String(filterText || "").trim()
   if (query) {
+    // A search's results stand on their own, unnested.
     return filterRows(list, query).map((row) => ({
       kind: "space",
       key: "space:" + row.id,
       group: spaceGroup(row),
+      parent: "",
+      depth: 0,
       row,
     }))
   }
+  // Spaces nests a space one level, right below the space it names.
+  const spaceItem = (row, group) => {
+    const parent = typeof row.parent === "string" ? row.parent : ""
+    return { kind: "space", key: "space:" + row.id, group, parent, depth: parent ? 1 : 0, row }
+  }
   const reported = Array.isArray(groups) ? groups : []
   if (!hasGroups(list, reported)) {
-    return list.map((row) => ({
-      kind: "space",
-      key: "space:" + row.id,
-      group: "",
-      row,
-    }))
+    return list.map((row) => spaceItem(row, ""))
   }
   const collapsed = new Set(Array.isArray(collapsedIds) ? collapsedIds.map(String) : [])
 
@@ -1375,7 +1740,7 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
       count: mine.length,
     })
     for (const row of isCollapsed ? [] : mine) {
-      out.push({ kind: "space", key: "space:" + row.id, group: section.id, row })
+      out.push(spaceItem(row, section.id))
     }
     if (!isCollapsed && mine.length === 0 && section.newCommand.length > 0 && section.online !== false) {
       out.push({
@@ -1397,32 +1762,87 @@ export function sidebarSpaces(items) {
     .map((item) => item.row)
 }
 
+// Each of `items` by a key no other has: its own `key`, numbered when it
+// repeats.
+export function itemKeys(items) {
+  const seen = new Map()
+  return (Array.isArray(items) ? items : []).map((item, i) => {
+    const base = item && item.key ? String(item.key) : "#" + i
+    const n = seen.get(base) || 0
+    seen.set(base, n + 1)
+    return n ? base + "#" + n : base
+  })
+}
+
+// Brings a ListModel of { key, json } to `items` in place: what's gone is
+// removed, what's new inserted, the rest moved and, when it changed, updated.
+// A row that stays keeps its delegate, so the one under the pointer isn't
+// remade (and its hover lost) on each line of `space watch`.
+export function syncModel(model, items) {
+  const list = Array.isArray(items) ? items : []
+  const keys = itemKeys(list)
+  const want = new Set(keys)
+  for (let i = model.count - 1; i >= 0; i--) {
+    if (!want.has(model.get(i).key)) model.remove(i, 1)
+  }
+  keys.forEach((key, i) => {
+    const json = JSON.stringify(list[i])
+    let at = -1
+    for (let j = i; j < model.count; j++) {
+      if (model.get(j).key === key) { at = j; break }
+    }
+    if (at < 0) {
+      model.insert(i, { key, json })
+      return
+    }
+    if (at !== i) model.move(at, i, 1)
+    if (model.get(i).json !== json) model.setProperty(i, "json", json)
+  })
+}
+
 // The index in `items` of space `spaceId`, or -1 when hidden/absent.
 export function itemIndexOfSpace(items, spaceId) {
   if (!spaceId || !Array.isArray(items)) return -1
   return items.findIndex((item) => item && item.kind === "space" && item.row && item.row.id === spaceId)
 }
 
-// The `[min, max]` contiguous range of draggable space items in the same group
-// as `items[from]`. `home` stays pinned and cannot be dragged or passed over.
+// The `[min, max]` contiguous range a dragged space item can drop in: a
+// nested space among the others under its parent, any other among its group's
+// spaces. `home` stays pinned and cannot be dragged or passed over.
 export function groupDragBounds(items, from) {
   if (!Array.isArray(items) || from < 0 || from >= items.length) return null
   const item = items[from]
   if (!item || item.kind !== "space" || !item.row || item.row.id === "home") return null
   const group = item.group
+  const parent = item.parent || ""
+  const inScope = (other) => {
+    if (!other || other.kind !== "space" || !other.row || other.row.id === "home" || other.group !== group) return false
+    return !parent || (other.parent || "") === parent
+  }
   let min = from
-  while (min > 0) {
-    const prev = items[min - 1]
-    if (!prev || prev.kind !== "space" || prev.group !== group || prev.row.id === "home") break
-    min--
-  }
+  while (min > 0 && inScope(items[min - 1])) min--
   let max = from
-  while (max + 1 < items.length) {
-    const next = items[max + 1]
-    if (!next || next.kind !== "space" || next.group !== group) break
-    max++
-  }
+  while (max + 1 < items.length && inScope(items[max + 1])) max++
   return { min, max }
+}
+
+// Where a dragged space item lands, given the item it's over: a space at the
+// top goes past whole spaces and what's nested under them, never between a
+// space and its nested ones, as Spaces would put it there anyway.
+export function snapDrop(items, from, to) {
+  const item = Array.isArray(items) ? items[from] : null
+  const over = Array.isArray(items) ? items[to] : null
+  if (!item || !over || item.parent || from === to) return to
+  // The space at the top that `over` is, or is nested under.
+  let top = to
+  if (over.parent) {
+    while (top > 0 && items[top] && items[top].parent) top--
+  }
+  if (top === from) return from
+  if (to < from) return top
+  let end = top
+  while (end + 1 < items.length && items[end + 1] && items[end + 1].parent && items[end + 1].parent === items[top].row.id) end++
+  return end
 }
 
 // Clamps a dragged item's target index within `[min, max]`.

@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 use std::env;
 use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -19,8 +18,8 @@ use anyhow::{Context, Result, bail};
 use rex_client::{self as client, ShellBlockOptions};
 use serde::Serialize;
 use space_session::{
-    build_interactive_argv, groups_dir, list_live_groups, remove_group_report, user_shell,
-    windows_dir,
+    build_interactive_argv, build_remote_interactive_argv, exec_local_shell, groups_dir,
+    list_live_groups, remove_group_report, user_shell, windows_dir,
 };
 
 use crate::attach::{self, AttachOptions, restore_argv};
@@ -29,9 +28,7 @@ use crate::config::{
     resolve_target, split_block_token, validate_host_name,
 };
 use crate::rex::chosen_window_label;
-use crate::spaces::{
-    self, CurrentPlace, GROUP_META_KEY, REX_HOST_META_KEY, REX_SESSION_META_KEY, SpaceInfo,
-};
+use crate::spaces::{self, CurrentPlace, REX_SESSION_META_KEY, SpaceInfo};
 
 const SPACE_ID_ENV: &str = "SPACE_ID";
 
@@ -85,6 +82,7 @@ pub fn shell(args: ShellArgs) -> Result<()> {
     } else {
         ServerTarget::local(args.default_socket, None)
     };
+    log_in_again(&server);
 
     let split_anchor = space_info
         .as_ref()
@@ -145,8 +143,7 @@ pub fn shell(args: ShellArgs) -> Result<()> {
     {
         let _ = spaces::set_meta(sid, REX_SESSION_META_KEY, &session_id);
         if let Some(ref host) = server.host {
-            let _ = spaces::set_meta(sid, REX_HOST_META_KEY, host);
-            let _ = spaces::set_meta(sid, GROUP_META_KEY, &spaces::host_group(host));
+            spaces::tag_host(sid, host);
         }
     }
 
@@ -160,21 +157,85 @@ pub fn shell(args: ShellArgs) -> Result<()> {
     })
 }
 
+/// What `space rex exec` runs on a remote host: `cd` to its first argument
+/// unless that's empty, then the rest. Taking them as arguments means the
+/// login shell parses them once, and `sh` never does.
+const REMOTE_EXEC_SCRIPT: &str =
+    r#"if [ -n "$1" ]; then cd -- "$1" || exit 1; fi; shift; exec "$@""#;
+
+/// The command line `ssh` runs on a remote host for `space rex exec`, quoted
+/// for its login shell.
+fn remote_exec_line(cwd: Option<&Path>, command: &[String]) -> Result<String> {
+    let cwd = cwd.map(|d| d.to_string_lossy()).unwrap_or_default();
+    let words = ["sh", "-c", REMOTE_EXEC_SCRIPT, "rex-exec", &cwd]
+        .into_iter()
+        .chain(command.iter().map(String::as_str));
+    shlex::try_join(words).context("can't pass that command over ssh")
+}
+
+/// `space rex exec`: runs `command` on `server`'s host and exits with its
+/// code. On this computer for the local server; over ssh, sharing the login
+/// the daemon uses, for a host reached that way.
+pub fn exec(server: ServerTarget, cwd: Option<&Path>, command: &[String]) -> Result<()> {
+    if command.is_empty() {
+        bail!("give a command to run, after `--`");
+    }
+    let name = server
+        .host
+        .clone()
+        .unwrap_or_else(|| "this computer".into());
+    match &server.endpoint {
+        client::Endpoint::Unix(_) => space_session::exec_here(cwd, command),
+        client::Endpoint::Ssh { .. } => {
+            let line = remote_exec_line(cwd, command)?;
+            let mut ssh = client::ssh_command(&server.endpoint, Some(CHECK_TIMEOUT))
+                .map_err(anyhow::Error::from)
+                .with_context(|| format!("can't reach {name} over ssh"))?
+                .context("not an ssh endpoint")?;
+            ssh.arg(line).stdin(Stdio::null());
+            Err(std::os::unix::process::CommandExt::exec(&mut ssh)).context("can't run ssh")
+        }
+        client::Endpoint::Tcp { .. } => bail!(
+            "can't run commands on {name}: Rex reaches it over the network, not ssh, and its server can't run them"
+        ),
+    }
+}
+
 /// Opens a new Space backed by a new Rex session on `server` (local or remote).
-pub fn new_space(server: ServerTarget, name: Option<&str>, silent: bool) -> Result<()> {
-    let local_dir = if server.is_remote() {
+pub fn new_space(
+    server: ServerTarget,
+    dir: Option<PathBuf>,
+    name: Option<&str>,
+    silent: bool,
+    json: bool,
+) -> Result<()> {
+    log_in_again(&server);
+    let dir = dir.filter(|d| !d.as_os_str().is_empty());
+    let session_cwd = if server.is_remote() {
+        dir
+    } else {
+        dir.map(|d| {
+            if d.is_relative() {
+                env::current_dir().map(|cwd| cwd.join(&d)).unwrap_or(d)
+            } else {
+                d
+            }
+        })
+        .or_else(|| env::current_dir().ok())
+    };
+    let local_space_dir = if server.is_remote() {
         None
     } else {
-        env::current_dir().ok()
+        session_cwd.as_deref()
     };
     let shell_opts = ShellBlockOptions {
-        cwd: local_dir.as_deref(),
+        cwd: session_cwd.as_deref(),
         command: &[],
         interactive: false,
         env: &[],
     };
     let label = name.filter(|n| !n.trim().is_empty()).or_else(|| {
-        local_dir
+        session_cwd
             .as_deref()
             .and_then(Path::file_name)
             .and_then(|n| n.to_str())
@@ -190,13 +251,35 @@ pub fn new_space(server: ServerTarget, name: Option<&str>, silent: bool) -> Resu
         })?;
 
     let attach_argv = restore_argv(&block_id, server.restore.as_ref());
-    let created = spaces::new_space(local_dir.as_deref(), name, silent, &attach_argv)?;
+    let created = spaces::new_space(local_space_dir, name, silent, &attach_argv)?;
     let _ = spaces::set_meta(&created.id, REX_SESSION_META_KEY, &session_id);
     if let Some(ref host) = server.host {
-        let _ = spaces::set_meta(&created.id, REX_HOST_META_KEY, host);
-        let _ = spaces::set_meta(&created.id, GROUP_META_KEY, &spaces::host_group(host));
+        spaces::tag_host(&created.id, host);
+    }
+    if json {
+        let mut out = std::io::stdout().lock();
+        serde_json::to_writer_pretty(
+            &mut out,
+            &serde_json::json!({
+                "version": 1,
+                "id": created.id,
+                "tab": created.tab,
+                "session": session_id,
+                "block": block_id,
+            }),
+        )?;
+        writeln!(out)?;
     }
     Ok(())
+}
+
+/// Someone opening a tab or space on a remote host asked for it, so log in
+/// again even if the last ssh login was refused: their agent asks once more.
+/// Connecting reports anything that still goes wrong.
+fn log_in_again(server: &ServerTarget) {
+    if server.is_remote() && client::ssh_refusal(&server.endpoint).is_some() {
+        let _ = client::ssh_login(&server.endpoint, Some(client::CONTROL_TIMEOUT));
+    }
 }
 
 /// Finds a sibling Rex block already open on the same Spaces tab as `place`
@@ -286,37 +369,6 @@ fn open_block_for_shell(
         });
     let (session_id, block_id) = client::create_session(&server.endpoint, label, &shell_opts)?;
     Ok((session_id, block_id, true))
-}
-
-/// Runs `command` on a remote host using that host's `$SHELL`, then leaves an
-/// interactive shell behind (avoids assuming the local `$SHELL` path exists
-/// on the remote computer).
-fn build_remote_interactive_argv(command: &[String]) -> Vec<String> {
-    let mut argv = Vec::with_capacity(command.len() + 4);
-    argv.extend([
-        "sh".into(),
-        "-c".into(),
-        "\"$@\"; exec \"${SHELL:-/bin/sh}\" -i".into(),
-        "sh".into(),
-    ]);
-    argv.extend(command.iter().cloned());
-    argv
-}
-
-fn exec_local_shell(run: &[String]) -> Result<()> {
-    let shell = user_shell();
-    let mut command = if !run.is_empty() {
-        let full = build_interactive_argv(&shell, run);
-        let mut cmd = Command::new(&full[0]);
-        cmd.args(&full[1..]);
-        cmd
-    } else {
-        let shell_name = shell.rsplit('/').next().unwrap_or("sh");
-        let mut cmd = Command::new(&shell);
-        cmd.arg0(format!("-{shell_name}"));
-        cmd
-    };
-    Err(command.exec()).context("can't start local shell")
 }
 
 #[derive(Debug, Serialize)]
@@ -543,10 +595,16 @@ fn check_host(name: &str, endpoint: &client::Endpoint) -> Result<()> {
             }
         }
     }
+    if client::ssh_refusal(endpoint).is_some() {
+        client::ssh_login(endpoint, Some(CHECK_TIMEOUT))?;
+    }
     match client::RexControl::connect(endpoint, Some(CHECK_TIMEOUT)) {
         Ok(ctrl) => {
             ctrl.close();
             Ok(())
+        }
+        Err(client::Error::SshRefused { reason, .. }) => {
+            bail!("Couldn't log in to {name}: {reason}.")
         }
         Err(_) if matches!(endpoint, client::Endpoint::Ssh { .. }) => {
             bail!("Rex isn't running on {name}. Run `rex server install` there, then add it again.")
@@ -574,6 +632,18 @@ fn ssh_failure(name: &str, ssh_line: &str, stderr: &str) -> String {
         Some(why) => format!("Couldn't reach {name}: {why}"),
         None => format!("Couldn't reach {name} over ssh."),
     }
+}
+
+/// Logs in to host `name` over ssh now, even after a refused login, so its
+/// terminals and the daemon reconnect through it.
+pub fn host_login(name: &str) -> Result<()> {
+    let cfg = RexConfig::load_or_default();
+    let Some(server) = cfg.host_target(name)? else {
+        bail!("no host named '{name}' in {}", config_path().display());
+    };
+    client::ssh_login(&server.endpoint, Some(CHECK_TIMEOUT))?;
+    println!("Logged in to '{name}'");
+    Ok(())
 }
 
 pub fn host_rm(name: &str) -> Result<()> {
@@ -650,6 +720,62 @@ mod tests {
     use super::*;
     use space_session::{Handle, WindowInfo};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn a_remote_exec_reaches_sh_as_it_was_given() {
+        let command = ["git", "commit", "-m", "it's $HOME; `x` && y"].map(String::from);
+        let line = remote_exec_line(Some(Path::new("/srv/my app")), &command).unwrap();
+        // What the remote login shell hands `sh`.
+        let words = shlex::split(&line).unwrap();
+        assert_eq!(
+            words,
+            [
+                "sh",
+                "-c",
+                REMOTE_EXEC_SCRIPT,
+                "rex-exec",
+                "/srv/my app",
+                "git",
+                "commit",
+                "-m",
+                "it's $HOME; `x` && y"
+            ]
+        );
+
+        // And `sh` runs it in that folder, with the arguments untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let show = [
+            "sh",
+            "-c",
+            r#"printf '%s|' "$@"; echo; pwd"#,
+            "show",
+            "a b",
+            "$HOME",
+            "'q'",
+        ]
+        .map(String::from);
+        let line = remote_exec_line(Some(dir.path()), &show).unwrap();
+        let out = Command::new("sh").arg("-c").arg(line).output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.lines().next(), Some("a b|$HOME|'q'|"));
+        assert_eq!(
+            Path::new(out.lines().nth(1).unwrap())
+                .canonicalize()
+                .unwrap(),
+            dir.path().canonicalize().unwrap()
+        );
+
+        // Without a folder, it stays where ssh starts it.
+        let line = remote_exec_line(None, &["true".to_string()]).unwrap();
+        assert!(
+            Command::new("sh")
+                .arg("-c")
+                .arg(line)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 
     #[test]
     fn says_what_to_do_when_ssh_cant_get_in() {

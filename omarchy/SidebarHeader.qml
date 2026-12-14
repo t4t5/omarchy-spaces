@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 import qs.Commons
+import qs.Commons as Commons
 
 // The sidebar's header (`"header"` in `sidebar.widgets`): its title, then the
 // toggle. On the rail the toggle takes the icon column; as the sidebar
@@ -14,9 +15,9 @@ Item {
   property var sidebar: null
   property var screen: null
   property var settings: ({})
-  property color foreground: Color.bar.text
-  property color accent: Color.accent
-  property color hoverBackground: Color.menu.selectedBackground
+  property color foreground: Commons.Color.bar.text
+  property color accent: Commons.Color.accent
+  property color hoverBackground: Commons.Color.menu.selectedBackground
   property real highlightWidth: width
   property real textShown: 1
 
