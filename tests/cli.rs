@@ -5188,10 +5188,7 @@ fn moving_between_sidebar_groups_changes_only_group_meta() {
     let s1 = spaces.iter().find(|s| s["id"] == "s1").unwrap();
     assert_eq!(s1["meta"]["group"], "local.tokenization");
     assert_eq!(s1["meta"]["rex.session"], "keep-me");
-    let order: Vec<&str> = spaces
-        .iter()
-        .map(|s| s["id"].as_str().unwrap())
-        .collect();
+    let order: Vec<&str> = spaces.iter().map(|s| s["id"].as_str().unwrap()).collect();
     let at = |id: &str| order.iter().position(|x| *x == id).unwrap();
     assert_eq!(order[0], "home");
     assert_eq!(at("s1").abs_diff(at("s2")), 1, "grouped together");
