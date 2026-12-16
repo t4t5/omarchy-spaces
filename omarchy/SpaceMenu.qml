@@ -32,7 +32,7 @@ PanelWindow {
   readonly property int itemHeight: Math.max(Style.spacing.popupRowHeight, Style.font.body + Style.spacing.controlPaddingY * 2)
   readonly property int edge: Style.spacing.md
 
-  visible: actions.length > 0 && !!controller && !!controller.menuScreen && !controller.movingTab
+  visible: actions.length > 0 && !!controller && !!controller.menuScreen && !controller.movingTab && controller.groupPickerFor === "" && controller.groupRenameFor === ""
   screen: controller ? controller.menuScreen : null
   anchors { top: true; bottom: true; left: true; right: true }
   exclusionMode: ExclusionMode.Ignore

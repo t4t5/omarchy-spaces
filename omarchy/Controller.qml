@@ -56,15 +56,29 @@ Item {
   readonly property var menuGroup: root.menuGroupFor
     ? (root.now.groups || []).find(function(g) { return g.id === root.menuGroupFor }) || null
     : null
-  // Its provider stopped reporting it: the menu goes.
-  onMenuGroupChanged: if (!root.menuGroup && root.menuGroupFor) root.closeMenu()
+  // Its provider stopped reporting it: the menu goes, unless it's a local
+  // group that can still be renamed from that menu.
+  onMenuGroupChanged: if (!root.menuGroup && root.menuGroupFor && !Spaces.canRenameGroup(root.menuGroupFor)) root.closeMenu()
+  // The local group whose "Rename group…" editor is open (GroupRename.qml),
+  // in the menu's place.
+  property string groupRenameFor: ""
+  // Group display names are loaded from disk before any rename/new-group name
+  // can be saved, so startup can't overwrite existing names.
+  readonly property bool groupNamesReady: !root.sidebar || root.sidebar.groupNamesLoaded
+  // The space whose "Move to group…" picker is open (GroupPicker.qml), in the
+  // menu's place. A row that goes meanwhile closes it.
+  property string groupPickerFor: ""
+  readonly property var groupPickerRow: root.groupPickerFor
+    ? rows.find(function(row) { return row.id === root.groupPickerFor }) || null
+    : null
+  onGroupPickerRowChanged: if (!root.groupPickerRow && root.groupPickerFor) root.closeMenu()
   readonly property var menuTabSpace: {
     var id = root.menuTabAt && root.menuTabAt.monitor ? root.menuTabAt.monitor.space : ""
     return id ? rows.find(function(row) { return row.id === id }) || null : null
   }
   readonly property var menuActions: root.menuTabFor
     ? Spaces.tabActions(root.menuTab, root.menuTabAt ? root.menuTabAt.monitor : root.here, root.moveTargets.length > 0, root.now.menu ? root.now.menu.tab : [], root.menuTabSpace ? root.menuTabSpace.meta : null)
-    : root.menuGroupFor ? Spaces.groupActions(root.menuGroup)
+    : root.menuGroupFor ? Spaces.groupMenuActions(root.menuGroup, root.menuGroupFor)
     : Spaces.rowActions(root.menuRow, root.now.menu ? root.now.menu.space : [])
   // Whether the tab's menu has given way to asking whether to close it, and
   // what it asks.
@@ -76,11 +90,21 @@ Item {
   property bool movingTab: false
   property bool movingWindow: false
   property bool moveWindowSilent: false
-  // The window the picker was opened on, by address: focus can move while it
-  // is open, to the window under the pointer when it closes.
+  // The window the picker was opened on, by address, and the space it was
+  // dragged from; focus can move while it is open, to the window under the
+  // pointer when it closes.
   property string moveWindowAddress: ""
+  property string moveWindowFrom: ""
   property bool moveCentered: false
-  readonly property var moveTargets: root.rows.filter(function(row) { return row.id !== root.here.space })
+  // The space whose tab or window is moving, and the spaces it can go to:
+  // only those on the same host (any local spaces, or the same remote host),
+  // never across the local/remote boundary or between hosts.
+  readonly property string moveSourceId: {
+    if (root.movingWindow) return root.moveWindowFrom || root.here.space
+    if (root.menuTabAt && root.menuTabAt.monitor) return root.menuTabAt.monitor.space
+    return root.here.space
+  }
+  readonly property var moveTargets: Spaces.sendTargets(root.rows, root.moveSourceId)
   property real menuX: 0
   property real menuY: 0
   property var menuScreen: null
@@ -153,11 +177,14 @@ Item {
     root.menuFor = ""
     root.menuTabFor = ""
     root.menuGroupFor = ""
+    root.groupRenameFor = ""
+    root.groupPickerFor = ""
     root.confirmingClose = false
     root.movingTab = false
     root.movingWindow = false
     root.moveWindowSilent = false
     root.moveWindowAddress = ""
+    root.moveWindowFrom = ""
     root.moveCentered = false
   }
 
@@ -166,9 +193,96 @@ Item {
     if (id === "close-tab" && root.closeWarning !== "") root.confirmingClose = true
     else if (id === "close-tab") root.closeTab()
     else if (id === "move-tab") root.movingTab = true
+    else if (id === "move-group") root.openGroupPicker(root.menuRow)
+    else if (id === "rename-group") root.startGroupRename(root.menuGroupFor)
     else if (root.menuGroupFor) root.runGroupAction(id)
     else if (String(id).indexOf("custom:") === 0) root.runCustomAction(id)
     else root.act(id, root.menuTabFor ? root.menuTab : root.menuRow)
+  }
+
+  // Opens the rename editor for a local group in the menu's place. Only local
+  // groups other than This computer that still exist can be renamed, and only
+  // once display names have loaded; provider groups keep their provider's name
+  // and actions.
+  function startGroupRename(id) {
+    if (!Spaces.canRenameGroup(id)
+        || !Spaces.groupExists(id, root.now.spaces, root.now.groups || [])
+        || !root.groupNamesReady) {
+      root.closeMenu()
+      return
+    }
+    var x = root.menuX
+    var y = root.menuY
+    var screen = root.menuScreen
+    root.closeMenu()
+    root.menuX = x
+    root.menuY = y
+    root.menuScreen = screen
+    root.groupRenameFor = String(id).trim()
+  }
+
+  // Saves a local group's display name (and the new group's name when it
+  // needed an alternate id), shared by the sidebar, picker and validation.
+  function setGroupName(id, name) {
+    if (!root.sidebar) return false
+    return root.sidebar.setGroupName(id, name)
+  }
+
+  // Picks a group to move a space to in the menu's place.
+  function openGroupPicker(row) {
+    if (!row || row.id === "home" || !Spaces.isLocalSpace(row)) return
+    var x = root.menuX
+    var y = root.menuY
+    var screen = root.menuScreen
+    root.closeMenu()
+    root.menuX = x
+    root.menuY = y
+    root.menuScreen = screen
+    root.groupPickerFor = row.id
+  }
+
+  // Moves a local space into another local group ("" for This computer) by
+  // changing its `meta.group` only. Shared by the menu picker and sidebar drag
+  // and drop; provider-owned spaces and provider groups are refused here too.
+  // With `onMoved`, runs the command in a Process and calls it only on exit 0
+  // (used to save a new group's alternate display name after the move works).
+  property var groupMoveQueue: []
+  function moveSpaceToGroup(spaceId, groupId, onMoved) {
+    var row = root.rows.find(function(r) { return r.id === spaceId })
+    if (!row) return false
+    var target = groupId == null ? "" : String(groupId).trim()
+    var args = Spaces.groupMoveCommand(row, target)
+    if (args.length === 0) return false
+    root.closeMenu()
+    if (typeof onMoved === "function") {
+      root.groupMoveQueue.push({ argv: args, done: onMoved })
+      root.runNextGroupMove()
+    } else {
+      root.run(args)
+    }
+    return true
+  }
+
+  property bool groupMoveRunning: false
+  function runNextGroupMove() {
+    if (root.groupMoveRunning || root.groupMoveQueue.length === 0) return
+    var next = root.groupMoveQueue.shift()
+    groupMoveProc.done = next.done || null
+    groupMoveProc.command = next.argv
+    root.groupMoveRunning = true
+    groupMoveProc.running = true
+  }
+
+  Process {
+    id: groupMoveProc
+    property var done: null
+    onExited: function(code) {
+      root.groupMoveRunning = false
+      var done = groupMoveProc.done
+      groupMoveProc.done = null
+      if (code === 0 && done) done()
+      Qt.callLater(root.runNextGroupMove)
+    }
   }
 
   // Picks a space to send the tab you are on to, from the keyboard; again,
@@ -187,11 +301,15 @@ Item {
     root.menuTabFor = here.tab
   }
 
-  // Sends the tab to a space, and you with it.
+  // Sends the tab to a space on the same host, and you with it.
   function sendTabTo(id) {
     var target = root.menuTabFor
+    var sourceId = root.moveSourceId
+    var from = root.rows.find(function(r) { return r.id === sourceId }) || null
+    var to = root.rows.find(function(r) { return r.id === id }) || null
     root.closeMenu()
-    if (target) root.run(["space", "tab", "send", target, id])
+    if (!target || !Spaces.canSendBetween(from, to)) return
+    root.run(["space", "tab", "send", target, id])
   }
 
   // Picks a space to send the focused window to, from the keyboard; again,
@@ -211,18 +329,22 @@ Item {
     if (!address) return
     root.placeMenu(0, 0, root.focusedScreen())
     root.moveWindowAddress = address.indexOf("0x") === 0 ? address : "0x" + address
+    root.moveWindowFrom = root.here.space
     root.moveCentered = true
     root.movingWindow = true
     root.moveWindowSilent = silent === true
   }
 
-  // Sends the window the picker opened on to a space, following unless
-  // `silent`.
+  // Sends the window the picker opened on to a space on the same host,
+  // following unless `silent`.
   function sendWindowTo(id, silent) {
     var quiet = silent === true || root.moveWindowSilent
     var address = root.moveWindowAddress
+    var sourceId = root.moveWindowFrom || root.here.space
+    var from = root.rows.find(function(r) { return r.id === sourceId }) || null
+    var to = root.rows.find(function(r) { return r.id === id }) || null
     root.closeMenu()
-    if (!id || !address) return
+    if (!id || !address || !Spaces.canSendBetween(from, to)) return
     var args = ["space", "window", "send", id, "--window", address]
     if (quiet) args.push("--silent")
     root.run(args)

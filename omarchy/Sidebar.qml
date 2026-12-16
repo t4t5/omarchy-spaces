@@ -56,7 +56,12 @@ Item {
   // Collapsed group ids ("" for local `This computer`), persisted across restarts.
   property var collapsedGroups: []
   readonly property string collapsedGroupsFile: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy-spaces/collapsed-groups"
-  readonly property var shownItems: Spaces.sidebarItems(root.rows, root.groups, root.collapsedGroups, root.filterText)
+  // Local group display names, keyed by the group's stable id and persisted
+  // across restarts. Shared by the sidebar on every monitor, the group picker
+  // and rename validation; never changes membership, order or collapse.
+  property var groupNames: ({})
+  readonly property string groupNamesFile: (Quickshell.env("XDG_STATE_HOME") || (Quickshell.env("HOME") + "/.local/state")) + "/omarchy-spaces/group-names"
+  readonly property var shownItems: Spaces.sidebarItems(root.rows, root.groups, root.collapsedGroups, root.filterText, root.groupNames)
   readonly property var shownRows: Spaces.sidebarSpaces(root.shownItems)
   // The space you moved the cursor to, by its id, which a fresh list then
   // keeps it on; "" while it's where it starts.
@@ -225,6 +230,82 @@ Item {
     stdout: StdioCollector {
       onStreamFinished: root.collapsedGroups = Spaces.parseCollapsedGroups(text)
     }
+  }
+
+  // Loaded once on startup; saved after each rename with a fixed shell script
+  // and the path/JSON passed as positional arguments, never interpolated into
+  // the script text. Mutations are gated until the initial load finishes so
+  // an early rename can never overwrite existing names on disk.
+  property bool groupNamesLoaded: false
+  property bool groupNamesDirty: false
+  Process {
+    id: groupNamesProc
+    property string output: ""
+    property bool streamDone: false
+    property bool exited: false
+    running: true
+    command: ["cat", root.groupNamesFile]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        groupNamesProc.output = text
+        groupNamesProc.streamDone = true
+        groupNamesProc.finish()
+      }
+    }
+    onExited: function(code) {
+      groupNamesProc.exited = true
+      groupNamesProc.finish()
+    }
+    function finish() {
+      if (root.groupNamesLoaded || !groupNamesProc.streamDone || !groupNamesProc.exited) return
+      root.groupNames = Spaces.parseGroupNames(groupNamesProc.output)
+      root.groupNamesLoaded = true
+    }
+  }
+
+  Process {
+    id: saveGroupNamesProc
+    onExited: function(code) {
+      if (code !== 0) console.warn("omarchy-spaces: couldn't save group names to", root.groupNamesFile)
+      if (!root.groupNamesDirty) return
+      root.groupNamesDirty = false
+      Qt.callLater(root.queueGroupNamesSave)
+    }
+  }
+
+  function queueGroupNamesSave() {
+    if (!root.groupNamesLoaded) return
+    if (saveGroupNamesProc.running) {
+      root.groupNamesDirty = true
+      return
+    }
+    var argv = Spaces.groupNamesWriteCommand(root.groupNamesFile, root.groupNames)
+    if (argv.length === 0) return
+    saveGroupNamesProc.command = argv
+    saveGroupNamesProc.running = true
+  }
+
+  // Sets a local group's display name, keyed by its stable id. Returns false
+  // when group names haven't loaded yet, the id isn't a renameable local
+  // group, or the name is empty.
+  function setGroupName(id, name) {
+    if (!root.groupNamesLoaded) return false
+    var key = String(id == null ? "" : id).trim()
+    if (!Spaces.canRenameGroup(key)) return false
+    var text = String(name == null ? "" : name).trim()
+    if (!text) return false
+    var names = root.groupNames || {}
+    var had = Object.prototype.hasOwnProperty.call(names, key)
+    var next = {}
+    for (var existing in names) next[existing] = names[existing]
+    // No override is needed when the label is the group's own default.
+    if (text === Spaces.groupDefaultLabel(key, root.groups)) delete next[key]
+    else next[key] = text
+    var has = Object.prototype.hasOwnProperty.call(next, key)
+    if (had === has && (!has || next[key] === names[key])) return true
+    root.groupNames = next
+    root.queueGroupNamesSave()
+    return true
   }
 
   function toggleGroup(id) {
@@ -414,6 +495,92 @@ Item {
     }
     if (argv.length === 0) argv = ["space", "new"]
     Quickshell.execDetached(argv)
+  }
+
+  // What a generic group creator is doing: the group it will place the space
+  // in, the space it made and the JSON it printed.
+  property string pendingGroupId: ""
+  property string pendingSpaceId: ""
+  property string groupCreateOutput: ""
+
+  // Creates a space in `group` (its header or empty row): its provider's
+  // registered new_command when it has one, else a local space created
+  // silently, tagged with `meta.group`, then gone to. Commands stay argv.
+  function newSpaceInGroup(group) {
+    var plan = Spaces.groupCreatePlan(group)
+    if (!plan) return
+    if (root.controller) {
+      root.controller.closeMenu()
+      root.controller.endNaming(false)
+    }
+    if (plan.kind === "command") {
+      Quickshell.execDetached(plan.argv)
+      return
+    }
+    if (root.pendingGroupId || newInGroupProc.running || setGroupProc.running) return
+    root.pendingGroupId = plan.group
+    root.pendingSpaceId = ""
+    root.groupCreateOutput = ""
+    newInGroupProc.code = -1
+    newInGroupProc.streams = 0
+    newInGroupProc.command = plan.argv
+    newInGroupProc.running = true
+  }
+
+  Process {
+    id: newInGroupProc
+    property int code: -1
+    property int streams: 0
+    stdout: StdioCollector {
+      onStreamFinished: {
+        root.groupCreateOutput = text
+        newInGroupProc.streams += 1
+        newInGroupProc.finish()
+      }
+    }
+    stderr: StdioCollector {
+      onStreamFinished: {
+        newInGroupProc.streams += 1
+        newInGroupProc.finish()
+      }
+    }
+    onExited: function(code) {
+      newInGroupProc.code = code
+      newInGroupProc.finish()
+    }
+    function finish() {
+      if (newInGroupProc.code < 0 || newInGroupProc.streams < 2) return
+      var group = root.pendingGroupId
+      if (newInGroupProc.code !== 0 || !group) {
+        root.pendingGroupId = ""
+        root.pendingSpaceId = ""
+        return
+      }
+      var id = Spaces.createdSpaceId(root.groupCreateOutput)
+      if (!id) {
+        root.pendingGroupId = ""
+        return
+      }
+      root.pendingSpaceId = id
+      var args = Spaces.groupMoveCommand(id, group)
+      if (args.length === 0) {
+        root.pendingGroupId = ""
+        root.pendingSpaceId = ""
+        return
+      }
+      setGroupProc.command = args
+      setGroupProc.running = true
+    }
+  }
+
+  Process {
+    id: setGroupProc
+    onExited: function(code) {
+      var id = root.pendingSpaceId
+      root.pendingGroupId = ""
+      root.pendingSpaceId = ""
+      if (code === 0 && id) Quickshell.execDetached(["space", "go", id])
+    }
   }
 
   // Whether there are tiled windows on its screen, which Hyprland moves when

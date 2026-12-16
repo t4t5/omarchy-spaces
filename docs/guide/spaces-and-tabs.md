@@ -20,7 +20,7 @@ A **space** holds one piece of work. Each space has its own **tabs**, and each t
 
 **Moving.** Drag a tab along the bar to move it among its space's tabs. The space keeps the numbers its tabs have: what's on them moves along, and you stay on the tab you're on. (Dragging the tabs' `+` moves the whole widget on the bar.)
 
-**Sending to another space.** Right-click a tab and pick the space. It comes after the tabs there, with its windows arranged as they are and the name you gave it, and you go with it.
+**Sending to another space.** Right-click a tab and pick the space. It comes after the tabs there, with its windows arranged as they are and the name you gave it, and you go with it. Only spaces on the same host are offered: any local space (across local groups) when the tab is local, or the same remote host's spaces when it is remote. A local tab can't be sent to a provider host such as `rex.digitalocean`, and a remote one can't be sent to this computer or another host. The same host rule applies to `spaces.send_window()` and dropping a dragged window on a sidebar space.
 
 **Closing.** Right-click a tab to close it. If it has windows it asks first, as they close with it, and you go on to the space's next tab. Closing the last window on a tab leaves it open, empty, until you leave it. Closing a space's only tab leaves you on it, empty: the space stays until you close it.
 

@@ -16,6 +16,40 @@ Click the logo above the rail, or press a key bound to `spaces.toggle_sidebar()`
 
 Right-click a space to give its badge an icon in place of its letters: a Nerd Font glyph, an emoji, or a custom image file (`png`, `svg`, `jpg`, `webp`, `ico`). Tab switches between glyphs and emoji, type to search both at once, or click **Choose image from Files…** (or press `Ctrl+O`) to pick a logo from Files. The badge shows the icon under the cursor until you pick one.
 
+## Groups
+
+Group related spaces so you can fold them away together. In this example, `api` and `docs` move into **Platform**. `website` stays under **This computer**. All three keep their windows and running sessions.
+
+![Before: home, api, docs and website in one list. After: api and docs under Platform, with home and website under This computer.](../../assets/sidebar-groups.png)
+
+### Create your first group
+
+1. Right-click `api` and choose **Move to group…** → **New group…**.
+2. Type `Platform` and press **Enter**. The sidebar now shows two headers.
+3. Drag `docs` onto **Platform**, or right-click `docs` and choose **Move to group…** → **Platform**.
+
+![The space menu offers Move to group. The group header menu offers Rename group.](../../assets/sidebar-group-actions.png)
+
+### Manage a group
+
+- **Add a space:** click **+** beside the group name to open a new space there.
+- **Rename:** right-click the header, even when folded, and choose **Rename group…**. Type over the selected name and press **Enter** to save or **Esc** to cancel. Use a unique name of up to 64 characters. You can reuse the old name.
+- **Fold or expand:** click the header. Keyboard shortcuts still reach folded spaces.
+- **Move or reorder:** drop a space on another local group's header or one of its spaces. A folded header works too. Drag within a group to reorder.
+- **Ungroup:** choose **Move to group…** → **This computer**. A group you created disappears when its last space leaves. `home` always stays under **This computer**.
+
+### Remote hosts
+
+**This computer** and remote hosts can't be renamed. Remote groups don't appear in **Move to group…** or accept local drops. You can reorder spaces on the same host. The sidebar only lets you send tabs and windows between spaces on the same host, including across local groups.
+
+On a remote header, **+** runs the provider's creation command. It's disabled when the host is offline or the command is missing. See [session providers](../internals/session-providers.md) for how hosts supply these actions.
+
+### How names are saved
+
+Moving a space changes its `meta.group`. Renaming changes only the display name, so the group's ID, order, folded state and **+** action stay the same. Names persist across restarts and monitors in `$XDG_STATE_HOME/omarchy-spaces/group-names` (by default `~/.local/state/omarchy-spaces/group-names`). Saved names let restored groups recover their labels without reserving names or IDs for absent groups.
+
+Groups created in the sidebar use `local.*` IDs. Unprefixed IDs are also local. Other dotted IDs such as `rex.hal-1` belong to providers. The sidebar's host restrictions don't change the [CLI](cli.md).
+
 ## The logo
 
 With the tabs first in the left section of a bar along the top or bottom of the screen, the sidebar's header is on the bar, over the rail:

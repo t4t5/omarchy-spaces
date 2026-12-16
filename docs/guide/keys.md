@@ -58,7 +58,7 @@ end
 | `spaces.go_to_tab(n)` | Go to tab N, or past the last tab, to a new one after it |
 | `spaces.next_tab()` / `spaces.prev_tab()` | Next / previous tab |
 | `spaces.rename_tab()` | Name the tab you are on: type over its name on the bar, Enter to keep it, Escape to stop. An empty name has it called after its window again |
-| `spaces.send_tab()` | Move the tab you are on to another space, and go with it: type to filter the spaces, Enter to pick, Escape to stop. It starts on the space you left last |
+| `spaces.send_tab()` | Move the tab you are on to another space on the same host (any local space across local groups, or the same remote host), and go with it: type to filter the spaces, Enter to pick, Escape to stop. It starts on the space you left last |
 | `spaces.send_tab("next")` / `spaces.send_tab("prev")` | Move the tab you are on to the next / previous space, or to one by name, and go with it |
 
 ## Windows
@@ -67,8 +67,8 @@ end
 |---|---|
 | `spaces.terminal()` | Terminal in the folder you are in; on an empty tab, the space's folder. If that fails, Omarchy's own |
 | `spaces.move_window_to_tab(n)` | Move the window to tab N, or past the last tab, to a new one after it; with `false` after it, staying where you are |
-| `spaces.send_window()` | Move the focused window to another space (the one that had focus when the picker opened, even if focus moves to another meanwhile): type to filter, press `1`–`0` for instant pick, Enter to send (Shift+Enter silently), Escape to stop. Pass `(nil, false)` to send silently by default |
+| `spaces.send_window()` | Move the focused window to another space on the same host (any local space across local groups, or the same remote host; the one that had focus when the picker opened, even if focus moves to another meanwhile): type to filter, press `1`–`0` for instant pick, Enter to send (Shift+Enter silently), Escape to stop. Pass `(nil, false)` to send silently by default |
 | `spaces.send_window("next")` / `spaces.send_window("prev")` | Send the window to the next / previous space, or to one by name, and go with it; with `false` after it, staying where you are |
-| `spaces.bind_window_drop()` | Binds the release of Omarchy's window drag, `super`+left button, so that letting go of a window over a space in the sidebar (the rail too) sends it there, and you stay where you are. Elsewhere it's an ordinary drag. Pass other keys if you drag with others, as `spaces.bind_window_drop("SUPER + mouse:273")` |
+| `spaces.bind_window_drop()` | Binds the release of Omarchy's window drag, `super`+left button, so that letting go of a window over a space on the same host in the sidebar (the rail too) sends it there, and you stay where you are; other spaces in the sidebar aren't drop targets. Elsewhere it's an ordinary drag. Pass other keys if you drag with others, as `spaces.bind_window_drop("SUPER + mouse:273")` |
 
 In `home`, `go_to_tab` and `move_window_to_tab` behave exactly as Omarchy's workspace keys, so a new tab there opens empty.

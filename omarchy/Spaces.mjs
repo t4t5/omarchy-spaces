@@ -4,6 +4,9 @@
 // The version of its lines this reads (src/view.rs).
 const VERSION = 2
 
+const LOCAL_GROUP_ICON = "\u{f0379}" // nf-md-monitor
+const REMOTE_GROUP_ICON = "\u{f048b}" // nf-md-server_outline
+
 // Before there is any.
 export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], providers: [], menu: { space: [], tab: [] } }
 const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
@@ -174,6 +177,538 @@ export function groupName(id) {
   const value = String(id || "")
   const dot = value.indexOf(".")
   return dot > 0 && dot < value.length - 1 ? value.slice(dot + 1) : value
+}
+
+// A group id belonging to a session provider, or "" for a local group. Local
+// groups are This computer (""), unprefixed groups such as `Presales`, and
+// the reserved `local.*` namespace (`local.tokenization`, new local groups).
+// Every other dotted id is a provider's `<provider>.<name>` (such as
+// `rex.digitalocean` or `herdr.vps`), even when that provider isn't currently
+// reporting or its group is offline.
+export function groupProvider(id) {
+  const value = String(id == null ? "" : id).trim()
+  const dot = value.indexOf(".")
+  if (dot <= 0) return ""
+  const provider = value.slice(0, dot)
+  return provider === "local" ? "" : provider
+}
+
+// Whether `id` is a local group (This computer, unprefixed, or `local.*`)
+// rather than a provider-owned group.
+export function isLocalGroup(id) {
+  return groupProvider(id) === ""
+}
+
+// The provider that owns `row`, or "" for a space on this computer. The
+// group id is the first source; when a provider space's group is missing or
+// mislabelled, its remote host metadata (`rex.host`, `herdr.machine`) or
+// `meta.exec` (`["space", "<provider>", "exec", "<host>"]`) still identifies
+// it, even if the provider isn't running or reporting. `rex.session` alone
+// is a local Rex session, so it does not make a space remote.
+export function spaceProvider(row) {
+  if (!row) return ""
+  const group = spaceGroup(row)
+  const fromGroup = groupProvider(group)
+  if (fromGroup) return fromGroup
+  const meta = plainObject(row.meta)
+  const exec = toArray(meta.exec)
+  if (exec.length >= 4 && String(exec[2]) === "exec") {
+    const program = String(exec[0] || "").split("/").pop()
+    const provider = String(exec[1] || "").trim()
+    if (program === "space" && provider && provider !== "local") return provider
+  }
+  for (const key of Object.keys(meta)) {
+    const dot = key.indexOf(".")
+    if (dot <= 0) continue
+    const provider = key.slice(0, dot)
+    const leaf = key.slice(dot + 1)
+    if (!provider || provider === "local") continue
+    if (leaf !== "host" && leaf !== "machine") continue
+    const value = typeof meta[key] === "string" ? meta[key].trim() : ""
+    if (value) return provider
+  }
+  return ""
+}
+
+// Where `row` lives: "" for this computer or local groups, otherwise its
+// provider group id (`rex.digitalocean`, `herdr.vps`). Uses the group when
+// it's provider-owned, else reconstructs the host from provider metadata so
+// missing/offline provider groups are still isolated.
+export function spaceHost(row) {
+  if (!row) return ""
+  const group = spaceGroup(row)
+  if (groupProvider(group)) return group
+  const meta = plainObject(row.meta)
+  const exec = toArray(meta.exec)
+  if (exec.length >= 4 && String(exec[2]) === "exec") {
+    const program = String(exec[0] || "").split("/").pop()
+    const provider = String(exec[1] || "").trim()
+    const host = String(exec[3] || "").trim()
+    if (program === "space" && provider && provider !== "local" && host) return groupId(provider, host)
+  }
+  for (const key of Object.keys(meta)) {
+    const dot = key.indexOf(".")
+    if (dot <= 0) continue
+    const provider = key.slice(0, dot)
+    const leaf = key.slice(dot + 1)
+    if (!provider || provider === "local") continue
+    if (leaf !== "host" && leaf !== "machine") continue
+    const host = typeof meta[key] === "string" ? meta[key].trim() : ""
+    if (host) return groupId(provider, host)
+  }
+  return ""
+}
+
+// Whether `row` belongs to this computer (including local groups).
+export function isLocalSpace(row) {
+  return !!row && spaceHost(row) === ""
+}
+
+// Whether a space from `fromRow` can be moved to `toRow`: both must be on
+// this computer (any local groups), or both on the same remote host. Never
+// across the local/remote boundary or between different hosts.
+export function canSendBetween(fromRow, toRow) {
+  if (!fromRow || !toRow) return false
+  if (fromRow.id === toRow.id) return false
+  return spaceHost(fromRow) === spaceHost(toRow)
+}
+
+// The destinations for sending a tab or window from `sourceId`: other spaces
+// on the same host as it (local-to-local, or the same remote host).
+export function sendTargets(rows, sourceId) {
+  const list = Array.isArray(rows) ? rows : []
+  const from = list.find((row) => row && row.id === sourceId) || null
+  if (!from) return []
+  return list.filter((row) => row && row.id !== sourceId && canSendBetween(from, row))
+}
+
+function groupKey(group) {
+  if (!group) return ""
+  const id = typeof group.id === "string" ? group.id.trim() : ""
+  if (id) return id
+  return typeof group.group === "string" ? group.group.trim() : ""
+}
+
+// Whether a local space can be moved to `groupId` from the sidebar. Provider
+// spaces stay in their host group, and local spaces only move among local
+// groups.
+export function canMoveSpaceToGroup(row, groupId) {
+  if (!row || row.id === "home") return false
+  const target = String(groupId == null ? "" : groupId).trim()
+  if (spaceGroup(row) === target) return false
+  return isLocalSpace(row) && isLocalGroup(target)
+}
+
+// A group id that may be renamed: a local group other than This computer.
+// Provider-owned groups keep their provider's name, and This computer isn't a
+// group of its own to name.
+export function canRenameGroup(id) {
+  const value = String(id == null ? "" : id).trim()
+  return value !== "" && isLocalGroup(value)
+}
+
+// Whether group `id` currently exists: a provider reports it, or at least one
+// space is in it. Stale entries in the display-name map do not make a group
+// exist, and This computer ("") isn't a group of its own.
+export function groupExists(id, rows, groups) {
+  const key = String(id == null ? "" : id).trim()
+  if (!key) return false
+  const reported = toArray(groups)
+  if (reported.some((g) => g && g.id === key)) return true
+  const list = toArray(rows)
+  return list.some((row) => spaceGroup(row) === key)
+}
+
+// The label a group has without a display-name override: its provider's
+// reported label when there is one, else the name in its id.
+export function groupDefaultLabel(id, groups) {
+  const key = String(id == null ? "" : id).trim()
+  if (!key) return "This computer"
+  const reported = toArray(groups)
+  const g = reported.find((item) => item && item.id === key)
+  const label = g && typeof g.label === "string" ? g.label.trim() : ""
+  return label || groupName(key)
+}
+
+// The label shown for a group: persistent display names override local
+// groups only, keyed by the group's stable id. This computer and provider
+// groups always use their own labels.
+export function groupLabel(id, groups, names) {
+  const key = String(id == null ? "" : id).trim()
+  if (!key) return "This computer"
+  if (!isLocalGroup(key)) return groupDefaultLabel(key, groups)
+  const map = plainObject(names)
+  const value = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null
+  const custom = typeof value === "string" ? value.trim() : ""
+  if (custom) return custom
+  return groupDefaultLabel(key, groups)
+}
+
+// The label used when validating against an entry from groupChoices or
+// existingGroups (already a plain choice object).
+function choiceLabel(choice, names) {
+  if (!choice) return ""
+  const id = typeof choice.id === "string" ? choice.id.trim() : ""
+  const label = String(choice.label == null ? "" : choice.label).trim()
+  if (!canRenameGroup(id)) return label || (id ? groupName(id) : "This computer")
+  const map = plainObject(names)
+  const value = Object.prototype.hasOwnProperty.call(map, id) ? map[id] : null
+  const custom = typeof value === "string" ? value.trim() : ""
+  if (custom) return custom
+  return label || groupName(id)
+}
+
+function cleanGroupName(name) {
+  const text = String(name == null ? "" : name).trim()
+  if (!text) return { text: "", error: "Enter a group name" }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(text)) {
+    return { text, error: "A group name has to fit on one line" }
+  }
+  if (Array.from(text).length > 64) {
+    return { text, error: "That name is longer than 64 characters" }
+  }
+  return { text, error: "" }
+}
+
+// A new group's id from the name typed in the sidebar: trimmed and under
+// `local.`, so it never shares an id with a provider's group or report file.
+// The label shown is the part after the dot, exactly as typed.
+export function newGroupId(name) {
+  const trimmed = String(name == null ? "" : name).trim()
+  return trimmed ? "local." + trimmed : ""
+}
+
+// The first free new-group id for `name`, keeping `local.<name>` when it is
+// not taken and adding `-2`, `-3`, ... when another existing group (for example
+// one renamed away from this name) still owns it. `taken` is an array or Set
+// of existing group ids; stale display-name entries are intentionally ignored.
+export function uniqueNewGroupId(name, taken) {
+  const base = newGroupId(name)
+  if (!base) return ""
+  const used = new Set()
+  if (taken instanceof Set) {
+    for (const id of taken) used.add(String(id == null ? "" : id).trim())
+  } else {
+    for (const id of toArray(taken)) used.add(String(id == null ? "" : id).trim())
+  }
+  if (!used.has(base)) return base
+  for (let n = 2; ; n++) {
+    const candidate = base + "-" + n
+    if (!used.has(candidate)) return candidate
+  }
+}
+
+// Trims a group name and checks it can be a new group of its own: not empty,
+// on one line, up to 64 characters, and no existing group has its name
+// (ignoring case, using display-name overrides). `choices` are the offered
+// destinations; pass `existing` (existingGroups) too so duplicates of
+// provider groups that aren't destinations are still refused. `groupNames`
+// maps local group ids to their persistent display names, so a name freed by
+// a rename can be reused: if the old `local.<name>` id still belongs to the
+// renamed group, the new group gets the next free id. Stale display-name
+// entries for groups that no longer exist are deliberately not included in
+// the taken ids: they don't reserve ids or block names, and reusing their id
+// replaces or clears the stale name.
+//
+// Caller responsibility: when the returned `id` differs from
+// `newGroupId(name)` (an alternate id such as `local.Name-2`), the caller MUST
+// save `name` as the display name for `id` once the new group/space move has
+// actually succeeded; otherwise the header shows the id-derived suffix. Don't
+// persist that name before the move succeeds, or a failed move leaves a name
+// for a group that was never created.
+//
+// Returns `{ ok, id, name, error }`.
+export function validateNewGroup(name, choices, existing, groupNames) {
+  const cleaned = cleanGroupName(name)
+  const text = cleaned.text
+  if (cleaned.error) return { ok: false, id: "", name: text, error: cleaned.error }
+  const names = plainObject(groupNames)
+  const lower = text.toLowerCase()
+  const candidates = toArray(choices).concat(toArray(existing), toArray(choices && choices.existing))
+  const found = candidates.find((choice) => {
+    if (!choice || choice.kind === "new") return false
+    return choiceLabel(choice, names).toLowerCase() === lower
+  })
+  if (found) {
+    const label = choiceLabel(found, names)
+    return { ok: false, id: "", name: text, error: "A group called “" + label + "” already exists" }
+  }
+  const taken = new Set()
+  for (const choice of candidates) {
+    if (!choice || choice.kind === "new") continue
+    const id = typeof choice.id === "string" ? choice.id.trim() : ""
+    if (id) taken.add(id)
+  }
+  const id = uniqueNewGroupId(text, taken)
+  return { ok: true, id, name: text, error: "" }
+}
+
+// Checks a rename of local group `id` to `name`: the group must still exist,
+// it must be a local nonempty group, the name is trimmed, one line, up to 64
+// characters, and no other group (local, hidden or remote, including This
+// computer) has its name ignoring case. The same group's own exact current
+// name is `unchanged`; a case-only change is not a duplicate and saves the
+// new casing. Returns `{ ok, id, name, unchanged, error }`.
+export function validateRenameGroup(id, name, rows, groups, groupNames) {
+  const key = String(id == null ? "" : id).trim()
+  const cleaned = cleanGroupName(name)
+  const text = cleaned.text
+  if (!canRenameGroup(key)) {
+    return { ok: false, id: key, name: text, unchanged: false, error: "Only local groups can be renamed" }
+  }
+  if (!groupExists(key, rows, groups)) {
+    return { ok: false, id: key, name: text, unchanged: false, error: "That group no longer exists" }
+  }
+  if (cleaned.error) {
+    return { ok: false, id: key, name: text, unchanged: false, error: cleaned.error }
+  }
+  const all = existingGroups(rows, groups, groupNames)
+  const current = all.find((g) => g.id === key) || null
+  if (!current) {
+    return { ok: false, id: key, name: text, unchanged: false, error: "That group no longer exists" }
+  }
+  const currentLabel = current.label
+  const unchanged = text === currentLabel
+  if (!unchanged) {
+    const lower = text.toLowerCase()
+    const found = all.find((g) => g.id !== key && g.label.toLowerCase() === lower)
+    if (found) {
+      return {
+        ok: false,
+        id: key,
+        name: text,
+        unchanged: false,
+        error: "A group called “" + found.label + "” already exists",
+      }
+    }
+  }
+  return { ok: true, id: key, name: text, unchanged, error: "" }
+}
+
+// Parses the sidebar's persistent group display names (`group-names`): a
+// JSON object of local group id -> display name. Invalid entries, This
+// computer and provider-owned groups are ignored so remote labels stay with
+// their provider. Entries for groups that are temporarily or permanently gone
+// are kept (no destructive pruning during startup/restore), so a restored
+// group keeps its name; they are ignored for existence, duplicates and id
+// reservation until a group with that id exists (or a new group reuses it and
+// replaces/clears the entry).
+export function parseGroupNames(text) {
+  let data
+  try {
+    data = JSON.parse(String(text || ""))
+  } catch (e) {
+    return {}
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return {}
+  const out = {}
+  for (const key of Object.keys(data)) {
+    const id = String(key == null ? "" : key).trim()
+    if (!canRenameGroup(id)) continue
+    const value = data[key]
+    if (typeof value !== "string") continue
+    const cleaned = cleanGroupName(value)
+    if (cleaned.error) continue
+    out[id] = cleaned.text
+  }
+  return out
+}
+
+// Formats persistent group display names for the `group-names` state file,
+// sorted by id, or "" when there are none to keep.
+export function formatGroupNames(names) {
+  const map = plainObject(names)
+  const out = {}
+  for (const key of Object.keys(map).sort()) {
+    const id = String(key == null ? "" : key).trim()
+    if (!canRenameGroup(id)) continue
+    const value = map[key]
+    if (typeof value !== "string") continue
+    const cleaned = cleanGroupName(value)
+    if (cleaned.error) continue
+    out[id] = cleaned.text
+  }
+  if (Object.keys(out).length === 0) return ""
+  return JSON.stringify(out)
+}
+
+// The argv that atomically replaces the `group-names` state file, or removes
+// it when empty. A temporary file in the same directory is written with
+// mktemp, then renamed over the target with mv, so a crash or failed write
+// never leaves half a file. The location and JSON text are passed as
+// positional arguments to a fixed shell script, never interpolated into it,
+// so group names and ids can contain any characters without being run by a
+// shell.
+export function groupNamesWriteCommand(file, names) {
+  const path = String(file || "")
+  if (!path) return []
+  const encoded = formatGroupNames(names)
+  if (!encoded) return ["rm", "-f", "--", path]
+  const slash = path.lastIndexOf("/")
+  const dir = slash > 0 ? path.slice(0, slash) : slash === 0 ? "/" : "."
+  return [
+    "sh",
+    "-c",
+    'set -e; mkdir -p -- "$1"; tmp=$(mktemp -- "$1/.group-names.XXXXXX"); trap \'rm -f -- "$tmp"\' EXIT; printf \'%s\\n\' "$2" > "$tmp"; mv -f -- "$tmp" "$3"',
+    "sh",
+    dir,
+    encoded,
+    path,
+  ]
+}
+
+// Every group name a new group must not duplicate: This computer, reported
+// groups (local and provider), and groups only spaces' metadata names. Local
+// labels use persistent display names when present.
+export function existingGroups(rows, groups, groupNames) {
+  const list = Array.isArray(rows) ? rows : []
+  const reported = Array.isArray(groups) ? groups : []
+  const out = [{ id: "", label: "This computer", kind: "local" }]
+  const seen = new Set([""])
+  for (const g of reported) {
+    if (!g || typeof g.id !== "string" || g.id === "" || seen.has(g.id)) continue
+    seen.add(g.id)
+    out.push({
+      id: g.id,
+      label: groupLabel(g.id, reported, groupNames),
+      kind: "group",
+    })
+  }
+  for (const row of list) {
+    const id = spaceGroup(row)
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    out.push({ id, label: groupLabel(id, reported, groupNames), kind: "group" })
+  }
+  return out
+}
+
+// The destinations offered when moving a space: for a local space, This
+// computer, local groups providers report, local groups only spaces' metadata
+// names (by id, as Spaces orders them), and New group…. Provider-owned groups
+// (rex.*, herdr.*, …) are never local destinations, and a provider-owned space
+// has no destinations. The space's current group is disabled. Local group
+// labels use persistent display names when present.
+export function groupChoices(rows, groups, current, groupNames) {
+  const list = Array.isArray(rows) ? rows : []
+  const reported = Array.isArray(groups) ? groups : []
+  const cur = String(current == null ? "" : current).trim()
+  if (groupProvider(cur)) {
+    const g = reported.find((item) => item && item.id === cur) || null
+    return [{
+      id: cur,
+      label: groupLabel(cur, reported, groupNames),
+      icon: g && typeof g.icon === "string" && g.icon ? g.icon : REMOTE_GROUP_ICON,
+      kind: "group",
+      current: true,
+      enabled: false,
+    }]
+  }
+  const out = [{
+    id: "",
+    label: "This computer",
+    icon: LOCAL_GROUP_ICON,
+    kind: "local",
+    current: cur === "",
+    enabled: cur !== "",
+  }]
+  const seen = new Set([""])
+  for (const g of reported) {
+    if (!g || typeof g.id !== "string" || g.id === "" || seen.has(g.id)) continue
+    if (!isLocalGroup(g.id)) continue
+    seen.add(g.id)
+    out.push({
+      id: g.id,
+      label: groupLabel(g.id, reported, groupNames),
+      icon: typeof g.icon === "string" && g.icon ? g.icon : LOCAL_GROUP_ICON,
+      kind: "group",
+      current: g.id === cur,
+      enabled: g.id !== cur,
+    })
+  }
+  const extra = []
+  for (const row of list) {
+    const id = spaceGroup(row)
+    if (!id || seen.has(id) || !isLocalGroup(id)) continue
+    seen.add(id)
+    extra.push({
+      id,
+      label: groupLabel(id, reported, groupNames),
+      icon: LOCAL_GROUP_ICON,
+      kind: "group",
+      current: id === cur,
+      enabled: id !== cur,
+    })
+  }
+  extra.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  out.push(...extra)
+  out.push({ id: "new", label: "New group…", icon: "\u{f0415}", kind: "new", current: false, enabled: true })
+  // Duplicate names are still checked against provider groups that aren't
+  // offered as destinations, without listing them in the picker.
+  Object.defineProperty(out, "existing", {
+    value: existingGroups(list, reported, groupNames),
+    enumerable: false,
+  })
+  return out
+}
+
+// The argv that changes a space's visual group membership and nothing else:
+// set `meta.group` for a group, or remove it for This computer. Other
+// metadata (provider links and so on) is left alone. Pass the row as well (or
+// instead of the id) to guard isolation: provider-owned spaces and provider
+// destinations are refused there, just as in the picker and drag-and-drop.
+export function groupMoveCommand(spaceId, groupId, row) {
+  const source = spaceId && typeof spaceId === "object"
+    ? spaceId
+    : (row && typeof row === "object" ? row : null)
+  const id = source ? String(source.id || "") : String(spaceId == null ? "" : spaceId)
+  if (!id || id === "home") return []
+  const group = String(groupId == null ? "" : groupId).trim()
+  if (source) {
+    if (!canMoveSpaceToGroup(source, group)) return []
+  } else {
+    if (!isLocalGroup(group)) return []
+  }
+  return group
+    ? ["space", "meta", "set", "-s", id, "group", group]
+    : ["space", "meta", "rm", "-s", id, "group"]
+}
+
+// Whether a group's `+` can create a space: local groups can create one (with
+// their new_command or a local space), online provider groups can only run
+// their registered new_command, and an offline group is unavailable.
+export function canCreateInGroup(group) {
+  if (!group || group.online === false) return false
+  const id = groupKey(group)
+  const command = toArray(group.newCommand).map(String).filter(Boolean)
+  if (groupProvider(id)) return command.length > 0
+  return true
+}
+
+// How `+` on a group header or empty row creates a space in `group` (its id
+// in `id` or `group`, its provider's `newCommand`): a provider's registered
+// command when present, else `space new` for This computer, or an argv-only
+// `space new --silent --json` followed by placement in a local/custom group.
+// Null when the action is unavailable, including a provider group with no
+// registered command, which never falls back to creating a local space.
+export function groupCreatePlan(group) {
+  if (!group || group.online === false) return null
+  const id = groupKey(group)
+  const command = toArray(group.newCommand).map(String).filter(Boolean)
+  if (command.length > 0) return { kind: "command", argv: command, group: id }
+  if (groupProvider(id)) return null
+  if (id === "") return { kind: "command", argv: ["space", "new"], group: "" }
+  return { kind: "compose", argv: ["space", "new", "--silent", "--json"], group: id }
+}
+
+// The id printed by `space new --json`, or "" when it didn't print one.
+export function createdSpaceId(stdout) {
+  try {
+    const data = JSON.parse(String(stdout || ""))
+    return data && typeof data.id === "string" && data.id ? data.id : ""
+  } catch (e) {
+    return ""
+  }
 }
 
 function parseGroups(list) {
@@ -402,6 +937,11 @@ export function rowActions(row, custom) {
   if (row.icon) {
     actions.push({ id: "clear-icon", icon: "\u{f00e2}", label: "Remove icon", enabled: true, hint: "", separatorBefore: false })
   }
+  // Only local spaces move among local groups; provider-owned spaces stay
+  // with their host group (they can still reorder within it).
+  if (isLocalSpace(row)) {
+    actions.push({ id: "move-group", icon: "\u{f0054}", label: "Move to group…", enabled: true, hint: "", separatorBefore: false })
+  }
   const extra = toArray(custom)
   for (let i = 0; i < extra.length; i++) {
     const item = extra[i]
@@ -442,6 +982,27 @@ export function groupActions(group) {
     separatorBefore: false,
     command: a.command,
   }))
+}
+
+// The whole right-click menu of a group header: Rename group… for every
+// local group except This computer (using `groupId` when the group has no
+// provider report), followed by any provider actions it reports. Provider
+// groups keep only their provider actions and can't be renamed.
+export function groupMenuActions(group, groupId) {
+  const id = group && typeof group.id === "string" ? group.id : String(groupId == null ? "" : groupId).trim()
+  const out = []
+  if (canRenameGroup(id)) {
+    out.push({
+      id: "rename-group",
+      icon: "\u{f0cb6}",
+      label: "Rename group…",
+      enabled: true,
+      hint: "",
+      separatorBefore: false,
+    })
+  }
+  for (const action of groupActions(group)) out.push(action)
+  return out
 }
 
 // A tab's right-click menu on the bar, of its monitor (`model`): name it, as
@@ -1617,9 +2178,6 @@ export function screenAtPoint(screens, gx, gy) {
 // only adds headers where the group changes and never reorders the spaces.
 // Folding a group only hides its spaces here: keys still go to them.
 
-const LOCAL_GROUP_ICON = "\u{f0379}" // nf-md-monitor
-const REMOTE_GROUP_ICON = "\u{f048b}" // nf-md-server_outline
-
 // The group id a space belongs to (`meta.group`), or "" for local spaces.
 // `home` always stays on this computer.
 export function spaceGroup(row) {
@@ -1636,22 +2194,27 @@ export function hasGroups(rows, groups) {
 
 // The header for group `id`: this computer's, a reported group's, or a
 // plain one for a group no provider reports now (its provider stopped,
-// say), so its spaces don't look like this computer's.
-function groupSection(id, reported) {
+// say), so its spaces don't look like this computer's. Local labels use
+// persistent display names when present.
+function groupSection(id, reported, groupNames) {
   if (id === "") {
     return { id: "", label: "This computer", icon: LOCAL_GROUP_ICON, online: null, status: "", newCommand: ["space", "new"], local: true, at: -1 }
   }
+  const local = isLocalGroup(id)
+  const icon = local ? LOCAL_GROUP_ICON : REMOTE_GROUP_ICON
   const at = reported.findIndex((g) => g.id === id)
-  if (at < 0) return { id, label: groupName(id), icon: REMOTE_GROUP_ICON, online: null, status: "", newCommand: [], local: false, at: Infinity }
+  if (at < 0) {
+    return { id, label: groupLabel(id, reported, groupNames), icon, online: null, status: "", newCommand: [], local, at: Infinity }
+  }
   const g = reported[at]
   return {
     id,
-    label: g.label || groupName(id),
-    icon: g.icon || REMOTE_GROUP_ICON,
+    label: groupLabel(id, reported, groupNames),
+    icon: g.icon || icon,
     online: g.online,
     status: g.status || "",
     newCommand: Array.isArray(g.newCommand) ? g.newCommand : [],
-    local: false,
+    local,
     at,
   }
 }
@@ -1663,7 +2226,7 @@ function groupSection(id, reported) {
 //   `{ kind: "space" }` rows, and `{ kind: "empty" }` rows for open groups
 //   with no spaces yet that have a `newCommand`. A folded group shows none
 //   of its spaces, not even the one you're in.
-export function sidebarItems(rows, groups, collapsedIds, filterText) {
+export function sidebarItems(rows, groups, collapsedIds, filterText, groupNames) {
   const list = Array.isArray(rows) ? rows : []
   const query = String(filterText || "").trim()
   if (query) {
@@ -1694,7 +2257,7 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
     const id = spaceGroup(row)
     const last = runs[runs.length - 1]
     if (last && last.section.id === id) last.rows.push(row)
-    else runs.push({ section: groupSection(id, reported), rows: [row] })
+    else runs.push({ section: groupSection(id, reported, groupNames), rows: [row] })
   }
   // A reported group with no spaces yet, for its `+`: after the groups
   // reported before it, as Spaces would list its first space.
@@ -1702,7 +2265,7 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
   reported.forEach((g) => {
     if (present.has(g.id)) return
     present.add(g.id)
-    const section = groupSection(g.id, reported)
+    const section = groupSection(g.id, reported, groupNames)
     let at = 0
     runs.forEach((run, i) => { if (run.section.at < section.at) at = i + 1 })
     runs.splice(at, 0, { section, rows: [] })
@@ -1736,8 +2299,11 @@ export function sidebarItems(rows, groups, collapsedIds, filterText) {
       out.push({
         kind: "empty",
         key: "empty:" + (section.id || "local"),
+        id: section.id,
         group: section.id,
         label: section.local ? "New space" : "New space there",
+        online: section.online,
+        local: section.local,
         newCommand: section.newCommand,
       })
     }
@@ -1839,6 +2405,61 @@ export function snapDrop(items, from, to) {
 export function dropIndexInBounds(from, dy, pitch, min, max) {
   const to = from + Math.round(dy / Math.max(1, pitch))
   return Math.max(min, Math.min(max, to))
+}
+
+// Where a dragged space item would drop, given the item under the pointer:
+//   { action: "reorder", from, to, over, group } within its group (preserving
+//     nesting), or
+//   { action: "group", from, to: -1, over, group } to another local group
+//     when over a group header, empty row or a member row of that group, or
+//   { action: "none", from, to: -1, over, group: "" }.
+// A header/row of the dragged space's own group is not a group change; same
+// group reorder stays on member rows. Local spaces only move among local
+// groups, and provider-owned spaces only reorder within their own host group:
+// never across the local/remote boundary or between hosts. `home` still can't
+// drag or be passed.
+export function groupDropTarget(items, from, overIndex) {
+  const list = Array.isArray(items) ? items : []
+  const over = overIndex >= 0 ? list[overIndex] : null
+  const none = { action: "none", from, to: -1, over: -1, group: "" }
+  const source = list[from]
+  if (!source || source.kind !== "space" || !source.row || source.row.id === "home") return none
+  if (!over) return none
+  const sourceGroup = String(source.group || "")
+  const sourceHost = spaceHost(source.row)
+  const hostOfGroup = (target) => {
+    if (groupProvider(target)) return target
+    for (const item of list) {
+      if (!item || item.kind !== "space" || !item.row) continue
+      if (String(item.group || "") !== target) continue
+      const host = spaceHost(item.row)
+      if (host) return host
+    }
+    return ""
+  }
+  if (over.kind === "group" || over.kind === "empty") {
+    const target = String(over.kind === "group" ? over.id || "" : over.group || "")
+    if (target === sourceGroup) return none
+    if (sourceHost !== "" || hostOfGroup(target) !== "" || !isLocalGroup(target)) return none
+    return { action: "group", from, to: -1, over: overIndex, group: target }
+  }
+  if (over.kind !== "space" || !over.row) return none
+  const targetGroup = String(over.group || "")
+  const targetHost = spaceHost(over.row)
+  if (targetGroup !== sourceGroup) {
+    if (sourceHost !== "" || targetHost !== "" || !isLocalGroup(targetGroup)) return none
+    return { action: "group", from, to: -1, over: overIndex, group: targetGroup }
+  }
+  if (sourceHost !== targetHost) return none
+  if (over.row.id === source.row.id) return none
+  if (source.parent) {
+    if ((over.parent || "") !== source.parent) return none
+    return { action: "reorder", from, to: overIndex, over: overIndex, group: sourceGroup }
+  }
+  if (over.row.id === "home") return none
+  const to = snapDrop(list, from, overIndex)
+  if (to === from || !list[to] || list[to].kind !== "space") return none
+  return { action: "reorder", from, to, over: overIndex, group: sourceGroup }
 }
 
 // Parses a newline-separated collapsed-groups state file.
