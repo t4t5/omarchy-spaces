@@ -6,7 +6,7 @@ const VERSION = 2
 
 // Before there is any.
 export const EMPTY = { space: "", focused: "", monitors: [], spaces: [], groups: [], providers: [], menu: { space: [], tab: [] } }
-const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tabs: [] }
+const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, ignored: false, tabs: [] }
 
 // A line of `space watch`, or throws with a readable message:
 //   space:    `space`'s version (`Cargo.toml`), "" if omitted
@@ -42,6 +42,7 @@ export function parseState(text) {
         tab: typeof monitor.tab === "string" ? monitor.tab : "",
         refresh: number(monitor.refresh),
         tiled: monitor.tiled === true,
+        ignored: monitor.ignored === true,
         tabs: (Array.isArray(monitor.tabs) ? monitor.tabs : [])
           .filter((tab) => tab && typeof tab.id === "string" && tab.id !== "")
           .map((tab) => ({
@@ -281,6 +282,16 @@ function apps(value) {
 // A monitor by its name, one without tabs when there's none.
 export function monitorNamed(state, name) {
   return state.monitors.find((monitor) => monitor.name === name) || NO_MONITOR
+}
+
+// Whether a monitor opted out of Spaces (`[monitors] ignore`).
+export function monitorIgnored(state, name) {
+  return monitorNamed(state, name).ignored === true
+}
+
+// The space shown on a monitor, by its id, or "" when unknown.
+export function screenActiveSpace(state, name) {
+  return monitorNamed(state, name).space
 }
 
 // The monitor you are on.

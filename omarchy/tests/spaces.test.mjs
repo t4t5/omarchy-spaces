@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorIgnored, monitorNamed, screenActiveSpace, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -1090,4 +1090,23 @@ test("moves, removes and inserts rows to match a new order", () => {
   assert.deepEqual(model.ops, { insert: 1, remove: 1, move: 1, set: 0 })
   synced([], model)
   assert.equal(model.count, 0)
+})
+
+test("parses ignored monitors and per-monitor active spaces", () => {
+  const state = parseState(JSON.stringify({
+    version: 2,
+    space: "0.5.0",
+    focused: "DP-1",
+    monitors: [
+      { name: "DP-1", space: "s1", tab: "s1:1", refresh: 60, tiled: true, tabs: [] },
+      { name: "eDP-1", space: "s2", tab: "s2:11", refresh: 60, tiled: false, ignored: true, tabs: [] },
+    ],
+    spaces: [],
+  }))
+  assert.equal(monitorIgnored(state, "DP-1"), false)
+  assert.equal(monitorIgnored(state, "eDP-1"), true)
+  assert.equal(monitorIgnored(state, "HDMI-1"), false)
+  assert.equal(screenActiveSpace(state, "DP-1"), "s1")
+  assert.equal(screenActiveSpace(state, "eDP-1"), "s2")
+  assert.equal(screenActiveSpace(state, "HDMI-1"), "")
 })

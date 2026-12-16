@@ -177,10 +177,17 @@ Item {
   // Every other screen parts at `railEdge`.
   readonly property real edge: uncovered + gapLeft
 
+  // Whether `screen` opted out of Spaces (`[monitors] ignore`).
+  function ignoredOn(screen) {
+    return !!screen && Spaces.monitorIgnored(root.now, screen.name)
+  }
+
   // Expands it on `screen`, or the focused one.
   function show(screen) {
     if (root.opened) return
-    root.screen = screen || (root.controller ? root.controller.focusedScreen() : null)
+    var target = screen || (root.controller ? root.controller.focusedScreen() : null)
+    if (root.ignoredOn(target)) return
+    root.screen = target
     root.leading = root.windowsToMove()
     root.opened = true
     root.picked = ""
@@ -339,7 +346,8 @@ Item {
 
   // `noWarp` leaves the pointer where it is, rather than have it jump to the
   // window you land on, so clicking from space to space keeps it on the sidebar.
-  function activate(index, noWarp) {
+  // `monitorName`, when set, switches that monitor instead of the focused one.
+  function activate(index, noWarp, monitorName) {
     if (root.searching && root.shownRows.length === 0 && !(root.watch && root.watch.ready)) {
       root.pending = true
       return
@@ -348,17 +356,24 @@ Item {
     var row = root.shownRows[index]
     if (root.controller) root.controller.closeMenu()
     root.endSearch()
+    var args = ["space", "go"]
+    if (noWarp) args.push("--no-warp")
+    if (monitorName) {
+      args.push("--monitor")
+      args.push(monitorName)
+    }
+    args.push(row.id)
     // It says why in a notification if it can't.
-    Quickshell.execDetached(noWarp ? ["space", "go", "--no-warp", row.id] : ["space", "go", row.id])
+    Quickshell.execDetached(args)
   }
 
   function click(index) {
     root.activate(index, true)
   }
 
-  function clickById(id) {
+  function clickById(id, monitorName) {
     var index = root.shownRows.findIndex(function(r) { return r.id === id })
-    if (index >= 0) root.activate(index, true)
+    if (index >= 0) root.activate(index, true, monitorName)
   }
 
   // Moves the space at `from` in the list to `to`, where a drag dropped it,
@@ -475,14 +490,15 @@ Item {
     PanelWindow {
       id: room
       required property var modelData
-      readonly property bool expanded: root.opened && !!root.screen && root.screen.name === modelData.name
+      readonly property bool ignored: root.ignoredOn(modelData)
+      readonly property bool expanded: !ignored && root.opened && !!root.screen && root.screen.name === modelData.name
       property bool remapping: false
-      visible: !remapping
+      visible: !remapping && !ignored
       screen: modelData
       anchors { left: true; top: true; bottom: true }
       implicitWidth: 1
       exclusionMode: ExclusionMode.Normal
-      exclusiveZone: expanded ? root.panelWidth : root.railRoom
+      exclusiveZone: ignored ? 0 : (expanded ? root.panelWidth : root.railRoom)
       mask: Region {}
       color: "transparent"
       WlrLayershell.namespace: "omarchy-spaces-sidebar-room"

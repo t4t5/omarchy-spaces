@@ -39,6 +39,7 @@ use crate::config::Config;
 use crate::desktop;
 use crate::hypr::Hypr;
 use crate::live;
+use crate::monitors;
 use crate::paths;
 use crate::restore;
 use crate::session;
@@ -116,6 +117,11 @@ pub fn watch(sounds: bool) -> Result<()> {
     // `None` until the config can be read.
     let mut config = read_config();
     let mut config_seen = stamp(&paths::config_file());
+    if let Some(cfg) = &config
+        && let Err(e) = monitors::sync_state(&state_dir, &cfg.monitors)
+    {
+        eprintln!("space: warning: {e:#}");
+    }
     let mut focused = hypr.active_window_address()?;
     let mut read_all = true;
     let mut restore_wait = RestoreWait::new(&state_dir, Instant::now());
@@ -200,6 +206,11 @@ pub fn watch(sounds: bool) -> Result<()> {
         if configured != config_seen {
             // Halfway through a change, or mistaken, what it last said stands.
             config = read_config().or(config);
+            if let Some(cfg) = &config
+                && let Err(e) = monitors::sync_state(&state_dir, &cfg.monitors)
+            {
+                eprintln!("space: warning: {e:#}");
+            }
             config_seen = configured;
         }
 
@@ -319,7 +330,7 @@ pub fn watch(sounds: bool) -> Result<()> {
             &status_changed,
             &groups,
             &space_session::list_live_providers(&providers_dir, true),
-            config.as_ref().map(|c| &c.menu),
+            config.as_ref(),
         ))?;
         if json != printed {
             // Nobody reading any more: done.

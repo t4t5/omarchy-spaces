@@ -32,6 +32,10 @@ enabled = false   # play a sound when an agent starts waiting for you, or finish
 # [[menu.tab]]
 # label = "Open terminal here"
 # command = "space terminal -s \"$SPACE_ID\""
+
+[monitors]
+independent = false   # give each monitor a space of its own instead of switching them together
+ignore = []           # monitors left out of Spaces, by connector name (e.g. ["eDP-1"])
 ```
 
 Changes count at once. A setting Spaces doesn't know gets a warning, and the others still count.

@@ -37,3 +37,8 @@ All monitors show the same space, and each has tabs of its own in it.
 - `home`'s tabs are named on each monitor separately.
 
 **Unplugging a monitor.** Its tabs join those of the one that's left until it's back. Each takes the lowest number free there, for the keys too: with tabs 1 to 3 already there, the other monitor's first is tab 4. Drag one among the other monitor's own tabs, or one of those past it, and it stays there for good.
+
+**Independent or ignored monitors.** By default every monitor shows the same space. To change that in [the config](configuration.md):
+
+- `[monitors] independent = true` gives each monitor a space of its own: switching spaces only changes the monitor you're on (or the one whose sidebar you clicked), and a monitor that hasn't been given a space stays on `home`.
+- `[monitors] ignore = ["eDP-1"]` leaves those monitors out of Spaces: they show neither the sidebar rail nor the tabs widget, stay on their own Hyprland workspaces when other monitors switch spaces, and keep Omarchy's workspace keys. When every connected monitor is listed (such as an undocked laptop), Spaces stays active on it.

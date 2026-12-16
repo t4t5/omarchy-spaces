@@ -7521,3 +7521,45 @@ fn meta_parent_nests_children_below_their_parent_and_reorders_cleanly() {
         ]
     );
 }
+
+#[test]
+fn monitor_ignore_and_per_monitor_go() {
+    let env = Env::new();
+    env.write_config("[monitors]\nignore = [\"DP-1\"]\n");
+    env.ok(&["new"]);
+    {
+        let mut hypr = env.hypr.lock().unwrap();
+        hypr.elsewhere = Some("11".into());
+        hypr.workspaces.push((11, "11".into()));
+    }
+
+    // Switching on eDP-1 works and syncs the state file for Lua.
+    env.ok(&["go", "home"]);
+    assert_eq!(env.hypr.lock().unwrap().active, "1");
+    assert_eq!(
+        fs::read_to_string(env.state().join("monitors")).unwrap(),
+        "ignore=DP-1\n"
+    );
+
+    // Asking to switch the ignored monitor is a no-op.
+    env.ok(&["go", "--monitor", "DP-1", "s1"]);
+    assert_eq!(env.hypr.lock().unwrap().active, "1");
+
+    // When the ignored monitor is focused, `space go` leaves it alone, while
+    // `space go --monitor eDP-1` still switches eDP-1.
+    env.hypr.lock().unwrap().go("11".into());
+    env.ok(&["go", "s1"]);
+    assert_eq!(env.hypr.lock().unwrap().active, "11");
+    env.ok(&["go", "--monitor", "eDP-1", "s1"]);
+    assert_eq!(env.hypr.lock().unwrap().active, "s1:1");
+
+    // Unknown monitor errors clearly.
+    let err = env.fails(&["go", "--monitor", "HDMI-9", "home"]);
+    assert!(err.contains("no monitor 'HDMI-9'"), "got: {err}");
+
+    // When every connected monitor is ignored (lone display), Spaces stays active.
+    env.hypr.lock().unwrap().elsewhere = None;
+    env.write_config("[monitors]\nignore = [\"eDP-1\"]\n");
+    env.ok(&["go", "home"]);
+    assert_eq!(env.hypr.lock().unwrap().active, "1");
+}

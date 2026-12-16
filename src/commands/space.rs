@@ -19,7 +19,7 @@ use crate::folder::Folder;
 use crate::hypr::{self, Hypr};
 use crate::list;
 use crate::live::{self, Row};
-use crate::monitors::{Blocks, Strip};
+use crate::monitors::{self, Blocks, Strip};
 use crate::name::{self, HOME, Location};
 use crate::paths;
 use crate::reserve;
@@ -74,11 +74,11 @@ pub fn new(opts: NewOptions) -> Result<()> {
     // `[new_space]`: a command in place of the terminal. Nothing opens a
     // window until it does, so you go there first, to a space that is empty
     // until then.
-    let on_new = opens_with(
-        Config::load_or_default().new_space.command,
-        &opts.command,
-        opts.silent,
-    );
+    let config = Config::load_or_default();
+    if let Err(e) = monitors::sync_state(&paths::state_dir(), &config.monitors) {
+        eprintln!("space: warning: {e:#}");
+    }
+    let on_new = opens_with(config.new_space.command, &opts.command, opts.silent);
     let window = if on_new.is_some() {
         let active = hypr.active_workspace()?;
         let here = name::locate(active.id, &active.name);
@@ -221,8 +221,9 @@ pub fn current(json: bool) -> Result<()> {
 }
 
 /// `space go <space>`: the space's last-focused workspace, or its first,
-/// leaving the pointer where it is when `no_warp`.
-pub fn go(target: String, no_warp: bool) -> Result<()> {
+/// leaving the pointer where it is when `no_warp`. With `monitor`, switches
+/// that monitor rather than the focused one.
+pub fn go(target: String, no_warp: bool, monitor: Option<String>) -> Result<()> {
     let hypr = Hypr::from_env()?;
     // By its id, as the sidebar gives it, there's no need to know what the
     // spaces are called, which takes reading their terminals.
@@ -232,17 +233,17 @@ pub fn go(target: String, no_warp: bool) -> Result<()> {
         let (rows, _) = live::load_rows(Some(&hypr))?;
         live::resolve(&rows, &target)?
     };
-    switch_with(&hypr, &id, no_warp)
+    switch_on(&hypr, &id, no_warp, monitor.as_deref())
 }
 
 /// `space go --nth N`: the space N places down the sidebar, `home` being 0,
 /// where you left it. Past the last one, nothing happens, so a key for each
 /// place does nothing until there's a space there.
-pub fn go_nth(n: usize, no_warp: bool) -> Result<()> {
+pub fn go_nth(n: usize, no_warp: bool, monitor: Option<String>) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let rows = live::load_spaces(&hypr)?;
     match rows.get(n) {
-        Some(row) => switch_with(&hypr, &row.id, no_warp),
+        Some(row) => switch_on(&hypr, &row.id, no_warp, monitor.as_deref()),
         None => Ok(()),
     }
 }
@@ -276,11 +277,39 @@ pub(super) fn neighbour(rows: &[Row], forward: bool) -> Option<String> {
 /// workspace. Remembered first, so that whoever is told of the switch
 /// (`watch.rs`) already finds what you left.
 pub(super) fn switch(hypr: &Hypr, target: &str) -> Result<()> {
-    switch_with(hypr, target, false)
+    switch_on(hypr, target, false, None)
 }
 
-fn switch_with(hypr: &Hypr, target: &str, no_warp: bool) -> Result<()> {
-    let active = hypr.active_workspace()?;
+fn switch_on(hypr: &Hypr, target: &str, no_warp: bool, monitor: Option<&str>) -> Result<()> {
+    let config = Config::load_or_default();
+    if let Err(e) = monitors::sync_state(&paths::state_dir(), &config.monitors) {
+        eprintln!("space: warning: {e:#}");
+    }
+
+    let mut active = hypr.active_workspace()?;
+    if monitor.is_some() || !config.monitors.ignore.is_empty() {
+        let all_monitors = hypr.monitors()?;
+        let connected: Vec<&str> = all_monitors.iter().map(|m| m.name.as_str()).collect();
+        let target_monitor = monitor.unwrap_or(&active.monitor);
+        if config.monitors.is_ignored(target_monitor, &connected) {
+            return Ok(());
+        }
+        if let Some(mon) = monitor
+            && active.monitor != mon
+        {
+            if !connected.contains(&mon) {
+                bail!("no monitor '{mon}'");
+            }
+            let expr = hypr::focus_monitor(mon);
+            if no_warp {
+                hypr.dispatch_no_warp(&expr)?;
+            } else {
+                hypr.dispatch(&expr)?;
+            }
+            active = hypr.active_workspace()?;
+        }
+    }
+
     let here = name::locate(active.id, &active.name);
     if here.space() == target {
         return Ok(());

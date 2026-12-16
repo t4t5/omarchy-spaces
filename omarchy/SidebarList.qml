@@ -45,6 +45,7 @@ Item {
   property real shownWidth: width
   // The screen it is drawn on.
   property var screen: null
+  readonly property string screenSpace: root.sidebar && root.screen ? Spaces.screenActiveSpace(root.sidebar.now, root.screen.name) : ""
   readonly property bool grouped: !!root.sidebar && root.sidebar.grouped && root.sidebar.filterText === ""
   readonly property bool showNewSpace: !(root.settings && root.settings.newSpace === false) && !root.grouped
 
@@ -422,6 +423,7 @@ Item {
             : root.textX
           readonly property int groupTopGap: isGroup && !modelData.first ? Style.spacing.xs : 0
 
+          readonly property bool rowActive: isSpace && !!row && (root.screenSpace ? row.id === root.screenSpace : row.active)
           readonly property bool selected: isSpace && !!row && row.id === root.sidebar.selectedSpaceId
           // Its name is being typed.
           readonly property bool renaming: isSpace && !!row && !!root.controller && root.controller.renaming !== "" && root.controller.renaming === row.id
@@ -436,7 +438,7 @@ Item {
           readonly property bool dropTarget: isSpace && !!row && !!root.windowDrag && !!root.screen
             && root.windowDrag.hoverScreen === root.screen.name
             && root.windowDrag.hoverSpace !== ""
-            && root.windowDrag.hoverSpace === row.id && !row.active
+            && root.windowDrag.hoverSpace === row.id && !entryItem.rowActive
           readonly property color hue: !isSpace || home ? root.foreground
             : (Spaces.badgeColor(row.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
           readonly property bool dragged: isSpace && root.dragFrom === index
@@ -688,7 +690,7 @@ Item {
             // The cursor shows while searching; otherwise only under the
             // pointer, or while the row is being renamed or has its menu open.
             Highlight {
-              held: !!entryItem.row && entryItem.row.active
+              held: entryItem.rowActive
               lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged || entryItem.dropTarget
                 || (!(root.controller && root.controller.menuRow) && !(root.controller && root.controller.iconRow) && entryItem.selected && (root.sidebar.searching || rowMouse.containsMouse))
               border.width: entryItem.renaming || entryItem.dropTarget ? 1 : 0
@@ -709,7 +711,7 @@ Item {
               color: Qt.rgba(entryItem.hue.r, entryItem.hue.g, entryItem.hue.b,
                 (entryItem.home || entryItem.imageIcon ? 0.1 : 0.16)
                 * (entryItem.bareNestedIcon ? (1 - root.expansion) : 1))
-              opacity: !!entryItem.row && entryItem.row.active ? 1 : 1 - 0.45 * (1 - root.expansion)
+              opacity: entryItem.rowActive ? 1 : 1 - 0.45 * (1 - root.expansion)
 
               // The space you're in, on the rail: bordered in the theme's
               // foreground, fading as the sidebar expands. Drawn over the badge
@@ -717,7 +719,7 @@ Item {
               // a ring short as it faded.
               Rectangle {
                 anchors.fill: parent
-                visible: !!entryItem.row && entryItem.row.active && root.expansion < 1
+                visible: entryItem.rowActive && root.expansion < 1
                 radius: parent.radius
                 color: "transparent"
                 border.width: 1
@@ -747,7 +749,7 @@ Item {
                 text: entryItem.home ? "\u{f06a1}" : (!entryItem.imageIcon && entryItem.icon) || Spaces.monogram(entryItem.row ? entryItem.row.label : "")
                 color: entryItem.bareNestedIcon && root.expansion > 0.5 ? root.foreground : entryItem.hue
                 opacity: entryItem.home ? 0.8
-                  : (entryItem.bareNestedIcon && root.expansion > 0.5 ? (!!entryItem.row && entryItem.row.active ? 0.85 : 0.55) : 1)
+                  : (entryItem.bareNestedIcon && root.expansion > 0.5 ? (entryItem.rowActive ? 0.85 : 0.55) : 1)
                 font.family: root.fontFamily
                 font.pixelSize: entryItem.home ? Style.font.icon
                   : letters ? Math.round(root.badgeSize * 0.42)
@@ -785,7 +787,7 @@ Item {
                 color: entryItem.selected && root.sidebar.searching ? root.accent : root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
-                font.bold: !!entryItem.row && entryItem.row.active
+                font.bold: entryItem.rowActive
                 elide: entryItem.renaming ? Text.ElideLeft : Text.ElideRight
 
                 // The keyboard reaches the rename through the controller's
@@ -937,7 +939,7 @@ Item {
               onClicked: function(mouse) {
                 if (!entryItem.row || entryItem.renaming || rowMouse.wasDrag) return
                 if (mouse.button !== Qt.RightButton) {
-                  root.sidebar.clickById(entryItem.row.id)
+                  root.sidebar.clickById(entryItem.row.id, root.screen ? root.screen.name : "")
                 } else if (root.controller && Spaces.rowActions(entryItem.row).length > 0) {
                   // The base covers the screen, so its coordinates are the
                   // screen's, which the menu's surface shares.

@@ -31,8 +31,64 @@ pub struct Config {
     pub new_tab: OnNew,
     /// Custom entries for the space and tab right-click menus (`[[menu.space]]`, `[[menu.tab]]`).
     pub menu: Menu,
+    /// How Spaces handles multiple monitors (`[monitors]`).
+    pub monitors: Monitors,
     #[serde(flatten)]
     unknown: Unknown,
+}
+
+/// `[monitors]`: how Spaces handles multiple monitors.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Monitors {
+    /// Each monitor keeps a space of its own: switching spaces only changes
+    /// the monitor you are on instead of taking every monitor along.
+    pub independent: bool,
+    /// Monitors left out of Spaces, by connector name (e.g. `["eDP-1"]`):
+    /// they show neither the sidebar rail nor the tabs widget, and stay on
+    /// their own Hyprland workspaces when other monitors switch spaces.
+    /// When every connected monitor is listed (such as an undocked laptop),
+    /// Spaces stays active so you are never locked out.
+    pub ignore: Vec<String>,
+    #[serde(flatten)]
+    unknown: Unknown,
+}
+
+impl Monitors {
+    /// Trims monitor names, drops empty entries with a warning, and removes
+    /// duplicates while preserving order.
+    fn clean(&mut self, path: &Path) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let mut kept = Vec::with_capacity(self.ignore.len());
+        for (i, raw) in self.ignore.drain(..).enumerate() {
+            let name = raw.trim().to_string();
+            if name.is_empty() {
+                warnings.push(format!(
+                    "monitors.ignore entry {} is empty, in {}",
+                    i + 1,
+                    paths::tilde(path)
+                ));
+                continue;
+            }
+            if !kept.contains(&name) {
+                kept.push(name);
+            }
+        }
+        self.ignore = kept;
+        warnings
+    }
+
+    /// Whether `monitor` is effectively ignored given the `connected` monitors.
+    /// Returns `false` when every connected monitor is in `ignore` so a lone
+    /// display (e.g. an undocked laptop) keeps Spaces active.
+    pub fn is_ignored(&self, monitor: &str, connected: &[&str]) -> bool {
+        if self.ignore.is_empty() || !self.ignore.iter().any(|m| m == monitor) {
+            return false;
+        }
+        connected
+            .iter()
+            .any(|name| !self.ignore.iter().any(|ignored| ignored == name))
+    }
 }
 
 /// `[menu]`: custom entries shown in the space and tab right-click menus.
@@ -244,6 +300,9 @@ impl Config {
                 for warning in config.menu.clean(path) {
                     eprintln!("space: warning: {warning}");
                 }
+                for warning in config.monitors.clean(path) {
+                    eprintln!("space: warning: {warning}");
+                }
                 Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
@@ -261,6 +320,7 @@ impl Config {
             ("new_space.", &self.new_space.unknown),
             ("new_tab.", &self.new_tab.unknown),
             ("menu.", &self.menu.unknown),
+            ("monitors.", &self.monitors.unknown),
         ]
         .into_iter()
         .flat_map(|(table, unknown)| unknown.keys().map(move |key| format!("{table}{key}")))
@@ -453,5 +513,28 @@ mod tests {
         assert_eq!(extra.unknown(), ["menu.foo", "menu.space[0].bar"]);
 
         assert!(read("[[menu.space]]\nlabel = 42\ncommand = \"true\"\n").is_err());
+    }
+
+    #[test]
+    fn reads_monitor_settings() {
+        let defaults = read("").unwrap();
+        assert!(!defaults.monitors.independent);
+        assert!(defaults.monitors.ignore.is_empty());
+
+        let config = read("[monitors]\nindependent = true\nignore = [\" eDP-1 \", \"\", \"eDP-1\", \"HDMI-A-1\"]\n")
+            .unwrap();
+        assert!(config.monitors.independent);
+        assert_eq!(config.monitors.ignore, ["eDP-1", "HDMI-A-1"]);
+
+        assert!(config.monitors.is_ignored("eDP-1", &["DP-1", "eDP-1"]));
+        assert!(!config.monitors.is_ignored("DP-1", &["DP-1", "eDP-1"]));
+        // When every connected monitor is ignored (e.g. an undocked laptop),
+        // Spaces stays active so you are never locked out.
+        assert!(!config.monitors.is_ignored("eDP-1", &["eDP-1"]));
+        assert!(!config.monitors.is_ignored("eDP-1", &["eDP-1", "HDMI-A-1"]));
+
+        let extra: Config = toml::from_str("[monitors]\nfoo = true\n").unwrap();
+        assert_eq!(extra.unknown(), ["monitors.foo"]);
+        assert!(read("[monitors]\nindependent = \"yes\"\n").is_err());
     }
 }

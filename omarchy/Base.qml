@@ -51,9 +51,11 @@ Scope {
       anchors { top: true; bottom: true; left: true; right: true }
       exclusionMode: ExclusionMode.Ignore
       color: "transparent"
+      visible: !base.ignored
       mask: Region { item: sidebarPart.visible ? sidebarPart : null }
 
-      readonly property bool expanding: !!root.sidebar && !!root.sidebar.screen
+      readonly property bool ignored: !!root.sidebar && root.sidebar.ignoredOn(base.modelData)
+      readonly property bool expanding: !base.ignored && !!root.sidebar && !!root.sidebar.screen
         && root.sidebar.screen.name === base.modelData.name
       WlrLayershell.namespace: "omarchy-spaces-base"
       WlrLayershell.layer: WlrLayer.Bottom
@@ -61,10 +63,10 @@ Scope {
 
       Rectangle {
         id: sidebarPart
-        visible: !!root.sidebar
+        visible: !!root.sidebar && !base.ignored
         x: base.barOn("left")
         y: base.barOn("top")
-        width: !root.sidebar ? 0 : base.expanding ? root.sidebar.revealed : root.sidebar.railRoom
+        width: !root.sidebar || base.ignored ? 0 : base.expanding ? root.sidebar.revealed : root.sidebar.railRoom
         height: base.height - y - base.barOn("bottom")
         color: surface.background
         clip: true

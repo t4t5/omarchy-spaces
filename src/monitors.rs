@@ -5,12 +5,44 @@
 //! connector empty while it's unplugged. A space's tabs follow the same.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
+use anyhow::{Context, Result};
+
+use crate::config;
 use crate::hypr::Workspace;
 use crate::name::{self, HOME};
 use crate::paths;
 use crate::state;
+
+/// Writes `~/.local/state/omarchy-spaces/monitors` for `hypr/omarchy-spaces.lua`,
+/// which has no TOML parser. Removes the file when `[monitors]` is at its
+/// defaults (`independent = false` and `ignore = []`).
+pub fn sync_state(state_dir: &Path, config: &config::Monitors) -> Result<()> {
+    let path = state_dir.join("monitors");
+    if !config.independent && config.ignore.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("can't remove {}", path.display())),
+        };
+    }
+    let mut out = String::new();
+    if config.independent {
+        out.push_str("independent=true\n");
+    }
+    for name in &config.ignore {
+        out.push_str("ignore=");
+        out.push_str(name);
+        out.push('\n');
+    }
+    if state::read_optional(&path)? != out {
+        state::write_atomic(&path, &out)?;
+    }
+    Ok(())
+}
 
 /// The blocks of the monitors plugged in now, by connector.
 #[derive(Debug, Default)]
@@ -276,5 +308,29 @@ mod tests {
         let blocks = Blocks::read(Path::new("/nonexistent"));
         assert_eq!(blocks.of(&workspace("s1:12", "DP-7")), 1);
         assert_eq!(blocks.of(&workspace("chat", "DP-7")), 0);
+    }
+
+    #[test]
+    fn syncs_monitor_state_file_for_lua() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("monitors");
+
+        // Defaults leave no file behind.
+        sync_state(dir.path(), &config::Monitors::default()).unwrap();
+        assert!(!path.exists());
+
+        // Non-default settings write key=value lines.
+        let mut cfg = config::Monitors::default();
+        cfg.independent = true;
+        cfg.ignore = vec!["eDP-1".into(), "HDMI-1".into()];
+        sync_state(dir.path(), &cfg).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "independent=true\nignore=eDP-1\nignore=HDMI-1\n"
+        );
+
+        // Returning to defaults removes the file.
+        sync_state(dir.path(), &config::Monitors::default()).unwrap();
+        assert!(!path.exists());
     }
 }

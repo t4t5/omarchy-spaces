@@ -293,6 +293,141 @@ equal(#execs, 2)
 equal(type(spaces.internal.sync), "function")
 equal(type(spaces.internal.show), "function")
 
+-- Multi-monitor `[monitors]` behavior: independent spaces and ignored screens.
+do
+  local tmp = os.tmpname()
+  os.remove(tmp)
+  assert(os.execute("mkdir -p " .. o.shell_quote(tmp .. "/omarchy-spaces")))
+  local monitors_file = tmp .. "/omarchy-spaces/monitors"
+  local function write_monitors(text)
+    if text == nil then
+      os.remove(monitors_file)
+      return
+    end
+    local f = assert(io.open(monitors_file, "w"))
+    f:write(text)
+    f:close()
+  end
+
+  local handlers = {}
+  local edp = { name = "eDP-1", id = 0, active_workspace = { name = "1" } }
+  local dp = { name = "DP-1", id = 1, active_workspace = { name = "11" } }
+  local all_monitors = { edp, dp }
+  local cur_mon = edp
+  local all_ws = {}
+  local log = {}
+  local omarchy_calls = {}
+  local saved_hl, saved_o, saved_paths = hl, o, package.loaded["default.hypr.paths"]
+
+  hl = {
+    on = function(event, fn)
+      handlers[event] = fn
+    end,
+    window_rule = function() end,
+    layer_rule = function() end,
+    timer = function(fn) fn() end,
+    get_config = function() return false end,
+    config = function() end,
+    dsp = dispatcher(),
+    dispatch = function(action)
+      log[#log + 1] = action
+      if action[1] == "focus" and action[2].monitor then
+        for _, m in ipairs(all_monitors) do
+          if m.name == action[2].monitor then
+            cur_mon = m
+          end
+        end
+      elseif action[1] == "focus" and action[2].workspace then
+        local ws = action[2].workspace
+        local name = type(ws) == "table" and ws.name or tostring(ws):gsub("^name:", "")
+        cur_mon.active_workspace = { name = name, monitor = cur_mon }
+      end
+    end,
+    get_active_workspace = function() return cur_mon.active_workspace end,
+    get_active_monitor = function() return cur_mon end,
+    get_active_window = function() return { address = "0x1" } end,
+    get_monitors = function() return all_monitors end,
+    get_monitor = function(name)
+      for _, m in ipairs(all_monitors) do
+        if m.name == name then return m end
+      end
+    end,
+    get_workspaces = function() return all_ws end,
+    get_workspace = function() return nil end,
+  }
+  o = {
+    shell_quote = saved_o.shell_quote,
+    workspaces = {
+      workspace_id = function(m, slot) return m.id * 10 + slot end,
+      focus = function(slot)
+        return function() omarchy_calls[#omarchy_calls + 1] = "focus " .. slot end
+      end,
+      move_window = function(slot)
+        return function() omarchy_calls[#omarchy_calls + 1] = "move " .. slot end
+      end,
+      reconcile = function()
+        edp.active_workspace = { name = "1", monitor = edp }
+        dp.active_workspace = { name = "11", monitor = dp }
+      end,
+    },
+  }
+  package.loaded["default.hypr.paths"] = { state_home = tmp }
+  local mspaces = dofile(here .. "/omarchy-spaces.lua")
+
+  -- Default: switching eDP-1 to s1:1 pulls DP-1 along to s1:11.
+  edp.active_workspace = { name = "s1:1", monitor = edp }
+  handlers["workspace.active"](edp.active_workspace)
+  equal(dp.active_workspace.name, "s1:11")
+
+  -- independent = true: switching eDP-1 to s2:1 leaves DP-1 on s1:11.
+  write_monitors("independent=true\n")
+  edp.active_workspace = { name = "s2:1", monitor = edp }
+  handlers["workspace.active"](edp.active_workspace)
+  equal(dp.active_workspace.name, "s1:11")
+
+  -- reconcile restores each independent monitor to its own space.
+  all_ws = {
+    { name = "s2:1", address = "s2:1", monitor = edp, get_windows = function() return {} end },
+    { name = "s1:11", address = "s1:11", monitor = dp, get_windows = function() return {} end },
+  }
+  o.workspaces.reconcile()
+  equal(edp.active_workspace.name, "s2:1")
+  equal(dp.active_workspace.name, "s1:11")
+
+  -- ignore = DP-1: switching eDP-1 leaves DP-1 alone, and tab keys on DP-1
+  -- use Omarchy's own workspaces.
+  write_monitors("ignore=DP-1\n")
+  dp.active_workspace = { name = "11", monitor = dp }
+  cur_mon = edp
+  edp.active_workspace = { name = "s3:1", monitor = edp }
+  handlers["workspace.active"](edp.active_workspace)
+  equal(dp.active_workspace.name, "11")
+
+  -- Focusing DP-1 and switching workspace does not pull eDP-1.
+  cur_mon = dp
+  dp.active_workspace = { name = "12", monitor = dp }
+  handlers["workspace.active"](dp.active_workspace)
+  equal(edp.active_workspace.name, "s3:1")
+
+  -- Even if DP-1 is on a space workspace, tab keys delegate to Omarchy while ignored.
+  dp.active_workspace = { name = "s3:11", monitor = dp }
+  omarchy_calls = {}
+  mspaces.go_to_tab(2)()
+  equal(#omarchy_calls, 1)
+  equal(omarchy_calls[1], "focus 2")
+
+  -- Lone ignored monitor stays active (never locked out).
+  all_monitors = { dp }
+  omarchy_calls, log = {}, {}
+  mspaces.go_to_tab(2)()
+  equal(#omarchy_calls, 0)
+  equal(log[#log][1], "focus")
+
+  write_monitors(nil)
+  os.execute("rm -rf " .. o.shell_quote(tmp))
+  hl, o, package.loaded["default.hypr.paths"] = saved_hl, saved_o, saved_paths
+end
+
 -- The docs' Keys has every helper, and neither it nor the README has others.
 local function documented(path)
   local file = assert(io.open(here .. "/../" .. path))

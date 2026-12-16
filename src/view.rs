@@ -115,6 +115,9 @@ struct Monitor<'a> {
     refresh: f64,
     /// Whether the workspace it shows has tiled windows.
     tiled: bool,
+    /// Whether this monitor opted out of Spaces (`[monitors] ignore`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    ignored: bool,
     tabs: Vec<Tab>,
 }
 
@@ -185,9 +188,11 @@ pub(crate) fn state<'a>(
     status_changed_at: &HashMap<String, u64>,
     groups: &'a [GroupReport],
     providers: &'a [ProviderReport],
-    menu: Option<&'a config::Menu>,
+    config: Option<&'a config::Config>,
 ) -> State<'a> {
     let focused = snapshot.screens.iter().find(|screen| screen.focused);
+    let connected: Vec<&str> = snapshot.screens.iter().map(|s| s.name.as_str()).collect();
+    let monitors_cfg = config.map(|c| &c.monitors);
     State {
         version: VERSION,
         space: env!("CARGO_PKG_VERSION"),
@@ -195,7 +200,11 @@ pub(crate) fn state<'a>(
         monitors: snapshot
             .screens
             .iter()
-            .map(|screen| monitor(screen, snapshot, live, rows))
+            .map(|screen| {
+                let ignored =
+                    monitors_cfg.is_some_and(|cfg| cfg.is_ignored(&screen.name, &connected));
+                monitor(screen, snapshot, live, rows, ignored)
+            })
             .collect(),
         spaces: rows
             .iter()
@@ -213,7 +222,7 @@ pub(crate) fn state<'a>(
                 })
             })
             .collect(),
-        menu: menu.map(custom_menu).unwrap_or_default(),
+        menu: config.map(|c| custom_menu(&c.menu)).unwrap_or_default(),
     }
 }
 
@@ -248,7 +257,13 @@ fn group(report: &GroupReport) -> Group<'_> {
     }
 }
 
-fn monitor<'a>(screen: &'a Screen, snapshot: &Snapshot, live: &Live, rows: &[Row]) -> Monitor<'a> {
+fn monitor<'a>(
+    screen: &'a Screen,
+    snapshot: &Snapshot,
+    live: &Live,
+    rows: &[Row],
+    ignored: bool,
+) -> Monitor<'a> {
     let space = screen.shows.space();
     let row = rows.iter().find(|row| row.id == space);
     let tabs = tabs::on_monitor(space, &screen.name, snapshot, live, row);
@@ -261,6 +276,7 @@ fn monitor<'a>(screen: &'a Screen, snapshot: &Snapshot, live: &Live, rows: &[Row
             .space_windows
             .iter()
             .any(|w| w.space == space && w.tab == screen.shows.key() && !w.floating),
+        ignored,
         tabs: tabs
             .into_iter()
             .map(|tab| Tab {
@@ -338,5 +354,37 @@ mod tests {
         assert_eq!(state.monitors[0].space, HOME);
         assert_eq!(state.monitors[0].tab, None);
         assert_eq!(state.monitors[0].tabs, []);
+        assert!(!state.monitors[0].ignored);
+    }
+
+    #[test]
+    fn marks_ignored_monitors_only_when_another_is_connected() {
+        let mut snapshot = Snapshot::default();
+        snapshot.screens.push(Screen {
+            name: "DP-1".into(),
+            focused: true,
+            refresh: 60.0,
+            shows: name::locate(1, "1"),
+        });
+        snapshot.screens.push(Screen {
+            name: "eDP-1".into(),
+            focused: false,
+            refresh: 60.0,
+            shows: name::locate(11, "11"),
+        });
+        let live = Live::default();
+        let mut cfg = config::Config::default();
+        cfg.monitors.ignore = vec!["eDP-1".into()];
+        let s = state(&snapshot, &live, &[], &HashMap::new(), &[], &[], Some(&cfg));
+        assert!(!s.monitors[0].ignored);
+        assert!(s.monitors[1].ignored);
+        let json = serde_json::to_value(&s).unwrap();
+        assert!(json["monitors"][0].get("ignored").is_none());
+        assert_eq!(json["monitors"][1]["ignored"], true);
+
+        // Lone ignored monitor stays active.
+        snapshot.screens.remove(0);
+        let lone = state(&snapshot, &live, &[], &HashMap::new(), &[], &[], Some(&cfg));
+        assert!(!lone.monitors[0].ignored);
     }
 }

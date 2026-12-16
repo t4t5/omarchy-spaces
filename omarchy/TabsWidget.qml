@@ -27,6 +27,8 @@ BarWidget {
   readonly property string home: Quickshell.env("HOME") || ""
   readonly property var watchState: root.service && root.service.watch ? root.service.watch.now : Spaces.EMPTY
   readonly property var live: Spaces.monitorNamed(root.watchState, root.screenName)
+  readonly property bool ignored: root.live.ignored === true
+  visible: !root.ignored
   readonly property color foreground: root.bar ? root.bar.barForeground : Commons.Color.bar.text
   readonly property color accent: Commons.Color.accent
   readonly property color hover: Commons.Color.menu.selectedBackground
@@ -44,8 +46,8 @@ BarWidget {
   }
   onTabsSlotChanged: root.checkTabsSlot()
 
-  implicitWidth: root.vertical ? root.barSize : tabsHost.x + tabsHost.implicitWidth + root.padding
-  implicitHeight: root.vertical ? tabsHost.implicitHeight : root.barSize
+  implicitWidth: root.ignored ? 0 : (root.vertical ? root.barSize : tabsHost.x + tabsHost.implicitWidth + root.padding)
+  implicitHeight: root.ignored ? 0 : (root.vertical ? tabsHost.implicitHeight : root.barSize)
 
   function run(args) {
     Quickshell.execDetached(args)

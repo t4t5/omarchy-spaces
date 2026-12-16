@@ -62,6 +62,9 @@ enum Cmd {
         /// you land on, as Omarchy has Hyprland do: for a click on the sidebar.
         #[arg(long)]
         no_warp: bool,
+        /// Switch this monitor instead of the focused one, by connector name.
+        #[arg(long)]
+        monitor: Option<String>,
     },
     /// Go to the next space down the sidebar, wrapping around to `home`.
     Next,
@@ -518,9 +521,10 @@ fn main() -> ExitCode {
             space,
             nth,
             no_warp,
+            monitor,
         } => match nth {
-            Some(n) => commands::go_nth(n, no_warp),
-            None => commands::go(space.unwrap_or_default(), no_warp),
+            Some(n) => commands::go_nth(n, no_warp, monitor),
+            None => commands::go(space.unwrap_or_default(), no_warp, monitor),
         },
         Cmd::Next => commands::step(true),
         Cmd::Prev => commands::step(false),

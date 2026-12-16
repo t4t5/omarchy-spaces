@@ -36,18 +36,28 @@ local function locate(workspace)
   return space, key
 end
 
--- The space the focused workspace belongs to, or nil in `home`.
-local function active_space()
-  local space = locate(hl.get_active_workspace())
-  return space ~= "home" and space or nil
-end
+local state_home = require("default.hypr.paths").state_home
 
--- Which block of ten is a monitor's: Omarchy keeps it with the physical one.
-local function block_of(monitor)
-  if o.workspaces and o.workspaces.workspace_id then
-    return (o.workspaces.workspace_id(monitor, 1) - 1) // SLOTS
+-- Reads `[monitors]` as synced by `space` (`src/monitors.rs`): one `key=value`
+-- per line (`independent=true`, `ignore=<name>`). Missing file means defaults.
+local function monitor_settings()
+  local independent, ignore = false, {}
+  local file = io.open(state_home .. "/omarchy-spaces/monitors")
+  if not file then
+    return independent, ignore
   end
-  return monitor.id
+  for line in file:lines() do
+    if line == "independent=true" then
+      independent = true
+    else
+      local name = line:match("^ignore=(.+)$")
+      if name then
+        ignore[name] = true
+      end
+    end
+  end
+  file:close()
+  return independent, ignore
 end
 
 local function monitors()
@@ -58,6 +68,39 @@ local function monitors()
     end
   end
   return shown
+end
+
+-- Whether `monitor` is opted out of Spaces. False when every connected
+-- monitor is in `ignore` (e.g. an undocked laptop).
+local function is_ignored(monitor, ignore, list)
+  if not monitor or not ignore[monitor.name] then
+    return false
+  end
+  for _, other in ipairs(list or monitors()) do
+    if not ignore[other.name] then
+      return true
+    end
+  end
+  return false
+end
+
+-- The space the focused workspace belongs to, or nil in `home` or on an
+-- ignored monitor.
+local function active_space()
+  local _, ignore = monitor_settings()
+  if next(ignore) and is_ignored(hl.get_active_monitor(), ignore) then
+    return nil
+  end
+  local space = locate(hl.get_active_workspace())
+  return space ~= "home" and space or nil
+end
+
+-- Which block of ten is a monitor's: Omarchy keeps it with the physical one.
+local function block_of(monitor)
+  if o.workspaces and o.workspaces.workspace_id then
+    return (o.workspaces.workspace_id(monitor, 1) - 1) // SLOTS
+  end
+  return monitor.id
 end
 
 local function tab_name(space, key)
@@ -172,16 +215,21 @@ local function quietly(fn, ...)
 end
 
 -- Brings the monitors that show another space to this one. Those already on
--- it keep the tab they show.
+-- it keep the tab they show. Does nothing when monitors are independent, and
+-- leaves ignored monitors alone.
 local function follow()
-  if not current then
+  local independent, ignore = monitor_settings()
+  if independent or not current then
     return
   end
+  local list = monitors()
   quietly(function()
-    for _, monitor in ipairs(monitors()) do
-      local at = locate(monitor.active_workspace)
-      if at and at ~= current then
-        show(monitor, tab_on(monitor, current))
+    for _, monitor in ipairs(list) do
+      if not is_ignored(monitor, ignore, list) then
+        local at = locate(monitor.active_workspace)
+        if at and at ~= current then
+          show(monitor, tab_on(monitor, current))
+        end
       end
     end
   end)
@@ -194,7 +242,15 @@ hl.on("workspace.active", function(workspace)
   if quiet or not space then
     return
   end
+  local independent, ignore = monitor_settings()
+  if independent then
+    return
+  end
+  local list = monitors()
   local focused = hl.get_active_monitor()
+  if is_ignored(focused, ignore, list) then
+    return
+  end
   local shown = focused and focused.active_workspace
   if shown and shown.name == workspace.name then
     if space ~= current then
@@ -205,7 +261,9 @@ hl.on("workspace.active", function(workspace)
     -- Another monitor was put on another space while you were elsewhere. Bring
     -- it back once whatever did that is done: it may be about to take you
     -- there, or the monitor may only just be arriving.
-    hl.timer(follow, { timeout = 1, type = "oneshot" })
+    if not (workspace.monitor and is_ignored(workspace.monitor, ignore, list)) then
+      hl.timer(follow, { timeout = 1, type = "oneshot" })
+    end
   end
 end)
 
@@ -264,11 +322,17 @@ end)
 local reconcile = o.workspaces and o.workspaces.reconcile
 if reconcile then
   o.workspaces.reconcile = function(...)
-    local space = current
-    local tabs, focused = {}, hl.get_active_monitor()
-    for _, monitor in ipairs(monitors()) do
-      if monitor.active_workspace and locate(monitor.active_workspace) == space then
-        tabs[monitor.name] = monitor.active_workspace.name
+    local independent, ignore = monitor_settings()
+    local list = monitors()
+    local fallback = not independent and current or nil
+    local spaces_by_mon, tabs, focused = {}, {}, hl.get_active_monitor()
+    for _, monitor in ipairs(list) do
+      if not is_ignored(monitor, ignore, list) and monitor.active_workspace then
+        local at = locate(monitor.active_workspace)
+        if at and at ~= "home" then
+          spaces_by_mon[monitor.name] = at
+          tabs[monitor.name] = monitor.active_workspace.name
+        end
       end
     end
     focused = focused and focused.name
@@ -277,22 +341,28 @@ if reconcile then
     quietly(function()
       -- A monitor that's back has its tabs back, which an unplug left elsewhere.
       reclaim(true)
-      if not space or space == "home" then
-        return
-      end
-      for _, monitor in ipairs(monitors()) do
-        local tab = tabs[monitor.name]
-        local there = tab and workspace_named(tab)
-        if there and there.monitor and there.monitor.name ~= monitor.name then
-          tab = nil
+      local after = monitors()
+      for _, monitor in ipairs(after) do
+        if not is_ignored(monitor, ignore, after) then
+          local space = spaces_by_mon[monitor.name] or fallback
+          if space and space ~= "home" then
+            local tab = tabs[monitor.name]
+            local there = tab and workspace_named(tab)
+            if there and there.monitor and there.monitor.name ~= monitor.name then
+              tab = nil
+            end
+            show(monitor, tab or tab_on(monitor, space))
+          end
         end
-        show(monitor, tab or tab_on(monitor, space))
       end
       if focused and hl.get_monitor(focused) then
         hl.dispatch(hl.dsp.focus({ monitor = focused }))
       end
     end)
-    current = locate(hl.get_active_workspace())
+    local active_mon = hl.get_active_monitor()
+    if not is_ignored(active_mon, ignore) then
+      current = locate(hl.get_active_workspace())
+    end
     if not ok then
       error(err)
     end
@@ -584,7 +654,13 @@ end
 -- `sync` is for `space`, when it renames the workspace you are on into
 -- another space: nothing else says that happened.
 local function sync()
-  current = locate(hl.get_active_workspace()) or current
+  local independent, ignore = monitor_settings()
+  if independent then
+    return
+  end
+  if not (next(ignore) and is_ignored(hl.get_active_monitor(), ignore)) then
+    current = locate(hl.get_active_workspace()) or current
+  end
   follow()
 end
 
@@ -641,7 +717,7 @@ hl.window_rule({
 -- reloads Hyprland, which runs this again. With xray the blur takes in only
 -- the wallpaper, not the windows next to the sidebar and the bar, which would
 -- smear into their edges like a shadow; the bar gets it too.
-local glassy = io.open(require("default.hypr.paths").state_home .. "/omarchy/toggles/hypr/bar-glassy.lua")
+local glassy = io.open(state_home .. "/omarchy/toggles/hypr/bar-glassy.lua")
 if glassy then
   glassy:close()
   hl.layer_rule({
