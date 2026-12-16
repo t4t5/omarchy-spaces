@@ -174,11 +174,12 @@ Item {
   // Where a row's text starts, past its icon.
   readonly property int textX: root.slot + root.sidebar.textGap
 
-  // The row being dragged, where it would drop, its group bounds, and how far it has moved.
+  // The row being dragged, where it would drop, and how far it has moved.
   property int dragFrom: -1
   property int dragTo: -1
-  property int dragMin: 1
-  property int dragMax: 0
+  property int dragOver: -1
+  property string dragAction: ""
+  property string dragGroup: ""
   property real dragDy: 0
   // From one row to the next.
   readonly property real pitch: root.rowHeight + list.spacing
@@ -192,9 +193,40 @@ Item {
   function endDrag() {
     root.dragFrom = -1
     root.dragTo = -1
-    root.dragMin = 1
-    root.dragMax = 0
+    root.dragOver = -1
+    root.dragAction = ""
+    root.dragGroup = ""
     root.dragDy = 0
+  }
+
+  // Pointer position in the list viewport, mapped before dragDy changes the
+  // dragged row's transform for this event.
+  function pointerInList(mouse, origin) {
+    var at = origin.mapToItem(list, mouse.x, mouse.y)
+    return { x: at.x, y: at.y, contentY: list.contentY + at.y }
+  }
+
+  // The list item at content Y, using delegates' untransformed layout y/height
+  // (their slide/drag Translate must not move the drop target).
+  function itemIndexAt(contentY) {
+    for (var i = 0; i < list.count; i++) {
+      var entry = list.itemAtIndex(i)
+      if (!entry) continue
+      if (contentY >= entry.y && contentY < entry.y + entry.height) return i
+    }
+    return -1
+  }
+
+  // Where the dragged space would drop, from a pointer already in the list.
+  function updateDragTarget(pointer) {
+    var items = root.sidebar ? root.sidebar.shownItems : []
+    var over = pointer ? root.itemIndexAt(pointer.contentY) : -1
+    var plan = Spaces.groupDropTarget(items, root.dragFrom, over)
+    root.dragOver = plan.action === "none" ? -1 : plan.over
+    root.dragAction = plan.action
+    root.dragGroup = plan.group || ""
+    root.dragTo = plan.action === "reorder" ? plan.to : -1
+    return plan
   }
 
   // The shown items, kept in place as `space watch` updates them (see
@@ -440,6 +472,8 @@ Item {
           readonly property color hue: !isSpace || home ? root.foreground
             : (Spaces.badgeColor(row.label, root.controller ? root.controller.palette : Spaces.DEFAULT_PALETTE) || root.foreground)
           readonly property bool dragged: isSpace && root.dragFrom === index
+          readonly property bool groupDropTarget: isSpace && root.dragFrom >= 0
+            && root.dragAction === "group" && root.dragOver === index
           // The space as its widgets see it.
           readonly property var space: isSpace && root.hasWidgets ? Spaces.publicSpaceRow(row) : null
           // Aside, to open the gap a dragged row would drop into.
@@ -464,8 +498,11 @@ Item {
 
             readonly property bool onlineKnown: entryItem.isGroup && entryItem.modelData.online !== null && entryItem.modelData.online !== undefined
             readonly property bool isOnline: entryItem.isGroup && entryItem.modelData.online === true
-            readonly property bool canCreate: entryItem.isGroup && !!entryItem.modelData.newCommand && entryItem.modelData.newCommand.length > 0 && entryItem.modelData.online !== false
+            readonly property bool canCreate: entryItem.isGroup && Spaces.canCreateInGroup(entryItem.modelData)
             readonly property bool menuOpen: entryItem.isGroup && !!root.controller && root.controller.menuGroupFor !== "" && root.controller.menuGroupFor === entryItem.modelData.id
+            readonly property bool renamingGroup: entryItem.isGroup && !!root.controller && root.controller.groupRenameFor !== "" && root.controller.groupRenameFor === entryItem.modelData.id
+            readonly property bool groupDropTarget: entryItem.isGroup && root.dragFrom >= 0
+              && root.dragAction === "group" && root.dragGroup === String(entryItem.modelData.id || "")
             readonly property string tip: {
               if (!entryItem.isGroup) return ""
               var label = String(entryItem.modelData.label || "")
@@ -478,7 +515,10 @@ Item {
               width: Math.min(parent.width, root.highlightWidth)
               height: parent.height
               radius: Style.cornerRadius
-              color: groupHeader.menuOpen || (groupMouse.containsMouse && !groupAddMouse.containsMouse) ? root.hoverBackground : "transparent"
+              color: groupHeader.groupDropTarget ? root.selectedBackground
+                : groupHeader.menuOpen || groupHeader.renamingGroup || (groupMouse.containsMouse && !groupAddMouse.containsMouse) ? root.hoverBackground : "transparent"
+              border.width: groupHeader.groupDropTarget ? 1 : 0
+              border.color: root.accent
             }
 
             // Placed before the `+` button's Row so clicking `+` creates a space
@@ -499,12 +539,14 @@ Item {
                   root.sidebar.toggleGroup(entryItem.modelData.id)
                   return
                 }
-                // Its provider's menu items, if it reports any (see the
-                // space row's for the coordinates).
-                var group = (root.sidebar.groups || []).find(function(g) { return g.id === entryItem.modelData.id })
-                if (!root.controller || Spaces.groupActions(group).length === 0) return
+                // Its provider's menu items, if it reports any, and Rename
+                // group… for local groups (see the space row's for the
+                // coordinates).
+                var groupId = String(entryItem.modelData.id || "")
+                var group = (root.sidebar.groups || []).find(function(g) { return g.id === groupId })
+                if (!root.controller || Spaces.groupMenuActions(group, groupId).length === 0) return
                 var at = groupMouse.mapToItem(null, mouse.x, mouse.y)
-                root.controller.openGroupMenu(entryItem.modelData.id, at.x, at.y, root.screen)
+                root.controller.openGroupMenu(groupId, at.x, at.y, root.screen)
               }
             }
 
@@ -578,7 +620,7 @@ Item {
 
               Item {
                 id: groupAddBtn
-                visible: groupHeader.canCreate
+                visible: entryItem.isGroup
                 width: 20
                 height: 20
                 anchors.verticalCenter: parent.verticalCenter
@@ -586,15 +628,15 @@ Item {
                 Rectangle {
                   anchors.fill: parent
                   radius: Style.cornerRadius / 2
-                  color: groupAddMouse.containsMouse ? root.selectedBackground : "transparent"
+                  color: groupHeader.canCreate && groupAddMouse.containsMouse ? root.selectedBackground : "transparent"
                 }
 
                 Glyph {
                   anchors.fill: parent
                   // Plus (nf-md-plus).
                   text: "\u{f0415}"
-                  color: groupAddMouse.containsMouse ? root.accent : root.foreground
-                  opacity: groupAddMouse.containsMouse ? 1 : 0.6
+                  color: groupHeader.canCreate && groupAddMouse.containsMouse ? root.accent : root.foreground
+                  opacity: groupHeader.canCreate ? (groupAddMouse.containsMouse ? 1 : 0.6) : 0.25
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
                 }
@@ -603,10 +645,11 @@ Item {
                   id: groupAddMouse
                   anchors.fill: parent
                   hoverEnabled: true
-                  cursorShape: Qt.PointingHandCursor
+                  cursorShape: groupHeader.canCreate ? Qt.PointingHandCursor : Qt.ArrowCursor
                   onClicked: function(mouse) {
                     mouse.accepted = true
-                    if (entryItem.isGroup) root.sidebar.newSpaceWith(entryItem.modelData.newCommand)
+                    if (entryItem.isGroup && groupHeader.canCreate)
+                      root.sidebar.newSpaceInGroup(entryItem.modelData)
                   }
                 }
               }
@@ -641,9 +684,15 @@ Item {
             id: emptyGroupRow
             visible: entryItem.isEmpty
             anchors.fill: parent
+            readonly property bool groupDropTarget: entryItem.isEmpty && root.dragFrom >= 0
+              && root.dragAction === "group"
+              && root.dragGroup === String(entryItem.modelData.group || "")
+              && root.dragOver === entryItem.index
 
             ButtonBox {
-              lit: emptyMouse.containsMouse
+              lit: emptyMouse.containsMouse || emptyGroupRow.groupDropTarget
+              border.width: emptyGroupRow.groupDropTarget ? 1 : 0
+              border.color: root.accent
             }
 
             SlotIcon {
@@ -675,7 +724,7 @@ Item {
                 if (containsMouse && tip) root.showTip(tip, emptyGroupRow.mapToItem(null, 0, emptyGroupRow.height / 2).y)
                 else root.hideTip(tip)
               }
-              onClicked: if (entryItem.isEmpty) root.sidebar.newSpaceWith(entryItem.modelData.newCommand)
+              onClicked: if (entryItem.isEmpty) root.sidebar.newSpaceInGroup(entryItem.modelData)
             }
           }
 
@@ -689,9 +738,9 @@ Item {
             // pointer, or while the row is being renamed or has its menu open.
             Highlight {
               held: !!entryItem.row && entryItem.row.active
-              lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged || entryItem.dropTarget
+              lit: entryItem.renaming || entryItem.menuOpen || entryItem.picking || entryItem.dragged || entryItem.dropTarget || entryItem.groupDropTarget
                 || (!(root.controller && root.controller.menuRow) && !(root.controller && root.controller.iconRow) && entryItem.selected && (root.sidebar.searching || rowMouse.containsMouse))
-              border.width: entryItem.renaming || entryItem.dropTarget ? 1 : 0
+              border.width: entryItem.renaming || entryItem.dropTarget || entryItem.groupDropTarget ? 1 : 0
               border.color: root.accent
             }
 
@@ -875,7 +924,8 @@ Item {
             }
 
             // Click to go there, right-click for the space's menu, drag to
-            // move it within its group.
+            // reorder it within its group or move it onto another group's
+            // header or member row.
             MouseArea {
               id: rowMouse
               // Where the press was, in the list, which doesn't move with the
@@ -898,38 +948,47 @@ Item {
               }
               onPressed: function(mouse) {
                 rowMouse.wasDrag = false
-                rowMouse.pressY = rowMouse.mapToItem(list, mouse.x, mouse.y).y
+                rowMouse.pressY = root.pointerInList(mouse, rowMouse).y
               }
               onPositionChanged: function(mouse) {
                 if (!(rowMouse.pressedButtons & Qt.LeftButton) || !entryItem.row) return
-                var dy = rowMouse.mapToItem(list, mouse.x, mouse.y).y - rowMouse.pressY
+                // Capture the pointer before changing dragDy, so mapping the
+                // row doesn't add this move's translation twice.
+                var pointer = root.pointerInList(mouse, rowMouse)
+                var dy = pointer.y - rowMouse.pressY
                 if (root.dragFrom < 0) {
                   if (entryItem.renaming || root.sidebar.filterText !== ""
                       || !Spaces.startsDrag(entryItem.row, dy, root.dragThreshold)) return
-                  var bounds = Spaces.groupDragBounds(root.sidebar.shownItems, entryItem.index)
-                  if (!bounds || bounds.min === bounds.max) return
                   if (root.controller) root.controller.closeMenu()
                   root.dragFrom = entryItem.index
-                  root.dragMin = bounds.min
-                  root.dragMax = bounds.max
+                  root.dragOver = -1
+                  root.dragAction = ""
+                  root.dragGroup = ""
+                  root.dragTo = -1
                   rowMouse.wasDrag = true
                 }
                 if (!entryItem.dragged) return
                 root.dragDy = dy
-                var items = root.sidebar.shownItems
-                root.dragTo = Spaces.snapDrop(items, entryItem.index,
-                  Spaces.dropIndexInBounds(entryItem.index, dy, root.pitch, root.dragMin, root.dragMax))
+                root.updateDragTarget(pointer)
               }
-              onReleased: {
+              onReleased: function(mouse) {
                 if (!entryItem.dragged) return
                 var from = root.dragFrom
-                var to = root.dragTo
                 var items = root.sidebar.shownItems
+                // Recompute from the release point, before endDrag moves the
+                // row back and clears the target, so it can't go stale.
+                var pointer = root.pointerInList(mouse, rowMouse)
+                var plan = root.updateDragTarget(pointer)
                 var fromId = items[from] && items[from].row ? items[from].row.id : ""
-                var toId = items[to] && items[to].row ? items[to].row.id : ""
-                // The rows move to the new order as the drag ends, in one go.
+                // The rows move to the new order as the drag ends, in one go;
+                // a move to another group uses the menu's own command.
                 root.settling = true
-                if (fromId && toId && fromId !== toId) root.sidebar.reorderById(fromId, toId)
+                if (plan.action === "reorder") {
+                  var toId = items[plan.to] && items[plan.to].row ? items[plan.to].row.id : ""
+                  if (fromId && toId && fromId !== toId) root.sidebar.reorderById(fromId, toId)
+                } else if (plan.action === "group" && fromId) {
+                  if (root.controller) root.controller.moveSpaceToGroup(fromId, plan.group)
+                }
                 root.endDrag()
                 root.settling = false
               }

@@ -1,7 +1,11 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, groupProvider, isLocalGroup, canRenameGroup, groupExists, groupDefaultLabel, groupLabel, spaceProvider, spaceHost, isLocalSpace, canSendBetween, sendTargets, newGroupId, uniqueNewGroupId, validateNewGroup, validateRenameGroup, parseGroupNames, formatGroupNames, groupNamesWriteCommand, existingGroups, groupChoices, canMoveSpaceToGroup, groupMoveCommand, canCreateInGroup, groupCreatePlan, createdSpaceId, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, groupMenuActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, groupDropTarget, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -529,11 +533,12 @@ test("offers rename, an icon and close, saying why close doesn't apply", () => {
   const actions = (row) => rowActions(row).map((a) => [a.id, a.enabled, a.hint])
   const close = (row) => actions(row).find((a) => a[0] === "close")
   assert.deepEqual(rowActions(rows[0]), [], "home has none")
-  assert.deepEqual(actions(rows[1]), [["rename", true, ""], ["icon", true, ""], ["close", true, "3 windows"]])
+  assert.deepEqual(actions(rows[1]), [["rename", true, ""], ["icon", true, ""], ["move-group", true, ""], ["close", true, "3 windows"]])
   assert.deepEqual(close(rows[2]), ["close", true, "No windows"], "an empty space stays until closed")
   assert.equal(close({ id: "s4", windows: 1 })[2], "1 window")
   assert.equal(close(rows[3])[1], false, "no count without Hyprland")
-  assert.deepEqual(rowActions(rows[1]).map((a) => a.separatorBefore), [false, false, true])
+  assert.deepEqual(rowActions(rows[1]).map((a) => a.separatorBefore), [false, false, false, true])
+  assert.equal(rowActions(rows[1]).find((a) => a.id === "move-group").label, "Move to group…")
 })
 
 test("renames a space or a tab with its own command", () => {
@@ -640,8 +645,8 @@ test("moves through a grid", () => {
 
 test("offers an icon, and its removal once there is one", () => {
   const ids = (row) => rowActions(row).map((a) => a.id)
-  assert.deepEqual(ids({ id: "s1", icon: "", windows: 1 }), ["rename", "icon", "close"])
-  assert.deepEqual(ids({ id: "s1", icon: "🚀", windows: 1 }), ["rename", "icon", "clear-icon", "close"])
+  assert.deepEqual(ids({ id: "s1", icon: "", windows: 1 }), ["rename", "icon", "move-group", "close"])
+  assert.deepEqual(ids({ id: "s1", icon: "🚀", windows: 1 }), ["rename", "icon", "clear-icon", "move-group", "close"])
   assert.equal(rowActions({ id: "s1", icon: "🚀" })[1].label, "Change icon")
 })
 
@@ -816,6 +821,9 @@ test("parses sidebar groups, collapses sections, flattens search, and bounds dra
     "space:s4",
   ])
   assert.deepEqual(sidebarSpaces(items).map((r) => r.id), ["home", "s1", "s2", "s3", "s4"])
+  assert.equal(items.find((x) => x.key === "group:local").id, "", "local header id is empty")
+  assert.equal(items.find((x) => x.key === "group:rex.hal-1").id, "rex.hal-1")
+  assert.equal(items.find((x) => x.key === "group:rex.old-box").id, "rex.old-box")
   assert.equal(items.find((x) => x.key === "group:rex.old-box").label, "old-box")
   assert.equal(itemIndexOfSpace(items, "s2"), 4)
 
@@ -868,6 +876,528 @@ test("sidebar groups follow the spaces' order rather than reordering them", () =
   const folded = sidebarItems(rows, groups, ["rex.hal-1"], "")
   assert.deepEqual(folded.slice(-1).map((x) => x.key), ["group:rex.hal-1"])
   assert.equal(folded[folded.length - 1].count, 2)
+})
+
+test("tells local groups from provider groups, even missing or offline", () => {
+  for (const id of ["", "Presales", "local.tokenization", "local.IDV", "local.A.B"]) {
+    assert.equal(isLocalGroup(id), true, id + " is local")
+    assert.equal(groupProvider(id), "", id + " has no provider")
+  }
+  assert.equal(isLocalGroup("rex.digitalocean"), false)
+  assert.equal(groupProvider("rex.digitalocean"), "rex")
+  assert.equal(groupProvider("herdr.vps"), "herdr")
+  assert.equal(groupProvider("unknown.foo"), "unknown", "unknown dotted ids are isolated too")
+  assert.equal(groupProvider("local.A.B"), "", "the local namespace is reserved")
+
+  const local = (meta) => ({ id: "s1", label: "s1", meta })
+  assert.equal(spaceProvider(local({})), "")
+  assert.equal(spaceProvider(local({ group: "Presales" })), "")
+  assert.equal(spaceProvider(local({ group: "local.tokenization" })), "")
+  assert.equal(spaceProvider(local({ "rex.session": "local" })), "", "a local Rex session isn't remote")
+  assert.equal(spaceProvider(local({ group: "rex.digitalocean" })), "rex")
+  assert.equal(spaceProvider(local({ "rex.host": "digitalocean" })), "rex", "host metadata without a group")
+  assert.equal(spaceProvider(local({ "herdr.machine": "vps" })), "herdr")
+  assert.equal(spaceProvider(local({ exec: ["space", "herdr", "exec", "vps"] })), "herdr")
+  assert.equal(spaceProvider(local({ exec: ["/usr/bin/space", "rex", "exec", "hal-1"] })), "rex")
+
+  assert.equal(spaceHost(local({})), "")
+  assert.equal(spaceHost(local({ group: "Presales" })), "")
+  assert.equal(spaceHost(local({ group: "local.A.B" })), "")
+  assert.equal(spaceHost(local({ group: "rex.digitalocean" })), "rex.digitalocean")
+  assert.equal(spaceHost(local({ "rex.host": "digitalocean" })), "rex.digitalocean", "missing group still detected")
+  assert.equal(spaceHost(local({ group: "Presales", "herdr.machine": "vps" })), "herdr.vps", "misplaced provider space still detected")
+  assert.equal(spaceHost(local({ exec: ["space", "herdr", "exec", "vps"] })), "herdr.vps")
+  assert.equal(isLocalSpace(local({ "rex.session": "local" })), true)
+  assert.equal(isLocalSpace(local({ group: "rex.digitalocean" })), false)
+})
+
+test("moves only local spaces between local groups and guards the command", () => {
+  const state = parseState(line([
+    { id: "home", label: "home" },
+    { id: "s1", label: "app" },
+    { id: "s4", label: "token", meta: { group: "local.tokenization", "rex.session": "local-session" } },
+    { id: "s5", label: "presales", meta: { group: "Presales" } },
+    { id: "s6", label: "idv", meta: { group: "local.IDV" } },
+    { id: "s2", label: "api", meta: { group: "rex.hal-1", "rex.session": "keep-me", "rex.host": "hal-1" } },
+    { id: "s3", label: "worker", meta: { group: "rex.hal-1" } },
+    { id: "s7", label: "root", meta: { group: "rex.digitalocean", "rex.host": "digitalocean", "rex.session": "remote-session", exec: ["space", "rex", "exec", "digitalocean"] } },
+    { id: "s8", label: "other-root", meta: { group: "rex.digitalocean" } },
+    { id: "s9", label: "unreported", meta: { group: "herdr.vps" } },
+  ], {
+    groups: [
+      { id: "rex.hal-1", label: "HAL-1", icon: "\u{f048b}", online: true, new_command: ["/bin/space-rex", "new", "hal-1"] },
+      { id: "local.tokenization", label: "tokenization", online: null, new_command: ["bash", "-eo", "pipefail", "-c", "space new --silent --json"] },
+      { id: "rex.offline", label: "Offline", online: false, new_command: ["/bin/space-rex", "new", "offline"] },
+      { id: "herdr.vps", label: "VPS", online: false, new_command: [] },
+    ],
+  }))
+  const row = (id) => state.spaces.find((r) => r.id === id)
+
+  // Local Move to group destinations: This computer, reported local groups
+  // (local.tokenization), metadata-only local groups (unprefixed Presales,
+  // local.IDV), and New group…; never provider groups, even offline/missing.
+  const choices = groupChoices(state.spaces, state.groups, "")
+  assert.deepEqual(choices.map((c) => [c.id, c.kind, c.enabled, c.current]), [
+    ["", "local", false, true],
+    ["local.tokenization", "group", true, false],
+    ["Presales", "group", true, false],
+    ["local.IDV", "group", true, false],
+    ["new", "new", true, false],
+  ])
+  assert.equal(choices[1].label, "tokenization")
+  assert.equal(choices[1].icon, choices[0].icon, "local groups use the local icon")
+  assert.equal(choices[2].label, "Presales")
+  assert.equal(choices[4].label, "New group…")
+  const elsewhere = groupChoices(state.spaces, state.groups, "Presales")
+  assert.equal(elsewhere[0].enabled, true)
+  assert.equal(elsewhere.find((c) => c.id === "Presales").enabled, false, "already there")
+  assert.equal(elsewhere.find((c) => c.id === "Presales").current, true)
+  assert.equal(groupChoices(state.spaces, state.groups, "missing")[0].enabled, true)
+
+  // A provider-owned space has no picker choices to leave its host/group.
+  assert.deepEqual(groupChoices(state.spaces, state.groups, "rex.digitalocean"), [
+    { id: "rex.digitalocean", label: "digitalocean", icon: "\u{f048b}", kind: "group", current: true, enabled: false },
+  ])
+  assert.deepEqual(groupChoices(state.spaces, state.groups, "herdr.vps"), [
+    { id: "herdr.vps", label: "VPS", icon: "\u{f048b}", kind: "group", current: true, enabled: false },
+  ])
+  assert.deepEqual(groupChoices(state.spaces, state.groups, "rex.unreported").map((c) => [c.id, c.enabled]), [
+    ["rex.unreported", false],
+  ])
+
+  // Move to group only on local spaces (including local groups and local Rex
+  // sessions); provider-owned spaces, even misplaced ones, don't get it.
+  const actionIds = (r) => rowActions(r).map((a) => a.id)
+  assert.ok(actionIds(row("s1")).includes("move-group"))
+  assert.ok(actionIds(row("s4")).includes("move-group"))
+  assert.ok(actionIds(row("s5")).includes("move-group"))
+  assert.ok(actionIds({ id: "s10", label: "local-session", meta: { "rex.session": "local" } }).includes("move-group"))
+  for (const id of ["s2", "s3", "s7", "s8", "s9"]) {
+    assert.equal(actionIds(row(id)).includes("move-group"), false, id + " is provider-owned")
+  }
+  assert.equal(actionIds({ id: "s11", label: "misplaced", meta: { "rex.host": "digitalocean" } }).includes("move-group"), false)
+  assert.equal(actionIds({ id: "s12", label: "misplaced", meta: { group: "Presales", "herdr.machine": "vps" } }).includes("move-group"), false)
+
+  // New names still trim, and reject duplicates against all existing groups
+  // (including provider groups not offered as destinations).
+  assert.equal(newGroupId("  My Group  "), "local.My Group")
+  assert.equal(newGroupId("A.B"), "local.A.B")
+  assert.equal(groupName(newGroupId("A.B")), "A.B")
+  assert.equal(newGroupId("   "), "")
+  assert.deepEqual(validateNewGroup("  Focus  ", choices), { ok: true, id: "local.Focus", name: "Focus", error: "" })
+  assert.equal(validateNewGroup("   ", choices).ok, false)
+  assert.match(validateNewGroup("", choices).error, /name/i)
+  assert.match(validateNewGroup("hal-1", choices).error, /already exists/)
+  assert.match(validateNewGroup("TOKENIZATION", choices).error, /already exists/)
+  assert.match(validateNewGroup("this computer", choices).error, /already exists/)
+  assert.match(validateNewGroup("a\nb", choices).error, /one line/)
+  assert.equal(validateNewGroup("x".repeat(65), choices).ok, false)
+  assert.equal(validateNewGroup("x".repeat(64), choices).ok, true)
+  assert.match(validateNewGroup("digitalocean", choices).error, /already exists/, "metadata provider group")
+  assert.match(validateNewGroup("vps", choices).error, /already exists/, "offline provider group")
+  assert.ok(existingGroups(state.spaces, state.groups).some((g) => g.id === "rex.offline" && g.label === "Offline"))
+  const idConflict = [{ id: "local.A.B", label: "Something else", kind: "group" }]
+  assert.deepEqual(validateNewGroup("A.B", idConflict), { ok: true, id: "local.A.B-2", name: "A.B", error: "" })
+
+  // The shared mutation guard allows local -> local only, and needs the row to
+  // know a space is provider-owned (string-only calls still refuse remote
+  // destinations).
+  assert.equal(canMoveSpaceToGroup(row("s1"), "local.tokenization"), true)
+  assert.equal(canMoveSpaceToGroup(row("s1"), "Presales"), true)
+  assert.equal(canMoveSpaceToGroup(row("s1"), "local.New"), true)
+  assert.equal(canMoveSpaceToGroup(row("s1"), ""), false, "no-op in the same group")
+  assert.equal(canMoveSpaceToGroup(row("s1"), "rex.digitalocean"), false)
+  assert.equal(canMoveSpaceToGroup(row("s2"), "Presales"), false)
+  assert.equal(canMoveSpaceToGroup({ id: "s12", label: "misplaced", meta: { group: "Presales", "herdr.machine": "vps" } }, "local.IDV"), false)
+  assert.equal(canMoveSpaceToGroup(row("home"), "Presales"), false)
+
+  assert.deepEqual(groupMoveCommand("s1", "local.tokenization"), ["space", "meta", "set", "-s", "s1", "group", "local.tokenization"])
+  assert.deepEqual(groupMoveCommand("s1", "  Presales  "), ["space", "meta", "set", "-s", "s1", "group", "Presales"])
+  assert.deepEqual(groupMoveCommand("s1", ""), ["space", "meta", "rm", "-s", "s1", "group"])
+  assert.deepEqual(groupMoveCommand("s1", "rex.digitalocean"), [], "no provider destination")
+  assert.deepEqual(groupMoveCommand("s1", "herdr.vps"), [], "no missing-provider destination")
+  assert.deepEqual(groupMoveCommand(row("s1"), "Presales"), ["space", "meta", "set", "-s", "s1", "group", "Presales"])
+  assert.deepEqual(groupMoveCommand(row("s5"), ""), ["space", "meta", "rm", "-s", "s5", "group"])
+  assert.deepEqual(groupMoveCommand(row("s1"), ""), [], "no-op already in This computer")
+  assert.deepEqual(groupMoveCommand(row("s4"), "local.tokenization"), [], "no-op in the same group")
+  assert.deepEqual(groupMoveCommand(row("s2"), ""), [], "provider space can't leave its host")
+  assert.deepEqual(groupMoveCommand(row("s2"), "rex.digitalocean"), [], "nor move to another host")
+  assert.deepEqual(groupMoveCommand(row("s2"), "local.New"), [], "nor enter a local group")
+  assert.deepEqual(groupMoveCommand({ id: "s12", label: "misplaced", meta: { group: "Presales", "herdr.machine": "vps" } }, "local.IDV"), [])
+  assert.deepEqual(groupMoveCommand("home", "Presales"), [])
+  assert.deepEqual(groupMoveCommand("", "Presales"), [])
+})
+
+test("renames local groups with persistent display names without touching membership", () => {
+  const state = parseState(line([
+    { id: "home", label: "home" },
+    { id: "s1", label: "idv", meta: { group: "local.IDV" } },
+    { id: "s2", label: "presales", meta: { group: "Presales" } },
+    { id: "s3", label: "token", meta: { group: "local.tokenization", "rex.session": "local" } },
+    { id: "s4", label: "api", meta: { group: "rex.hal-1" } },
+    { id: "s5", label: "orphan", meta: { group: "rex.old-box" } },
+  ], {
+    groups: [
+      { id: "local.tokenization", label: "Tokenization", online: null, new_command: ["bash", "-eo", "pipefail", "-c", "space new --silent --json"], actions: [{ label: "Token settings", command: ["token", "settings"] }] },
+      { id: "rex.hal-1", label: "HAL-1", online: true, new_command: ["/bin/space-rex", "new", "hal-1"], actions: [{ label: "Remove host", command: ["/bin/space-rex", "host", "rm", "hal-1"] }] },
+      { id: "rex.offline", label: "Offline", online: false, new_command: [] },
+    ],
+  }))
+  const row = (id) => state.spaces.find((r) => r.id === id)
+  const names = parseGroupNames(JSON.stringify({
+    "Presales": "Sales",
+    "local.IDV": "Identity",
+    "local.tokenization": "Tokens",
+    "rex.hal-1": "Should be ignored",
+    "": "This computer renamed",
+    "  ": "blank",
+  }))
+  assert.deepEqual(names, { "Presales": "Sales", "local.IDV": "Identity", "local.tokenization": "Tokens" }, "only local nonempty groups persist")
+  assert.deepEqual(parseGroupNames("not json"), {})
+  assert.deepEqual(parseGroupNames("[]"), {})
+  assert.deepEqual(parseGroupNames('{"local.X":3,"local.Y":""}'), {})
+  assert.deepEqual(parseGroupNames(formatGroupNames(names)), names)
+  assert.equal(formatGroupNames({ "rex.hal-1": "Nope", "": "No" }), "")
+  assert.equal(formatGroupNames(names), JSON.stringify({ "Presales": "Sales", "local.IDV": "Identity", "local.tokenization": "Tokens" }), "sorted by id")
+
+  // Labels are keyed by stable id; This computer and provider labels stay as they are.
+  assert.equal(canRenameGroup("Presales"), true)
+  assert.equal(canRenameGroup("local.IDV"), true)
+  assert.equal(canRenameGroup("local.tokenization"), true)
+  assert.equal(canRenameGroup(""), false)
+  assert.equal(canRenameGroup("rex.hal-1"), false)
+  assert.equal(canRenameGroup("herdr.vps"), false)
+  assert.equal(groupDefaultLabel("local.tokenization", state.groups), "Tokenization")
+  assert.equal(groupDefaultLabel("Presales", state.groups), "Presales")
+  assert.equal(groupDefaultLabel("local.tokenization", []), "tokenization")
+  assert.equal(groupLabel("Presales", state.groups, names), "Sales")
+  assert.equal(groupLabel("local.IDV", state.groups, names), "Identity")
+  assert.equal(groupLabel("local.tokenization", state.groups, names), "Tokens")
+  assert.equal(groupLabel("", state.groups, { "": "Nope" }), "This computer")
+  assert.equal(groupLabel("rex.hal-1", state.groups, { "rex.hal-1": "Nope" }), "HAL-1")
+
+  // Sidebar headers, membership, order, folding and `+` commands are unchanged apart from the label.
+  const before = sidebarItems(state.spaces, state.groups, [], "", {})
+  const after = sidebarItems(state.spaces, state.groups, [], "", names)
+  assert.deepEqual(after.map((item) => item.key), before.map((item) => item.key))
+  assert.deepEqual(sidebarSpaces(after).map((r) => r.id), ["home", "s1", "s2", "s3", "s4", "s5"])
+  assert.equal(after.find((x) => x.id === "local.IDV").label, "Identity")
+  assert.equal(after.find((x) => x.id === "Presales").label, "Sales")
+  assert.equal(after.find((x) => x.id === "local.tokenization").label, "Tokens")
+  assert.equal(after.find((x) => x.id === "rex.hal-1").label, "HAL-1", "remote labels aren't overridden")
+  const foldedBefore = sidebarItems(state.spaces, state.groups, ["local.IDV", "rex.hal-1"], "", {})
+  const foldedAfter = sidebarItems(state.spaces, state.groups, ["local.IDV", "rex.hal-1"], "", names)
+  assert.deepEqual(foldedAfter.map((item) => item.key), foldedBefore.map((item) => item.key))
+  assert.equal(foldedAfter.some((x) => x.kind === "space" && x.row.id === "s1"), false, "still folded")
+  const tokenGroup = after.find((x) => x.id === "local.tokenization")
+  assert.deepEqual(canCreateInGroup(tokenGroup), true)
+  assert.deepEqual(groupCreatePlan(tokenGroup), {
+    kind: "command",
+    argv: ["bash", "-eo", "pipefail", "-c", "space new --silent --json"],
+    group: "local.tokenization",
+  })
+  assert.deepEqual(groupCreatePlan(after.find((x) => x.id === "Presales")), {
+    kind: "compose",
+    argv: ["space", "new", "--silent", "--json"],
+    group: "Presales",
+  }, "an unreported renamed group still creates a space in its own id")
+
+  // Picker destinations and duplicate candidates use the display names; provider groups still stay out of local destinations.
+  const choices = groupChoices(state.spaces, state.groups, "", names)
+  assert.deepEqual(choices.map((c) => [c.id, c.label, c.enabled]), [
+    ["", "This computer", false],
+    ["local.tokenization", "Tokens", true],
+    ["Presales", "Sales", true],
+    ["local.IDV", "Identity", true],
+    ["new", "New group…", true],
+  ])
+  assert.deepEqual(groupChoices(state.spaces, state.groups, "rex.hal-1", names).map((c) => [c.id, c.label]), [["rex.hal-1", "HAL-1"]])
+  const existing = existingGroups(state.spaces, state.groups, names)
+  assert.deepEqual(existing.map((g) => [g.id, g.label]), [
+    ["", "This computer"],
+    ["local.tokenization", "Tokens"],
+    ["rex.hal-1", "HAL-1"],
+    ["rex.offline", "Offline"],
+    ["local.IDV", "Identity"],
+    ["Presales", "Sales"],
+    ["rex.old-box", "old-box"],
+  ])
+
+  assert.equal(groupExists("Presales", state.spaces, state.groups), true)
+  assert.equal(groupExists("local.tokenization", state.spaces, state.groups), true)
+  assert.equal(groupExists("rex.hal-1", state.spaces, state.groups), true, "reported remote exists")
+  assert.equal(groupExists("local.Ghost", state.spaces, state.groups), false)
+  assert.equal(groupExists("", state.spaces, state.groups), false)
+  assert.equal(groupExists("rex.hal-1", state.spaces, []), true, "metadata row still exists")
+
+  // Group menus: local groups get Rename group…, provider actions stay, This computer and provider groups can't rename.
+  const renameAction = ["rename-group", "Rename group…"]
+  assert.deepEqual(groupMenuActions(null, "Presales").map((a) => [a.id, a.label]), [renameAction])
+  assert.deepEqual(groupMenuActions(state.groups[0], "local.tokenization").map((a) => [a.id, a.label]), [
+    renameAction,
+    ["group:0", "Token settings"],
+  ])
+  assert.deepEqual(groupMenuActions(state.groups[1], "rex.hal-1").map((a) => [a.id, a.label]), [
+    ["group:0", "Remove host"],
+  ])
+  assert.deepEqual(groupMenuActions(null, "rex.hal-1"), [], "unreported remote has no menu and no rename")
+  assert.deepEqual(groupMenuActions(null, ""), [], "This computer can't be renamed")
+  assert.deepEqual(groupMenuActions({ id: "", actions: [] }, ""), [])
+
+  // Rename validation: trim, one line, max 64, duplicates including hidden/remote groups.
+  assert.deepEqual(validateRenameGroup("Presales", "  Sales  ", state.spaces, state.groups, names), {
+    ok: true, id: "Presales", name: "Sales", unchanged: true, error: "",
+  })
+  assert.deepEqual(validateRenameGroup("Presales", "sales", state.spaces, state.groups, names), {
+    ok: true, id: "Presales", name: "sales", unchanged: false, error: "",
+  }, "case-only rename of the same group is allowed")
+  assert.deepEqual(validateRenameGroup("Presales", "  Renewals  ", state.spaces, state.groups, names), {
+    ok: true, id: "Presales", name: "Renewals", unchanged: false, error: "",
+  })
+  assert.match(validateRenameGroup("Presales", "", state.spaces, state.groups, names).error, /name/i)
+  assert.match(validateRenameGroup("Presales", "   ", state.spaces, state.groups, names).error, /name/i)
+  assert.match(validateRenameGroup("Presales", "a\nb", state.spaces, state.groups, names).error, /one line/)
+  assert.equal(validateRenameGroup("Presales", "x".repeat(65), state.spaces, state.groups, names).ok, false)
+  assert.equal(validateRenameGroup("Presales", "x".repeat(64), state.spaces, state.groups, names).ok, true)
+  assert.match(validateRenameGroup("Presales", "tokens", state.spaces, state.groups, names).error, /already exists/, "renamed local group")
+  assert.match(validateRenameGroup("Presales", "identity", state.spaces, state.groups, names).error, /already exists/)
+  assert.match(validateRenameGroup("Presales", "this computer", state.spaces, state.groups, names).error, /already exists/)
+  assert.match(validateRenameGroup("Presales", "hal-1", state.spaces, state.groups, names).error, /already exists/, "hidden remote group")
+  assert.match(validateRenameGroup("Presales", "offline", state.spaces, state.groups, names).error, /already exists/, "offline provider group")
+  assert.match(validateRenameGroup("Presales", "old-box", state.spaces, state.groups, names).error, /already exists/, "metadata-only remote group")
+  assert.match(validateRenameGroup("", "Anything", state.spaces, state.groups, names).error, /local groups/)
+  assert.match(validateRenameGroup("rex.hal-1", "Anything", state.spaces, state.groups, names).error, /local groups/)
+  assert.match(validateRenameGroup("local.tokenization", "identity", state.spaces, state.groups, names).error, /already exists/)
+  assert.match(validateRenameGroup("local.Ghost", "Anything", state.spaces, state.groups, names).error, /no longer exists/, "stale name doesn't make a group exist")
+  const withoutPresales = state.spaces.filter((r) => r.id !== "s2")
+  assert.match(validateRenameGroup("Presales", "Anything", withoutPresales, state.groups, names).error, /no longer exists/, "deleted group can't be renamed")
+  assert.equal(validateRenameGroup("Presales", "Anything", withoutPresales, state.groups, names).ok, false)
+
+  // A name freed by a rename is reusable without stealing the renamed group's id.
+  const freed = validateNewGroup("Presales", choices, existing, names)
+  assert.deepEqual(freed, { ok: true, id: "local.Presales", name: "Presales", error: "" }, "plain id was free")
+  const tokenReuse = validateNewGroup("tokenization", choices, existing, names)
+  assert.deepEqual(tokenReuse, { ok: true, id: "local.tokenization-2", name: "tokenization", error: "" })
+  assert.deepEqual(validateNewGroup("Tokens", choices, existing, names).ok, false, "current display name still duplicates")
+  assert.equal(uniqueNewGroupId("Team", ["local.Team", "local.Team-2"]), "local.Team-3")
+  assert.match(validateNewGroup("tokens", choices, existing, names).error, /already exists/)
+  assert.match(validateNewGroup("hal-1", choices, existing, names).error, /already exists/)
+  assert.match(validateNewGroup("offline", choices, existing, names).error, /already exists/)
+
+  // Stale display names for groups that no longer exist neither block names nor reserve ids.
+  const stale = { ...names, "local.Ghost": "Old Ghost", "local.Gone": "Gone" }
+  assert.deepEqual(validateNewGroup("Gone", choices, existing, stale), { ok: true, id: "local.Gone", name: "Gone", error: "" })
+  assert.deepEqual(validateNewGroup("Old Ghost", choices, existing, stale), { ok: true, id: "local.Old Ghost", name: "Old Ghost", error: "" })
+  const afterNew = existingGroups([
+    ...state.spaces,
+    { id: "s6", label: "new", meta: { group: tokenReuse.id } },
+  ], state.groups, { ...names, [tokenReuse.id]: tokenReuse.name })
+  assert.equal(afterNew.find((g) => g.id === "local.tokenization-2").label, "tokenization")
+
+  // The state-file writer passes content as argv, never through shell interpolation.
+  const dir = mkdtempSync(join(tmpdir(), "spaces-group-names-"))
+  try {
+    const file = join(dir, "nested", "group-names")
+    const dangerous = "$(touch pwned); `touch pwned2`; echo \"x\" 'y'"
+    const cmd = groupNamesWriteCommand(file, { "local.Evil": dangerous })
+    assert.ok(cmd[2].includes("mktemp") && cmd[2].includes("mv"), "atomic temp-file write")
+    assert.equal(cmd[2].includes(dangerous), false, "name text is data, never part of the script")
+    execFileSync(cmd[0], cmd.slice(1), { cwd: dir })
+    assert.equal(existsSync(join(dir, "pwned")), false)
+    assert.equal(existsSync(join(dir, "pwned2")), false)
+    assert.deepEqual(parseGroupNames(readFileSync(file, "utf8")), { "local.Evil": dangerous })
+    assert.deepEqual(readdirSync(join(dir, "nested")), ["group-names"], "no temp file left behind")
+    const remove = groupNamesWriteCommand(file, {})
+    execFileSync(remove[0], remove.slice(1), { cwd: dir })
+    assert.equal(existsSync(file), false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("creates spaces only in groups that can create one", () => {
+  // Local groups: use a registered newCommand when present, else create a
+  // local space and tag it with the local group's id.
+  assert.equal(canCreateInGroup({ id: "", online: null, newCommand: ["space", "new"] }), true)
+  assert.equal(canCreateInGroup({ id: "Presales", online: null, newCommand: [] }), true)
+  assert.equal(canCreateInGroup({ id: "local.tokenization", online: null, newCommand: [] }), true)
+  assert.equal(canCreateInGroup({ id: "rex.hal-1", online: true, newCommand: ["/bin/space-rex", "new", "hal-1"] }), true)
+  assert.equal(canCreateInGroup({ id: "rex.hal-1", online: true, newCommand: [] }), false, "no local fallback for provider groups")
+  assert.equal(canCreateInGroup({ id: "herdr.vps", online: null, newCommand: [] }), false, "missing/offline provider report")
+  assert.equal(canCreateInGroup({ id: "rex.offline", online: false, newCommand: ["x"] }), false)
+  assert.equal(canCreateInGroup(null), false)
+
+  assert.deepEqual(groupCreatePlan({ id: "", newCommand: ["space", "new"], online: null }),
+    { kind: "command", argv: ["space", "new"], group: "" })
+  assert.deepEqual(groupCreatePlan({ id: "local.tokenization", newCommand: ["bash", "-c", "space new --silent --json"], online: null }),
+    { kind: "command", argv: ["bash", "-c", "space new --silent --json"], group: "local.tokenization" })
+  assert.deepEqual(groupCreatePlan({ id: "Presales", newCommand: [], online: null }),
+    { kind: "compose", argv: ["space", "new", "--silent", "--json"], group: "Presales" })
+  assert.deepEqual(groupCreatePlan({ id: "local.IDV", newCommand: [], online: null }),
+    { kind: "compose", argv: ["space", "new", "--silent", "--json"], group: "local.IDV" })
+  assert.deepEqual(groupCreatePlan({ id: "rex.hal-1", newCommand: ["/bin/space-rex", "new", "hal-1"], online: true }),
+    { kind: "command", argv: ["/bin/space-rex", "new", "hal-1"], group: "rex.hal-1" })
+  assert.deepEqual(groupCreatePlan({ group: "herdr.vps", newCommand: ["/bin/space-herdr", "new", "vps"], online: true }),
+    { kind: "command", argv: ["/bin/space-herdr", "new", "vps"], group: "herdr.vps" })
+  assert.equal(groupCreatePlan({ id: "rex.hal-1", newCommand: [], online: true }), null, "provider missing command: no local space")
+  assert.equal(groupCreatePlan({ group: "herdr.vps", newCommand: [], online: null }), null, "unreported provider: no local space")
+  assert.equal(groupCreatePlan({ id: "", group: "herdr.missing", newCommand: [] }), null, "group field resolved")
+  assert.equal(groupCreatePlan({ id: "rex.offline", newCommand: ["x"], online: false }), null)
+  assert.equal(createdSpaceId('{"version":1,"id":"s7","tab":"s7:1"}'), "s7")
+  assert.equal(createdSpaceId("not json"), "")
+  assert.equal(createdSpaceId('{"id":3}'), "")
+})
+
+test("drags only within the local/remote boundary and preserves remote reorder", () => {
+  const state = parseState(line([
+    { id: "home", label: "home", meta: {} },
+    { id: "s1", label: "app", meta: {} },
+    { id: "s4", label: "token", meta: { group: "local.tokenization" } },
+    { id: "s5", label: "presales", meta: { group: "Presales" } },
+    { id: "s2", label: "api", meta: { group: "rex.hal-1" } },
+    { id: "s3", label: "worker", meta: { group: "rex.hal-1" } },
+    { id: "s6", label: "root", meta: { group: "rex.digitalocean" } },
+    { id: "s7", label: "other-root", meta: { group: "rex.digitalocean" } },
+    { id: "s8", label: "vps", meta: { group: "herdr.vps" } },
+  ], {
+    groups: [
+      { id: "rex.hal-1", label: "HAL-1", online: true, new_command: ["/bin/space-rex", "new", "hal-1"] },
+      { id: "local.tokenization", label: "tokenization", online: null, new_command: ["space", "new"] },
+      { id: "rex.digitalocean", label: "DigitalOcean", online: true, new_command: ["/bin/space-rex", "new", "digitalocean"] },
+      { id: "herdr.vps", label: "VPS", online: false, new_command: ["/bin/space-herdr", "new", "vps"] },
+    ],
+  }))
+  const items = sidebarItems(state.spaces, state.groups, [], "")
+  const at = (key) => items.findIndex((item) => item.key === key)
+  const groupDrop = (fromKey, overKey) => {
+    const plan = groupDropTarget(items, at(fromKey), at(overKey))
+    return [plan.action, plan.to, plan.over, plan.group]
+  }
+  assert.ok(at("group:rex.hal-1") >= 0)
+  assert.ok(at("group:herdr.vps") >= 0)
+
+  // Local -> local works across This computer, reported local.tokenization and
+  // unprefixed Presales, including onto headers/empty rows and home.
+  assert.deepEqual(groupDrop("space:home", "group:rex.hal-1"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "group:local"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "space:home"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s4", "space:home"), ["group", -1, at("space:home"), ""])
+  assert.deepEqual(groupDrop("space:s1", "space:s1"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "group:local.tokenization"), ["group", -1, at("group:local.tokenization"), "local.tokenization"])
+  assert.deepEqual(groupDrop("space:s1", "space:s4"), ["group", -1, at("space:s4"), "local.tokenization"])
+  assert.deepEqual(groupDrop("space:s1", "group:Presales"), ["group", -1, at("group:Presales"), "Presales"])
+  assert.deepEqual(groupDrop("space:s1", "space:s5"), ["group", -1, at("space:s5"), "Presales"])
+  assert.deepEqual(groupDrop("space:s4", "space:s5"), ["group", -1, at("space:s5"), "Presales"])
+
+  // Local -> remote is refused in both directions and across hosts.
+  assert.deepEqual(groupDrop("space:s1", "group:rex.hal-1"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "space:s2"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "group:rex.digitalocean"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "space:s6"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "group:herdr.vps"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s1", "space:s8"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "group:local"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "space:s1"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "space:s4"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "group:rex.digitalocean"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "space:s6"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "group:herdr.vps"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "space:s8"), ["none", -1, -1, ""])
+
+  // Same-group reorder works for local and registered/missing remote groups,
+  // but not to that group's own header or across nested scopes.
+  assert.deepEqual(groupDrop("space:s2", "group:rex.hal-1"), ["none", -1, -1, ""])
+  assert.deepEqual(groupDrop("space:s2", "space:s3"), ["reorder", at("space:s3"), at("space:s3"), "rex.hal-1"])
+  assert.deepEqual(groupDrop("space:s3", "space:s2"), ["reorder", at("space:s2"), at("space:s2"), "rex.hal-1"])
+  assert.deepEqual(groupDrop("space:s6", "space:s7"), ["reorder", at("space:s7"), at("space:s7"), "rex.digitalocean"])
+  assert.deepEqual(groupDrop("space:s1", "space:s4"), ["group", -1, at("space:s4"), "local.tokenization"])
+
+  // A collapsed local group still accepts a local space; a collapsed remote
+  // group doesn't take a local space.
+  const folded = sidebarItems(state.spaces, state.groups, ["local.tokenization", "rex.hal-1"], "")
+  const foldedAt = (key) => folded.findIndex((item) => item.key === key)
+  assert.equal(folded.some((item) => item.key === "space:s4"), false, "collapsed group hides members")
+  assert.equal(folded.some((item) => item.key === "space:s2"), false, "collapsed remote hides members")
+  const localFold = groupDropTarget(folded, foldedAt("space:s1"), foldedAt("group:local.tokenization"))
+  assert.deepEqual([localFold.action, localFold.group], ["group", "local.tokenization"])
+  const remoteFold = groupDropTarget(folded, foldedAt("space:s1"), foldedAt("group:rex.hal-1"))
+  assert.equal(remoteFold.action, "none")
+  // A remote space can still reorder within its own (uncollapsed) group.
+  const expanded = groupDropTarget(items, at("space:s2"), at("space:s3"))
+  assert.equal(expanded.action, "reorder")
+
+  // Nesting still bounds same-group drags to siblings; another local group
+  // can take a nested local space, but a remote group can't.
+  const nested = sidebarItems([
+    { id: "home", label: "home", meta: {}, parent: "" },
+    { id: "p1", label: "p1", meta: {}, parent: "" },
+    { id: "c1", label: "c1", meta: {}, parent: "p1" },
+    { id: "c2", label: "c2", meta: {}, parent: "p1" },
+    { id: "p3", label: "presales", meta: { group: "Presales" }, parent: "" },
+    { id: "p2", label: "p2", meta: { group: "rex.hal-1" }, parent: "" },
+  ], state.groups, [], "")
+  const nestedAt = (key) => nested.findIndex((item) => item.key === key)
+  const nestedPlan = (fromKey, overKey) => groupDropTarget(nested, nestedAt(fromKey), nestedAt(overKey))
+  assert.equal(nestedPlan("space:c1", "space:c2").action, "reorder")
+  assert.equal(nestedPlan("space:c1", "space:c2").to, nestedAt("space:c2"))
+  assert.equal(nestedPlan("space:c1", "space:p1").action, "none")
+  assert.equal(nestedPlan("space:p1", "space:c1").action, "none", "stays before its own children")
+  assert.deepEqual(
+    [nestedPlan("space:c1", "space:p3").action, nestedPlan("space:c1", "space:p3").group],
+    ["group", "Presales"],
+  )
+  assert.equal(nestedPlan("space:c1", "group:rex.hal-1").action, "none")
+
+  // A local-looking header whose space is actually provider-owned (remote
+  // metadata, missing provider) isn't a local drop target.
+  const stray = sidebarItems([
+    { id: "home", label: "home", meta: {} },
+    { id: "s1", label: "app", meta: {} },
+    { id: "r1", label: "stray", meta: { group: "Presales", "herdr.machine": "vps" } },
+  ], state.groups, [], "")
+  const strayAt = (key) => stray.findIndex((item) => item.key === key)
+  assert.equal(groupDropTarget(stray, strayAt("space:s1"), strayAt("group:Presales")).action, "none")
+})
+
+test("sends tabs and windows only within the same host", () => {
+  const rows = rowsOf([
+    { id: "home", label: "home" },
+    { id: "local", label: "local" },
+    { id: "token", label: "token", meta: { group: "local.tokenization", "rex.session": "local" } },
+    { id: "presales", label: "presales", meta: { group: "Presales" } },
+    { id: "rex-a", label: "rex-a", meta: { group: "rex.hal-1", "rex.host": "hal-1" } },
+    { id: "rex-a2", label: "rex-a2", meta: { group: "rex.hal-1" } },
+    { id: "rex-d", label: "rex-d", meta: { group: "rex.digitalocean" } },
+    { id: "rex-d2", label: "rex-d2", meta: { group: "rex.digitalocean" } },
+    { id: "herdr", label: "herdr", meta: { group: "herdr.vps", "herdr.machine": "vps" } },
+    { id: "stray", label: "stray", meta: { "rex.host": "digitalocean" } },
+  ])
+  const at = (id) => rows.find((r) => r.id === id)
+
+  // Local-to-local works across This computer and local groups; local Rex
+  // sessions stay local.
+  for (const to of ["home", "local", "token", "presales"]) {
+    assert.equal(canSendBetween(at("local"), at(to)), to === "local" ? false : true, "local -> " + to)
+  }
+  assert.equal(canSendBetween(at("token"), at("presales")), true)
+  // Remote spaces only send to the same host.
+  assert.equal(canSendBetween(at("rex-d"), at("rex-d2")), true, "same remote host")
+  assert.equal(canSendBetween(at("rex-a"), at("rex-a2")), true)
+  assert.equal(canSendBetween(at("rex-d"), at("stray")), true, "metadata-only same host")
+  assert.equal(canSendBetween(at("rex-d"), at("rex-a")), false, "different remote hosts")
+  assert.equal(canSendBetween(at("rex-d"), at("herdr")), false, "different providers/hosts")
+  assert.equal(canSendBetween(at("rex-d"), at("home")), false, "remote -> local")
+  assert.equal(canSendBetween(at("local"), at("rex-d")), false, "local -> remote")
+  assert.equal(canSendBetween(at("rex-d"), at("rex-d")), false, "same space")
+
+  // Move picker destinations for a local space exclude every remote space;
+  // for a remote space they include only its own host.
+  assert.deepEqual(sendTargets(rows, "local").map((r) => r.id), ["home", "token", "presales"])
+  assert.deepEqual(sendTargets(rows, "token").map((r) => r.id), ["home", "local", "presales"])
+  assert.deepEqual(sendTargets(rows, "rex-d").map((r) => r.id), ["rex-d2", "stray"])
+  assert.deepEqual(sendTargets(rows, "rex-a").map((r) => r.id), ["rex-a2"])
+  assert.deepEqual(sendTargets(rows, "herdr"), [])
+  assert.deepEqual(sendTargets(rows, "missing"), [])
 })
 
 test("adds hosts through the providers that offer it", () => {
@@ -957,15 +1487,15 @@ test("parses custom menu entries and inserts them before Close", () => {
 
   // Local non-worktree space: sees Open folder (0) and New worktree (1), not Remove worktree (2).
   const spaceMenu = rowActions(state.spaces[1], state.menu.space)
-  assert.deepEqual(spaceMenu.map((a) => a.id), ["rename", "icon", "custom:0", "custom:1", "close"])
-  assert.equal(spaceMenu[2].label, "Open folder")
-  assert.equal(spaceMenu[2].icon, "󰉋")
-  assert.equal(spaceMenu[2].separatorBefore, false)
-  assert.equal(spaceMenu[3].label, "New worktree")
-  assert.equal(spaceMenu[3].icon, "")
-  assert.equal(spaceMenu[4].separatorBefore, true)
+  assert.deepEqual(spaceMenu.map((a) => a.id), ["rename", "icon", "move-group", "custom:0", "custom:1", "close"])
+  assert.equal(spaceMenu[3].label, "Open folder")
+  assert.equal(spaceMenu[3].icon, "󰉋")
+  assert.equal(spaceMenu[3].separatorBefore, false)
+  assert.equal(spaceMenu[4].label, "New worktree")
+  assert.equal(spaceMenu[4].icon, "")
+  assert.equal(spaceMenu[5].separatorBefore, true)
 
-  // Remote worktree space: skips Open folder (0), keeps original indices 1 and 2 for New/Remove worktree.
+  // Remote worktree space: skips Open folder (0), keeps original indices 1 and 2 for New/Remove worktree, and has no Move to group.
   const wtMenu = rowActions(state.spaces[2], state.menu.space)
   assert.deepEqual(wtMenu.map((a) => a.id), ["rename", "icon", "custom:1", "custom:2", "close"])
   assert.equal(wtMenu[3].label, "Remove worktree")
@@ -997,7 +1527,7 @@ test("parses custom menu entries and inserts them before Close", () => {
   const skipped = parseState(line([{ id: "s1", label: "app", windows: 1 }], {
     menu: { space: [{ label: "" }, { label: "After blank" }] },
   }))
-  assert.equal(rowActions(skipped.spaces[0], skipped.menu.space)[2].id, "custom:1")
+  assert.equal(rowActions(skipped.spaces[0], skipped.menu.space)[3].id, "custom:1")
 })
 
 test("nests spaces one level, and drags them as Spaces orders them", () => {

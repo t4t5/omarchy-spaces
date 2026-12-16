@@ -68,6 +68,17 @@ Scope {
     return list ? list.dropAt(x, y) : { over: false, space: "" }
   }
 
+  // A sidebar space row a dragged window can land on: another space on the
+  // same host as this one (any local space, or the same remote host), never
+  // across the local/remote boundary or between hosts.
+  function canDropOn(spaceId) {
+    if (!spaceId || spaceId === root.here.space) return false
+    var rows = root.now.spaces || []
+    var from = rows.find(function(row) { return row.id === root.here.space }) || null
+    var to = rows.find(function(row) { return row.id === spaceId }) || null
+    return Spaces.canSendBetween(from, to)
+  }
+
   function setDragTag(address, on) {
     if (!address || !/^0x[0-9a-fA-F]+$/.test(address)) return
     var tag = (on ? "+" : "-") + root.dragTag
@@ -116,7 +127,7 @@ Scope {
     root.hoverX = spot.x
     root.hoverY = spot.y
     root.overSidebar = hit.over
-    root.hoverSpace = hit.space && hit.space !== root.here.space ? hit.space : ""
+    root.hoverSpace = root.canDropOn(hit.space) ? hit.space : ""
     root.applyFade(hit.over)
   }
 
@@ -138,7 +149,7 @@ Scope {
       if (root.dragId === cmd.id) root.clearDrag()
       else root.setDragTag(cmd.address, false)
       var hit = root.dropAt(cmd.monitor, cmd.x, cmd.y)
-      if (hit.space && hit.space !== root.here.space) {
+      if (root.canDropOn(hit.space)) {
         Quickshell.execDetached(["space", "window", "send", hit.space, "--window", cmd.address, "--silent"])
       }
     } else if (cmd.action === "cancel") {

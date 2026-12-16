@@ -119,6 +119,14 @@ Item {
     controller: controllerItem
   }
 
+  GroupPicker {
+    controller: controllerItem
+  }
+
+  GroupRename {
+    controller: controllerItem
+  }
+
   WindowDrag {
     id: windowDragItem
     watch: watchItem

@@ -5168,6 +5168,58 @@ fn meta_round_trips_through_ls_and_restore() {
 }
 
 #[test]
+fn moving_between_sidebar_groups_changes_only_group_meta() {
+    let env = Env::new();
+    let app = env.dir("app");
+    let api = env.dir("api");
+    let notes = env.dir("notes");
+    env.add_terminal("s1:1", &app);
+    env.add_terminal("s2:1", &api);
+    env.add_terminal("s3:1", &notes);
+
+    // Provider links and other metadata stay when a space is moved visually
+    // between groups, using the same argv the sidebar runs.
+    env.ok(&["meta", "set", "-s", "s1", "rex.session", "keep-me"]);
+    env.ok(&["meta", "set", "-s", "s1", "group", "local.tokenization"]);
+    env.ok(&["meta", "set", "-s", "s2", "group", "local.tokenization"]);
+
+    let list: Value = serde_json::from_str(&env.ok(&["ls", "--json"])).unwrap();
+    let spaces = list["spaces"].as_array().unwrap();
+    let s1 = spaces.iter().find(|s| s["id"] == "s1").unwrap();
+    assert_eq!(s1["meta"]["group"], "local.tokenization");
+    assert_eq!(s1["meta"]["rex.session"], "keep-me");
+    let order: Vec<&str> = spaces
+        .iter()
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    let at = |id: &str| order.iter().position(|x| *x == id).unwrap();
+    assert_eq!(order[0], "home");
+    assert_eq!(at("s1").abs_diff(at("s2")), 1, "grouped together");
+    assert!(at("s3") < at("s1"), "unmoved local space stays first");
+
+    // A custom name with spaces is opaque metadata too; moving it to This
+    // computer removes only `group`.
+    env.ok(&["meta", "set", "-s", "s3", "group", "local.My Group"]);
+    env.ok(&["meta", "rm", "-s", "s1", "group"]);
+    let list: Value = serde_json::from_str(&env.ok(&["ls", "--json"])).unwrap();
+    let s1 = list["spaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s1")
+        .unwrap();
+    assert!(s1["meta"].get("group").is_none());
+    assert_eq!(s1["meta"]["rex.session"], "keep-me");
+    let s3 = list["spaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "s3")
+        .unwrap();
+    assert_eq!(s3["meta"]["group"], "local.My Group");
+}
+
+#[test]
 fn events_come_from_the_watch_and_agree_with_it() {
     use std::time::Duration;
 

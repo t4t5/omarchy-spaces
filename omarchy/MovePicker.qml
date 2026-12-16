@@ -40,7 +40,7 @@ PanelWindow {
       if (!controller.menuTab) return ""
       if (controller.menuTab.windows === 0) return "Nothing is open on this tab"
     }
-    if (root.targets.length === 0) return "There are no other spaces"
+    if (root.targets.length === 0) return "There are no other spaces it can move to"
     return root.shown.length === 0 ? "No space matches “" + root.query.trim() + "”" : ""
   }
 
