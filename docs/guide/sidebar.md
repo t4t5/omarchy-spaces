@@ -18,22 +18,37 @@ Right-click a space to give its badge an icon in place of its letters: a Nerd Fo
 
 ## Groups
 
-When session providers report sidebar groups, or spaces have `meta.group`, the sidebar groups them under collapsible headers: **This computer** for ungrouped spaces, one header per local group, and one per provider group. Click a header to fold or unfold its spaces; keys still go to folded spaces.
+Group related spaces so you can fold them away together. In this example, `api` and `docs` move into **Platform**. `website` stays under **This computer**. All three keep their windows and running sessions.
 
-Local groups are **This computer**, unprefixed groups such as `Presales`, and the reserved `local.*` namespace, including `local.tokenization` and any group made with **New group…**. Provider groups have `<provider>.<name>` ids such as `rex.digitalocean` or `herdr.vps`. They stay separate from local groups even when the provider is offline or isn't reporting the group.
+![Before: home, api, docs and website in one list. After: api and docs under Platform, with home and website under This computer.](../../assets/sidebar-groups.png)
 
-- **Move to group:** right-click a local space (anything but `home`) and pick **Move to group…**. Choose **This computer**, an existing local group (including groups such as `local.tokenization` and groups no provider is currently reporting), or **New group…**, type a name and press Enter. Names are trimmed, must fit on one line, and duplicates are refused; Escape or clicking outside closes the picker without changing anything. Provider-owned spaces have no **Move to group** action, and provider groups never appear in the picker.
-- **Drag and drop:** drag a local space onto another local group's header, empty row, or any member row to move it there, including onto a folded group's header. Dragging within its own group still reorders it as before, keeping nested spaces with their parent. Provider-owned spaces keep that same-group reordering, but never drop into another group, another host, or a local group; local spaces likewise can't drop onto provider groups or spaces.
-- **New space in a group:** every header has **+**. For a local group, a reported `new_command` runs if present; otherwise Spaces creates a local space, sets its `meta.group` to the group (or creates it on **This computer**), and goes there. For a provider group, **+** only runs that group's registered `new_command`: a provider group with no command, or one reported offline, keeps **+** visible but disabled and never falls back to creating a local space there.
-- **Rename group:** right-click a local group header (expanded or collapsed), or one reported locally such as `local.tokenization`, and pick **Rename group…**. The field starts with the current name selected: type to replace it, or press Right/End to append; Enter saves, and Escape or clicking outside cancels. Names are trimmed, must fit on one line and be at most 64 characters, and duplicates are refused case-insensitively, including **This computer**, provider groups and offline or metadata-only groups, so a hidden remote name can't be reused. Renaming the same group to a different case is allowed, and saving its unchanged name does nothing. **This computer** and provider groups (`rex.*`, `herdr.*`, …) have no rename action; provider actions on a group's header stay as they were.
+### Create your first group
 
-Renaming changes only the group's display name, stored by its stable group id in `$XDG_STATE_HOME/omarchy-spaces/group-names` (`~/.local/state/omarchy-spaces/group-names` by default), so it survives restarts and is shared by the sidebar on every monitor and the **Move to group…** picker. Writes go to a temporary file and are renamed into place, so an interrupted save leaves the previous names intact. It doesn't change spaces' membership or order, folding, `meta.group`, provider commands, or remote groups, and local group ids (and `+` commands) stay the same. A renamed group's old name is free to use again; creating a new group with it gets a fresh id (`local.<name>-2`, …) if the old id is still in use and keeps the typed name as its display label only after the space move succeeds. The name file is loaded once before any rename can be saved. Entries for groups that are temporarily or permanently gone are kept rather than pruned on startup/restore (so a restored group keeps its name), but they don't make a group exist, don't block duplicate names, and don't reserve ids; reusing an id replaces or clears its stale name.
+1. Right-click `api` and choose **Move to group…** → **New group…**.
+2. Type `Platform` and press **Enter**. The sidebar now shows two headers.
+3. Drag `docs` onto **Platform**, or right-click `docs` and choose **Move to group…** → **Platform**.
 
-Moving a local space changes only its `meta.group` (removing it for **This computer**), so it persists across reloads and keeps other metadata, provider links, and the original session where it is. It is a visual placement move between local groups, not a remote retarget. New groups are named `local.<name>` and live in the metadata of their spaces.
+![The space menu offers Move to group. The group header menu offers Rename group.](../../assets/sidebar-group-actions.png)
 
-Moving a tab or window between spaces is also limited to the same host: the tab/window picker and dropping a dragged window on a sidebar space offer all local spaces (across local groups) for a local source, or only spaces of the same provider host for a remote source. A local tab can't be sent to a provider space such as `rex.digitalocean`, nor a remote one to this computer or another host.
+### Manage a group
 
-The isolation rules live in Spaces' sidebar helpers (`omarchy/Spaces.mjs`) and don't change the `space meta`, `space tab send`, or `space window send` CLI commands.
+- **Add a space:** click **+** beside the group name to open a new space there.
+- **Rename:** right-click the header, even when folded, and choose **Rename group…**. Type over the selected name and press **Enter** to save or **Esc** to cancel. Use a unique name of up to 64 characters. You can reuse the old name.
+- **Fold or expand:** click the header. Keyboard shortcuts still reach folded spaces.
+- **Move or reorder:** drop a space on another local group's header or one of its spaces. A folded header works too. Drag within a group to reorder.
+- **Ungroup:** choose **Move to group…** → **This computer**. A group you created disappears when its last space leaves. `home` always stays under **This computer**.
+
+### Remote hosts
+
+**This computer** and remote hosts can't be renamed. Remote groups don't appear in **Move to group…** or accept local drops. You can reorder spaces on the same host. The sidebar only lets you send tabs and windows between spaces on the same host, including across local groups.
+
+On a remote header, **+** runs the provider's creation command. It's disabled when the host is offline or the command is missing. See [session providers](../internals/session-providers.md) for how hosts supply these actions.
+
+### How names are saved
+
+Moving a space changes its `meta.group`. Renaming changes only the display name, so the group's ID, order, folded state and **+** action stay the same. Names persist across restarts and monitors in `$XDG_STATE_HOME/omarchy-spaces/group-names` (by default `~/.local/state/omarchy-spaces/group-names`). Saved names let restored groups recover their labels without reserving names or IDs for absent groups.
+
+Groups created in the sidebar use `local.*` IDs. Unprefixed IDs are also local. Other dotted IDs such as `rex.hal-1` belong to providers. The sidebar's host restrictions don't change the [CLI](cli.md).
 
 ## The logo
 
