@@ -308,8 +308,8 @@ export function findTab(state, id) {
   return null
 }
 
-// What an agent is doing, least to most in need of you; "" when idle.
-const STATUSES = ["", "working", "done", "waiting"]
+// What an agent is doing; "" when idle.
+const STATUSES = ["", "working", "waiting", "done"]
 
 function status(value) {
   return STATUSES.includes(value) ? value : ""

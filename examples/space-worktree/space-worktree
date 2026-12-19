@@ -7,7 +7,8 @@
 # Usage:
 #   space-worktree [branch [base]]   go to branch's worktree, checking it out in a new space
 #                                    if it isn't out yet (asks for the branch)
-#   space-worktree rm [-f|--force]   close this space and remove its worktree
+#   space-worktree rm [-f|--force]   close this space and remove its worktree (asks
+#                                    first if it has changes, unless --force)
 #
 # It runs git where the space is, through the space's `meta.exec` when it's on
 # another machine. Run space-git too, to nest worktree spaces under their
@@ -43,6 +44,23 @@ fail() {
   local msg
   msg=$(awk 'NF { line = $0 } END { print line }' "$err_file")
   die "${msg:-$1}"
+}
+
+# Asks whether to remove worktree $1 though $2 files in it have changes: in the
+# terminal, else from a menu.
+confirm_discard() {
+  local name=$1 count=$2 files=files answer
+  ((count == 1)) && files=file
+  if [[ -t 0 ]]; then
+    read -rp "$name has $count changed $files. Remove it anyway? [y/N] " answer || return 1
+    [[ $answer == [yY]* ]]
+  elif command -v omarchy-menu-select >/dev/null 2>&1; then
+    answer=$(omarchy-menu-select "Remove $name? $count changed $files will be lost" \
+      "Remove anyway" "Keep it" -- --width 420) || return 1
+    [[ $answer == "Remove anyway" ]]
+  else
+    die "It has changes: pass --force to remove it anyway"
+  fi
 }
 
 # Goes to the space already on worktree $1 (in this space's group), or opens a
@@ -148,13 +166,19 @@ list=$(git worktree list --porcelain)
 if printf "%s\n" "$list" | awk -v t="worktree $top" '\''$0 == t { f = 1; next } /^$/ { f = 0 } f && /^locked/ { found = 1 } END { exit !found }'\''; then
   echo "This worktree is locked" >&2; exit 1
 fi
-if [ "$1" != 1 ] && [ -n "$(git --no-optional-locks status --porcelain | head -c1)" ]; then
-  echo "It has changes: pass --force to remove it anyway" >&2; exit 1
+changes=0
+if [ "$1" != 1 ]; then
+  changes=$(git --no-optional-locks status --porcelain | awk '\''END { print NR }'\'')
 fi
 printf "%s\n" "$top"
-printf "%s\n" "$list" | sed -n "1s/^worktree //p"'
+printf "%s\n" "$list" | sed -n "1s/^worktree //p"
+printf "%s\n" "$changes"'
   out=$(there "$space_dir" "$check" "$force" 2>"$err_file") || fail "can't remove this worktree"
   mapfile -t lines <<<"$out"
+  if [[ $force != 1 && ${lines[2]:-0} != 0 ]]; then
+    confirm_discard "$(basename "${lines[0]}")" "${lines[2]}" || exit 0
+    force=1
+  fi
   # Apart from this process, which may be running in a terminal of the space
   # it closes.
   setsid -f "$0" __finish-rm "$space_id" "${lines[0]}" "${lines[1]}" "$force" "$prefix" \

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use space_session::GroupReport;
 
+use crate::agent;
 use crate::browser;
 use crate::context;
 use crate::folder::Folder;
@@ -468,7 +469,14 @@ pub(crate) fn live_from_with_reports(
             .entry(window.space.clone())
             .or_default()
             .push(window.address.clone());
-        if let Some(shell) = shell(window) {
+        if let Some(mut shell) = shell(window) {
+            // Some agents say they're waiting for you only in their title,
+            // which is the window's as it is now, not as the shell was read.
+            if let (Some(agent), Some(conversation)) = (&mut shell.agent, &shell.conversation)
+                && agent::asks(conversation, &window.title)
+            {
+                agent.word = "waiting".into();
+            }
             terminals
                 .entry(window.space.clone())
                 .or_default()
@@ -483,6 +491,7 @@ pub(crate) fn live_from_with_reports(
             window_reports.insert(window.address.clone(), rep);
         }
     }
+    tell_apart(&mut terminals);
     // Oldest first, as far as Hyprland lets us tell: by tab, then process.
     for list in terminals.values_mut() {
         list.sort_by_key(|t| (t.tab, t.pid));
@@ -501,6 +510,29 @@ pub(crate) fn live_from_with_reports(
     }
 }
 
+/// Agents in one folder can all be taken to be in the same conversation, when
+/// nothing says which is whose (`agent/codex.rs`). What it's doing is then
+/// only some of theirs, so each one's own title says whether it's working.
+fn tell_apart(terminals: &mut BTreeMap<String, Vec<Terminal>>) {
+    let mut held: HashMap<(String, String), usize> = HashMap::new();
+    let key = |c: &agent::Conversation| (c.agent.clone(), c.id.clone());
+    for terminal in terminals.values().flatten() {
+        if let Some(conversation) = &terminal.shell.conversation {
+            *held.entry(key(conversation)).or_default() += 1;
+        }
+    }
+    for terminal in terminals.values_mut().flatten() {
+        if let (Some(agent), Some(conversation)) =
+            (&mut terminal.shell.agent, &terminal.shell.conversation)
+            && held[&key(conversation)] > 1
+            && agent.word != "waiting"
+            && let Some(works) = agent::works(conversation, &terminal.title)
+        {
+            agent.word = if works { "working" } else { "idle" }.into();
+        }
+    }
+}
+
 /// What Hyprland said, and what was made of it.
 pub(crate) type Seen = (Snapshot, Live);
 
@@ -508,7 +540,7 @@ pub(crate) fn inspect(hypr: &Hypr) -> Result<Seen> {
     let snapshot = snapshot(hypr)?;
     let mut live = live_from_with_reports(
         &snapshot,
-        |window| terminal::shell(window.place, None),
+        |window| terminal::shell(window.place, None, &window.title),
         |window| terminal::window_report(window.place),
     );
     live.apply_reports(
@@ -557,8 +589,8 @@ pub struct Row {
     pub left_at: u64,
     /// Its terminal windows, oldest first. Empty without Hyprland.
     pub terminals: Vec<TerminalRow>,
-    /// What most needs you among the agents in its windows, if any is
-    /// working, done or waiting.
+    /// The greatest `Status` of the agents in its windows, if any is working,
+    /// waiting or done.
     pub status: Option<Status>,
     /// The names you gave its tabs, by what their workspaces are numbered.
     pub tabs: BTreeMap<u8, String>,
@@ -950,6 +982,21 @@ pub(crate) fn load_rows(hypr: Option<&Hypr>) -> Result<(Vec<Row>, Option<Seen>)>
     Ok((rows, live))
 }
 
+/// The spaces, in their order, for going to one: which Hyprland has and which
+/// are remembered, without looking into their terminals or saving anything. A
+/// keypress waits for this, and where you go doesn't depend on what runs
+/// there. What's in the rows about terminals and agents is left empty, and an
+/// unnamed space is called after the folder last saved, so to find one by
+/// what it's called, use `load_rows`.
+pub(crate) fn load_spaces(hypr: &Hypr) -> Result<Vec<Row>> {
+    let live = live_from_with_reports(&snapshot(hypr)?, |_| None, |_| None);
+    let state_dir = paths::state_dir();
+    let mut store = Store::load(&state_dir)?;
+    let last = Last::load(&state_dir)?;
+    let groups = space_session::list_live_groups(&paths::groups_dir(), false);
+    Ok(rows(&mut store, Some(&live), &last, &groups))
+}
+
 /// `load_rows`, with the store it read still locked, to change it further.
 /// The windows and their terminals are read before it's locked, so a slow one
 /// holds up only this command.
@@ -1094,6 +1141,71 @@ mod tests {
                 restore: None,
             },
         }
+    }
+
+    #[test]
+    fn codex_does_what_its_title_says() {
+        let window = |address: &str, title: &str| SpaceWindow {
+            address: address.into(),
+            place: terminal::Place {
+                pid: 1,
+                nth: 0,
+                of: 1,
+            },
+            space: "s1".into(),
+            tab: Some(1),
+            class: "kitty".into(),
+            title: title.into(),
+            rect: Default::default(),
+            floating: false,
+            fullscreen: 0,
+            grouped: vec![],
+            focus: 0,
+        };
+        let snapshot = Snapshot {
+            space_windows: vec![
+                window("0xa", "[ ! ] Action Required | Fix the login form | webapp"),
+                window("0xb", "Fix the login form | webapp"),
+                // Taken to be in the same conversation, for want of better.
+                window("0xc", "⠋ Add a sign-up page | webapp"),
+                window("0xd", "Update the docs | webapp"),
+            ],
+            ..Default::default()
+        };
+        let codex = |window: &SpaceWindow| {
+            let mut shell = terminal("", 1, 1, "/").shell;
+            shell.agent = Some(terminal::Agent::new("1/2", "working"));
+            let id = match window.address.as_str() {
+                "0xa" => "be6fb713-2beb-4233-86c2-266ee407ec56",
+                "0xb" => "be6fb713-2beb-4233-86c2-266ee407ec57",
+                _ => "be6fb713-2beb-4233-86c2-266ee407ec58",
+            };
+            shell.conversation = Some(crate::agent::Conversation {
+                agent: "codex".into(),
+                id: id.into(),
+                folder: "/".into(),
+            });
+            Some(shell)
+        };
+        let live = live_from_with_reports(&snapshot, codex, |_| None);
+        let words: Vec<_> = live.terminals["s1"]
+            .iter()
+            .map(|t| {
+                (
+                    t.address.as_str(),
+                    t.shell.agent.as_ref().unwrap().word.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("0xa", "waiting"),
+                ("0xb", "working"),
+                ("0xc", "working"),
+                ("0xd", "idle"),
+            ]
+        );
     }
 
     #[test]

@@ -27,11 +27,19 @@ fn is_uuid(id: &str) -> bool {
 struct Adapter {
     /// What conversations are saved under.
     name: &'static str,
-    /// What a process notes about itself, if it's this agent's.
-    noted: fn(&Process) -> Option<Noted>,
+    /// What a process notes about itself, if it's this agent's. Its terminal's
+    /// title, empty when it isn't known, is for one that can't tell its
+    /// conversation otherwise.
+    noted: fn(&Process, &str) -> Option<Noted>,
     /// The command that picks up the conversation with this id, or `None` if
     /// it can't be one.
     resume: fn(&str) -> Option<String>,
+    /// Whether its terminal's title says it's waiting for you, for one that
+    /// says so only there.
+    asks: fn(&str) -> bool,
+    /// Whether its terminal's title says it's working, for one whose
+    /// conversation can be a guess (`works`).
+    works: Option<fn(&str) -> bool>,
 }
 
 /// A conversation to go on with. What runs is made from its id, which is
@@ -106,10 +114,30 @@ impl Process {
     }
 }
 
-/// What the process `pid` notes about itself, if it's an agent we can tell.
-pub fn noted(pid: u32) -> Option<(Process, Noted)> {
+/// Whether the agent of `conversation`, in a terminal titled `title`, is
+/// waiting for you, as only its title says.
+pub fn asks(conversation: &Conversation, title: &str) -> bool {
+    ADAPTERS
+        .iter()
+        .find(|adapter| adapter.name == conversation.agent)
+        .is_some_and(|adapter| (adapter.asks)(title))
+}
+
+/// Whether the agent of `conversation`, in a terminal titled `title`, is
+/// working, as its title says. `None` for an agent that always knows its own
+/// conversation, and so what it's doing without its title.
+pub fn works(conversation: &Conversation, title: &str) -> Option<bool> {
+    let adapter = ADAPTERS
+        .iter()
+        .find(|adapter| adapter.name == conversation.agent)?;
+    Some((adapter.works?)(title))
+}
+
+/// What the process `pid`, in a terminal titled `title`, notes about itself,
+/// if it's an agent we can tell.
+pub fn noted(pid: u32, title: &str) -> Option<(Process, Noted)> {
     let process = Process::read(pid)?;
-    let noted = ADAPTERS.iter().find_map(|a| (a.noted)(&process))?;
+    let noted = ADAPTERS.iter().find_map(|a| (a.noted)(&process, title))?;
     Some((process, noted))
 }
 

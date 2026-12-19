@@ -2544,6 +2544,32 @@ fn an_empty_space_whose_left_on_tab_ended_earlier_keeps_no_wrong_name() {
 }
 
 #[test]
+fn going_to_a_space_does_not_read_the_terminals() {
+    let env = Env::new();
+    let terminal = env.add_terminal("s1:1", &env.dir("ren"));
+    env.add_terminal("s2:1", &env.dir("mail"));
+    env.ls_json();
+    let before = stored(&env);
+
+    // Reading them would save the folder it's in now.
+    env.cd(&terminal, &env.dir("elsewhere"));
+    for (args, lands) in [
+        (&["go", "s1"][..], "s1:1"),
+        (&["next"], "s2:1"),
+        (&["prev"], "s1:1"),
+        (&["go", "--nth", "2"], "s2:1"),
+    ] {
+        env.ok(args);
+        assert_eq!(env.active(), lands, "{args:?}");
+        assert_eq!(stored(&env), before, "{args:?}");
+    }
+
+    // What it's called now takes reading them.
+    env.ok(&["go", "elsewhere"]);
+    assert_eq!(env.active(), "s1:1");
+}
+
+#[test]
 fn home_does_not_keep_a_tab_name_when_it_empties() {
     let env = Env::new();
     let mail = env.add_window("3");
@@ -2552,6 +2578,7 @@ fn home_does_not_keep_a_tab_name_when_it_empties() {
     env.ok(&["tab", "rename", "home:3", "mail"]);
     env.ok(&["go", "ren"]);
     env.close_window(&mail);
+    env.ls_json();
 
     env.ok(&["go", "home"]);
     assert_eq!(env.tab_names(0), json!({}));

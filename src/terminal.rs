@@ -153,7 +153,7 @@ pub fn places(clients: &[hypr::Client]) -> HashMap<String, Place> {
 /// The folder a terminal window's shell is in, or `None` when the window isn't
 /// a terminal or is an attached provider without a local folder.
 pub fn shell_folder(place: Place) -> Option<Folder> {
-    let shell = shell(place, None)?;
+    let shell = shell(place, None, "")?;
     shell.launch_folder().map(Folder::here)
 }
 
@@ -272,8 +272,9 @@ pub fn window_report(place: Place) -> Option<WindowReport> {
 }
 
 /// A window's shell, or `None` when the window isn't a terminal. `before` is
-/// its process, when it was last read.
-pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
+/// its process, when it was last read. `title` is the window's, which says
+/// which conversation some agents are in.
+pub fn shell(place: Place, before: Option<u32>, title: &str) -> Option<Shell> {
     let entry = in_place(&shells(place.pid), place, before)?;
     let shell = entry.pid;
     if let Some(fake) = fakes() {
@@ -364,7 +365,7 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
         space_session::read_window_report(&windows_dir, shell, &stat.started.to_string());
     if let Some(rep) = shell_report {
         reports.push(rep);
-        return Some(reported_shell(shell, shell, &reports));
+        return Some(reported_shell(shell, shell, &reports, title));
     }
     let known = space_session::parse_etc_shells(
         &std::fs::read_to_string("/etc/shells").unwrap_or_default(),
@@ -383,7 +384,7 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
             space_session::read_window_report(&windows_dir, fg, &fg_stat.started.to_string())
     {
         reports.push(rep);
-        return Some(reported_shell(shell, fg, &reports));
+        return Some(reported_shell(shell, fg, &reports, title));
     }
 
     let combined = combine_reports(&reports);
@@ -396,7 +397,10 @@ pub fn shell(place: Place, before: Option<u32>) -> Option<Shell> {
         Some(dir) => dir,
         None => std::fs::canonicalize(format!("/proc/{shell}/cwd")).ok()?,
     };
-    let noted = combined.foreground_pid.or(program).and_then(agent::noted);
+    let noted = combined
+        .foreground_pid
+        .or(program)
+        .and_then(|pid| agent::noted(pid, title));
     let folder_source = if is_shell || noted.is_some() || combined.folder.is_some() {
         FolderSource::Local
     } else {
@@ -443,7 +447,7 @@ fn report_folder_source(
 
 /// A `Shell` from a window's reports, outermost first, when the shell or its
 /// foreground process wrote one.
-fn reported_shell(shell_pid: u32, inner_pid: u32, reports: &[WindowReport]) -> Shell {
+fn reported_shell(shell_pid: u32, inner_pid: u32, reports: &[WindowReport], title: &str) -> Shell {
     let combined = combine_reports(reports);
     let reported_folder = combined.folder.as_deref().map(Folder::here);
     let checkout = combined.checkout.as_deref().map(Folder::here);
@@ -458,7 +462,9 @@ fn reported_shell(shell_pid: u32, inner_pid: u32, reports: &[WindowReport]) -> S
     let noted = if combined.remote {
         None
     } else {
-        combined.foreground_pid.and_then(agent::noted)
+        combined
+            .foreground_pid
+            .and_then(|pid| agent::noted(pid, title))
     };
     let agent = noted
         .as_ref()
@@ -641,7 +647,7 @@ fn is_session_tty(pid: u32, stat: &Stat) -> bool {
 }
 
 fn is_shell(pid: u32, stat: &Stat, shells: &[String]) -> bool {
-    is_session_tty(pid, stat) && (is_shell_binary(pid, shells) || agent::noted(pid).is_some())
+    is_session_tty(pid, stat) && (is_shell_binary(pid, shells) || agent::noted(pid, "").is_some())
 }
 
 /// Whether `pid` runs one of the shells `/etc/shells` lists.
@@ -819,7 +825,7 @@ mod tests {
         // This test process's children aren't session-leading shells.
         for pid in [std::process::id(), u32::MAX] {
             let place = Place { pid, nth: 0, of: 1 };
-            assert_eq!(shell(place, None), None);
+            assert_eq!(shell(place, None, ""), None);
         }
     }
 
@@ -943,7 +949,7 @@ mod tests {
         inner.restore = Some(inner_restore.clone());
 
         // The outermost restore wins; the innermost report, everything else.
-        let shell = reported_shell(10, 42, &[outer.clone(), inner.clone()]);
+        let shell = reported_shell(10, 42, &[outer.clone(), inner.clone()], "");
         assert_eq!(shell.pid, 10);
         assert_eq!(shell.inner_pid, Some(9001));
         assert_eq!(
@@ -962,7 +968,7 @@ mod tests {
         // When outer has no restore, inner's restore counts.
         let mut outer_no_restore = outer;
         outer_no_restore.restore = None;
-        let shell = reported_shell(10, 42, &[outer_no_restore, inner.clone()]);
+        let shell = reported_shell(10, 42, &[outer_no_restore, inner.clone()], "");
         assert_eq!(shell.restore, Some(inner_restore));
 
         // Startup state without `folder`/`checkout` falls back to launch cwd,
@@ -970,7 +976,7 @@ mod tests {
         let mut connecting = inner.clone();
         connecting.folder = None;
         connecting.checkout = None;
-        let shell = reported_shell(10, 42, &[connecting]);
+        let shell = reported_shell(10, 42, &[connecting], "");
         assert_eq!(shell.folder_source, FolderSource::Fallback);
         assert_eq!(shell.launch_folder(), None);
 
@@ -980,7 +986,7 @@ mod tests {
         let mut local_state = inner.clone();
         local_state.folder = Some(local_dir.to_string_lossy().into_owned());
         local_state.checkout = None;
-        let shell = reported_shell(10, 42, &[local_state.clone()]);
+        let shell = reported_shell(10, 42, &[local_state.clone()], "");
         assert_eq!(shell.folder_source, FolderSource::Local);
         assert_eq!(shell.launch_folder(), Some(local_dir.as_path()));
 
@@ -988,7 +994,7 @@ mod tests {
         // also exists locally, and ignores remote PIDs for local `/proc`.
         let mut remote_same_path = local_state;
         remote_same_path.remote = true;
-        let shell = reported_shell(10, 42, &[remote_same_path]);
+        let shell = reported_shell(10, 42, &[remote_same_path], "");
         assert_eq!(shell.folder_source, FolderSource::Remote);
         assert_eq!(shell.launch_folder(), None);
         assert_eq!(shell.inner_pid, None);

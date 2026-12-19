@@ -161,9 +161,12 @@ Item {
   // widgets, tall enough for them under the name too.
   readonly property bool hasWidgets: root.widgets.length > 0
   readonly property int detailHeight: Math.ceil(detailMetrics.height)
+  // Between the name and its widgets. None: the two lines' own font metrics
+  // leave room enough, and keeping them close groups them together.
+  readonly property int detailGap: 0
   readonly property int widgetGap: Style.spacing.md
   readonly property int rowHeight: root.hasWidgets
-    ? Math.max(root.slot, Math.ceil(nameMetrics.height) + root.detailHeight + Style.spacing.xxs * 3)
+    ? Math.max(root.slot, Math.ceil(nameMetrics.height) + root.detailHeight + root.detailGap + Style.spacing.xxs * 2)
     : root.slot
   // How much its text shows: all of it while the sidebar is expanded on this
   // screen, none of it otherwise, fading quickly between, so the rail is
@@ -756,8 +759,8 @@ Item {
               }
             }
 
-            // What most needs you among its agents, on the badge's corner, at
-            // full strength however dimmed the badge is.
+            // What its agents are doing, on the badge's corner, at full
+            // strength however dimmed the badge is.
             StatusDot {
               status: entryItem.row ? entryItem.row.status : ""
               colors: root.controller ? root.controller.statusColors : null
@@ -779,7 +782,7 @@ Item {
                 // Leaves room for the tab count, so the name is what elides.
                 width: Math.max(0, parent.width - (tabCount.visible ? tabCount.implicitWidth + Style.spacing.xs : 0))
                 anchors.verticalCenter: parent.verticalCenter
-                anchors.verticalCenterOffset: details.shown ? -(root.detailHeight + Style.spacing.xxs) / 2 : 0
+                anchors.verticalCenterOffset: details.shown ? -(root.detailHeight + root.detailGap) / 2 : 0
                 textFormat: Text.PlainText
                 text: entryItem.renaming ? root.controller.nameText : (entryItem.row ? entryItem.row.label : "")
                 // The search's cursor; otherwise the highlight says which space you're in.
@@ -844,7 +847,7 @@ Item {
                 id: details
                 visible: root.hasWidgets
                 anchors.top: nameText.bottom
-                anchors.topMargin: Style.spacing.xxs
+                anchors.topMargin: root.detailGap
                 width: parent.width
                 height: root.detailHeight
                 clip: true

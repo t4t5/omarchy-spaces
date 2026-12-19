@@ -59,8 +59,8 @@ pub(crate) struct Space {
     pub active: bool,
     /// Its windows, by tab and then address. `null` when Hyprland can't be reached.
     pub windows: Option<Vec<Window>>,
-    /// What most needs you among the agents in its windows, if any is
-    /// working, done or waiting.
+    /// The greatest `Status` of the agents in its windows, if any is working,
+    /// waiting or done.
     pub status: Option<Status>,
     /// When it was last left, in Unix milliseconds, or `null` if never.
     pub left_at: Option<u64>,
@@ -102,7 +102,7 @@ pub(crate) struct Tab {
     pub named: bool,
     /// Whether its monitor shows it.
     pub shown: bool,
-    /// What most needs you among the agents in its windows.
+    /// The greatest `Status` of the agents in its windows.
     pub status: Option<Status>,
 }
 

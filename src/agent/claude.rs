@@ -12,7 +12,7 @@ use crate::paths;
 
 pub const ADAPTER: Adapter = Adapter {
     name: "claude",
-    noted: |process| {
+    noted: |process, _| {
         // Omarchy runs it with a folder of its own for each account beyond
         // the first, so ours doesn't tell.
         let dir = process
@@ -23,6 +23,8 @@ pub const ADAPTER: Adapter = Adapter {
     // One you never said anything in isn't kept, and can't be resumed: that
     // fails, and a new one takes its place. Leaving one isn't a failure.
     resume: |id| is_uuid(id).then(|| format!("claude --resume {id} || claude")),
+    asks: |_| false,
+    works: None,
 };
 
 /// What it notes about one of its processes.
@@ -167,9 +169,9 @@ mod tests {
         )
         .unwrap();
         let mut process = process(7, "42");
-        assert_eq!((ADAPTER.noted)(&process), None);
+        assert_eq!((ADAPTER.noted)(&process, ""), None);
         process.env = format!("A=b\0CLAUDE_CONFIG_DIR={}\0", dir.path().display()).into_bytes();
-        assert_eq!((ADAPTER.noted)(&process).unwrap().word, "working");
+        assert_eq!((ADAPTER.noted)(&process, "").unwrap().word, "working");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 Git worktrees from a space's right-click menu, each in a space of its own: check out a branch beside the repository, or remove one when you're done. It works the same for a space on this computer and one on a remote [Herdr](../../docs/guide/herdr.md) or [Rex](../../docs/guide/rex.md) host. It's an example of [custom menu entries](../../docs/guide/configuration.md#custom-menu-entries), with [space-git](../space-git) to nest each worktree's space under its repository's.
 
 - **New worktree…** asks for a branch and checks it out under `~/.worktrees/<repo>/<branch>` on the space's machine (set `SPACE_WORKTREE_DIR` for another folder): an existing local or `origin` branch, or a new one from where the space is. It opens a space there with a branch icon. A branch that's already out somewhere, however it got there, takes you to its space, opening one if it has none.
-- **Remove worktree** checks that the space is on a worktree, not the main checkout, and that nothing would be lost, then closes the space and removes the worktree. `space-worktree rm --force` removes one with changes too.
+- **Remove worktree** checks that the space is on a worktree, not the main checkout, then closes the space and removes the worktree. If the worktree has changes, it says how many files would be lost and asks first; `space-worktree rm --force` skips the question.
 
 It runs git where the space is: on a remote space, through the command its provider keeps in the space's [`meta.exec`](../../docs/internals/session-providers.md#running-commands-where-a-space-lives-metaexec). It needs `git` and `jq`, and `omarchy-menu-input` to ask.
 

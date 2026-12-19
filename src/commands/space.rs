@@ -224,8 +224,14 @@ pub fn current(json: bool) -> Result<()> {
 /// leaving the pointer where it is when `no_warp`.
 pub fn go(target: String, no_warp: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
-    let (rows, _) = live::load_rows(Some(&hypr))?;
-    let id = live::resolve(&rows, &target)?;
+    // By its id, as the sidebar gives it, there's no need to know what the
+    // spaces are called, which takes reading their terminals.
+    let id = if live::load_spaces(&hypr)?.iter().any(|r| r.id == target) {
+        target
+    } else {
+        let (rows, _) = live::load_rows(Some(&hypr))?;
+        live::resolve(&rows, &target)?
+    };
     switch_with(&hypr, &id, no_warp)
 }
 
@@ -234,7 +240,7 @@ pub fn go(target: String, no_warp: bool) -> Result<()> {
 /// place does nothing until there's a space there.
 pub fn go_nth(n: usize, no_warp: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
-    let (rows, _) = live::load_rows(Some(&hypr))?;
+    let rows = live::load_spaces(&hypr)?;
     match rows.get(n) {
         Some(row) => switch_with(&hypr, &row.id, no_warp),
         None => Ok(()),
@@ -247,7 +253,7 @@ pub fn go_nth(n: usize, no_warp: bool) -> Result<()> {
 pub fn step(forward: bool) -> Result<()> {
     let hypr = Hypr::from_env()?;
     let _turn = take_turn()?;
-    let (rows, _) = live::load_rows(Some(&hypr))?;
+    let rows = live::load_spaces(&hypr)?;
     match neighbour(&rows, forward) {
         Some(id) => switch(&hypr, &id),
         None => Ok(()),

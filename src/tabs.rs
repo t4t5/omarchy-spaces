@@ -23,7 +23,7 @@ pub(crate) struct Tab {
     pub label: String,
     /// Whether you gave it the name.
     pub named: bool,
-    /// What most needs you among the agents in its windows.
+    /// The greatest `Status` of the agents in its windows.
     pub status: Option<Status>,
     pub windows: u32,
     /// The apps open in it, each once, last used first.

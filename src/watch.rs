@@ -178,7 +178,7 @@ pub fn watch(sounds: bool) -> Result<()> {
                 || known.is_none_or(|(place, _)| *place != window.place)
             {
                 let before = known.and_then(|(_, shell)| Some(shell.as_ref()?.pid));
-                let shell = terminal::shell(window.place, before);
+                let shell = terminal::shell(window.place, before, &window.title);
                 if shell.is_none() {
                     let rep = terminal::window_report(window.place);
                     reports_by_window.insert(window.address.clone(), rep);
