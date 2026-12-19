@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint, tabCountLabel } from "../Spaces.mjs"
+import { cursorIndex, EMPTY, fileUrl, filterIcons, gridMove, isGlyph, isImageIcon, isVersionError, matchesWhen, needsUpdate, parseEmojis, parseGlyphs, parseManifestVersion, groupId, groupName, badgeColor, parseBarEntry, pluginSettings, sidebarSlot, isBuiltinSidebarBlock, sidebarBlockHeights, widgetWidths, sumWidths, tabsSlot, expandPath, customModuleUrl, headerOnBar, numeralFor, publicSpace, publicSpaceRow, publicTab, publicTerminal, closeTabWarning, fairCap, tabLayout, scrollIntoView, barLook, DEFAULT_PALETTE, monogram, themePalette, ease, filterRows, gapLeft, findTab, focusedMonitor, initialIndex, monitorNamed, nameInput, ordered, orderSettled, parseState, recessAlpha, renameCommand, rowActions, groupActions, score, stepAction, statusColors, tabActions, windowMotion, startsDrag, dropIndex, dragShift, moveRow, tabDragOffset, tabDropIndex, reorderTabs, sameTabs, tabCells, tabGaps, tabShifts, spaceGroup, hasGroups, sidebarItems, sidebarSpaces, itemKeys, syncModel, itemIndexOfSpace, groupDragBounds, snapDrop, moveSpace, dropIndexInBounds, parseCollapsedGroups, formatCollapsedGroups, hostProviders, parseDiscoveredHosts, addedName, addFailure, suggestedCommand, parseDragCommand, parseCursorPos, screenAtPoint } from "../Spaces.mjs"
 
 // A line of `space watch`, with a tab on each of two monitors.
 const line = (spaces, more) => JSON.stringify({ version: 2, space: "0.1.0", focused: "eDP-1", monitors: [
@@ -419,7 +419,7 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   assert.deepEqual(publicSpace(state, "s2"), { id: "s2", label: "s2", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] })
   assert.deepEqual(publicSpace(EMPTY, "s9"), { id: "s9", label: "s9", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before it's in spaces")
   assert.deepEqual(publicSpace(EMPTY, ""), { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before space watch")
-  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, parent: "", status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
+  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, parent: "", status: "waiting", active: true, windows: 3, tabs: 0, leftAt: 1000, terminals: [term] })
   assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", title: "", status: "", statusChangedAt: 0 })
 
   const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, apps: [{ class: "kitty" }], active: true, pid: 99 })
@@ -1092,22 +1092,12 @@ test("moves, removes and inserts rows to match a new order", () => {
   assert.equal(model.count, 0)
 })
 
-test("tabCountLabel shows the count only past one tab", () => {
-  assert.equal(tabCountLabel({ id: "s1", tabs: 3 }), "(3)")
-  assert.equal(tabCountLabel({ id: "s1", tabs: 2 }), "(2)")
-  assert.equal(tabCountLabel({ id: "s1", tabs: 1 }), "")
-  assert.equal(tabCountLabel({ id: "s1", tabs: 0 }), "")
-  assert.equal(tabCountLabel({ id: "s1" }), "")
-  assert.equal(tabCountLabel({ id: "s1", tabs: "3" }), "")
-  assert.equal(tabCountLabel({ id: "s1", tabs: 1.5 }), "")
-  assert.equal(tabCountLabel({ id: "s1", tabs: Infinity }), "")
-  assert.equal(tabCountLabel(null), "")
-})
-
-test("parseState reads a space's tab count, 0 when the line has none", () => {
+test("parseState and publicSpaceRow carry a space's tab count, 0 when omitted", () => {
   const state = parseState(line([
     { id: "s1", label: "a", named: true, active: true, windows: 3, tabs: 4 },
     { id: "s2", label: "b", named: true, active: false, windows: 0 },
   ]))
   assert.deepEqual(state.spaces.map((r) => r.tabs), [4, 0])
+  assert.deepEqual(state.spaces.map((r) => publicSpaceRow(r).tabs), [4, 0])
+  assert.equal(publicSpaceRow(null).tabs, 0)
 })

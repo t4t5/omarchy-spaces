@@ -12,8 +12,6 @@ A key bound to `spaces.toggle_rail()` hides the rail, so your windows reach the 
 
 Click the logo above the rail, or press a key bound to `spaces.toggle_sidebar()`, to expand it and see each space's name. Your windows and the bar's tabs slide aside to reveal it, and the keyboard stays with your windows. A key bound to `spaces.find_space()` searches it, expanding it first if it's collapsed. See [Keys](keys.md).
 
-A space with more than one tab shows how many after its name, like `Tax 2026 (3)`. With tabs on several monitors, it's the most on any one of them.
-
 ## Icons
 
 Right-click a space to give its badge an icon in place of its letters: a Nerd Font glyph, an emoji, or a custom image file (`png`, `svg`, `jpg`, `webp`, `ico`). Tab switches between glyphs and emoji, type to search both at once, or click **Choose image from Files…** (or press `Ctrl+O`) to pick a logo from Files. The badge shows the icon under the cursor until you pick one.
@@ -100,7 +98,7 @@ A widget for `tabsWidget` is an ordinary bar widget: Spaces sets `bar`, `moduleN
 
 - `version`: the version of this API, now `1`.
 - `space`: the space shown on this screen, `{ id, label, named, icon, folder, meta, status, terminals }`. `icon` is a glyph, emoji, image path, or `""`; `folder` is the space's folder path or `""`; `meta` is its metadata object (`space meta`); `status` is `""`, `"working"`, `"done"` or `"waiting"`; `terminals` is its terminal windows, each `{ address, tab, folder, program, label, title, status, statusChangedAt }`. A terminal's `title` is its window's title, and `statusChangedAt` when its `status` last changed, in milliseconds since 1970 (`0` with no status). Spaces counts that from when it started watching, so it starts over when the shell restarts.
-- `spaces`: every space in sidebar order, each `{ id, label, named, icon, folder, meta, parent, status, active, windows, leftAt, terminals }`. `parent` is the id of the space it's nested under, right above it, or `""` (see [Order](cli.md#order)).
+- `spaces`: every space in sidebar order, each `{ id, label, named, icon, folder, meta, parent, status, active, windows, tabs, leftAt, terminals }`. `parent` is the id of the space it's nested under, right above it, or `""` (see [Order](cli.md#order)). `tabs` is how many tabs it has (the most on any one monitor).
 - `tabs`: its tabs, each `{ id, slot, label, named, status, apps, active }`. `slot` is the tab's number; `status` is `""`, `"working"`, `"done"` or `"waiting"`; `apps` are the apps open in it, each once, last used first, as `{ class, program }` (`program` is what runs in a terminal, `""` when there's none).
 - `sidebarOpen`: whether the sidebar is expanded on this screen.
 - `renaming`, `renameText` and `renameSelected`: the id of the tab being renamed, the name typed so far, and whether all of it is selected (so the next keypress replaces it). Spaces takes the keys: Enter keeps the name, Escape drops it.
@@ -207,7 +205,7 @@ Make it as tall as it needs to be with `implicitHeight`. A widget with nothing t
 
 A widget is a QML item. Spaces sets these properties once it loads, if it has them, and again as they change, so bind to them rather than marking them `required`:
 
-- `space`: the space, `{ id, label, named, icon, folder, meta, status, active, windows, leftAt, terminals }`, as in `spaces` for a tabs widget.
+- `space`: the space, `{ id, label, named, icon, folder, meta, status, active, windows, tabs, leftAt, terminals }`, as in `spaces` for a tabs widget.
 - `settings`: the rest of its entry.
 - `foreground`, `accent` and `statusColors`: the sidebar's colours.
 - `maxWidth`: the room on the line.
@@ -216,4 +214,4 @@ Spaces makes it as wide as its `implicitWidth`, or its share of the line when th
 
 A widget's QML runs in the shell, once per space on each screen. Rather than running a command from each one, have a script keep what they show in [the space's metadata](cli.md#data-of-your-own) (`space meta`), and have the widget show `space.meta`. Scripts and agents can then read it too.
 
-[`examples/space-git`](../../examples/space-git) does this for each space's git branch: a script that keeps `meta.git` up to date, and a widget that shows it.
+[`examples/space-git`](../../examples/space-git) does this for each space's git branch: a script that keeps `meta.git` up to date, and a widget that shows it. [`examples/space-tabs`](../../examples/space-tabs) is a simpler one that shows each space's tab count from `space.tabs` alone, with no script needed.

@@ -256,14 +256,6 @@ export function needsUpdate(pluginVersion, spaceVersion) {
   return !!pluginVersion && !!spaceVersion && pluginVersion !== spaceVersion
 }
 
-// What a space row shows after its name when it has more than one tab: "(3)".
-// Empty for one tab or none, and for a row without a count.
-export function tabCountLabel(row) {
-  if (!row) return ""
-  const tabs = row.tabs
-  return Number.isInteger(tabs) && tabs > 1 ? "(" + tabs + ")" : ""
-}
-
 function number(value) {
   return typeof value === "number" ? value : 0
 }
@@ -1330,7 +1322,7 @@ export function publicSpace(state, id) {
 // for a widget under its name in the sidebar.
 export function publicSpaceRow(row) {
   if (!row) {
-    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, parent: "", status: "", active: false, windows: -1, leftAt: 0, terminals: [] }
+    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, parent: "", status: "", active: false, windows: -1, tabs: 0, leftAt: 0, terminals: [] }
   }
   return {
     id: String(row.id || ""),
@@ -1343,6 +1335,7 @@ export function publicSpaceRow(row) {
     status: status(row.status),
     active: row.active === true,
     windows: typeof row.windows === "number" ? row.windows : -1,
+    tabs: number(row.tabs),
     leftAt: number(row.leftAt),
     terminals: Array.isArray(row.terminals) ? row.terminals.map(publicTerminal) : [],
   }
