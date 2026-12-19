@@ -30,7 +30,7 @@ test("parses a line of space watch", () => {
   assert.deepEqual(state.monitors.map((m) => [m.name, m.space, m.tab, m.refresh, m.tiled]), [["eDP-1", "s1", "s1:2", 120, true], ["DP-1", "s1", "s1:11", 60, false]])
   const rows = state.spaces
   assert.equal(rows.length, 4)
-  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, parent: "", active: false, windows: 4, leftAt: 1000, status: "", terminals: [] })
+  assert.deepEqual(rows[0], { id: "home", label: "home", named: false, icon: "", folder: "", meta: {}, parent: "", active: false, windows: 4, tabs: 0, leftAt: 1000, status: "", terminals: [] })
   assert.equal(rows[3].windows, -1, "no count without Hyprland")
   assert.equal(rows[3].named, true)
   assert.deepEqual(rowsOf([{ label: "x" }]), [], "rows without an id are dropped")
@@ -419,7 +419,7 @@ test("hands widgets in a slot a space and tabs of their own", () => {
   assert.deepEqual(publicSpace(state, "s2"), { id: "s2", label: "s2", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] })
   assert.deepEqual(publicSpace(EMPTY, "s9"), { id: "s9", label: "s9", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before it's in spaces")
   assert.deepEqual(publicSpace(EMPTY, ""), { id: "", label: "", named: false, icon: "", folder: "", meta: {}, status: "", terminals: [] }, "before space watch")
-  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, parent: "", status: "waiting", active: true, windows: 3, leftAt: 1000, terminals: [term] })
+  assert.deepEqual(publicSpaceRow(state.spaces[0]), { id: "s1", label: "Tax 2026", named: true, icon: "🚀", folder: "/home/u/tax", meta: { git: { branch: "main" } }, parent: "", status: "waiting", active: true, windows: 3, tabs: 0, leftAt: 1000, terminals: [term] })
   assert.deepEqual(publicTerminal({ address: "0x1a", status: "bogus" }), { address: "0x1a", tab: "", folder: "", program: "", label: "", title: "", status: "", statusChangedAt: 0 })
 
   const tab = publicTab({ id: "s1:2", slot: 2, label: "claude", named: false, status: "working", windows: 1, apps: [{ class: "kitty" }], active: true, pid: 99 })
@@ -1090,4 +1090,14 @@ test("moves, removes and inserts rows to match a new order", () => {
   assert.deepEqual(model.ops, { insert: 1, remove: 1, move: 1, set: 0 })
   synced([], model)
   assert.equal(model.count, 0)
+})
+
+test("parseState and publicSpaceRow carry a space's tab count, 0 when omitted", () => {
+  const state = parseState(line([
+    { id: "s1", label: "a", named: true, active: true, windows: 3, tabs: 4 },
+    { id: "s2", label: "b", named: true, active: false, windows: 0 },
+  ]))
+  assert.deepEqual(state.spaces.map((r) => r.tabs), [4, 0])
+  assert.deepEqual(state.spaces.map((r) => publicSpaceRow(r).tabs), [4, 0])
+  assert.equal(publicSpaceRow(null).tabs, 0)
 })

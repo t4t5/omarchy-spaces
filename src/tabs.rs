@@ -62,6 +62,12 @@ pub(crate) fn on_monitor(
         .collect()
 }
 
+/// How many tabs a space has on a monitor: `on_monitor(..).len()`, without
+/// building them.
+pub(crate) fn count_on_monitor(space: &str, monitor: &str, snapshot: &Snapshot) -> usize {
+    slots(space, monitor, snapshot).len()
+}
+
 /// The space's tab that a monitor shows, by its key.
 fn shown_on(space: &str, monitor: &str, snapshot: &Snapshot) -> Option<u8> {
     let screen = snapshot.screens.iter().find(|s| s.name == monitor)?;
@@ -198,6 +204,34 @@ mod tests {
                 ("home:12", None, false)
             ]
         );
+    }
+
+    #[test]
+    fn counting_the_tabs_matches_listing_them() {
+        let mut snapshot = Snapshot::default();
+        snapshot.screens.push(Screen {
+            name: "eDP-1".into(),
+            focused: true,
+            refresh: 60.0,
+            // An empty tab that is shown, with no place saved.
+            shows: name::locate(-1339, "s3:1"),
+        });
+        for (space, key) in [(HOME, 2), (HOME, 12), ("s1", 1), ("s1", 2)] {
+            let place = snapshot.places.entry((space.into(), key)).or_default();
+            place.monitor = "eDP-1".into();
+        }
+        let live = Live::default();
+        for (space, monitor, expected) in [
+            (HOME, "eDP-1", 2),
+            ("s1", "eDP-1", 2),
+            ("s2", "eDP-1", 0),
+            ("s3", "eDP-1", 1),
+            ("s1", "DP-1", 0),
+        ] {
+            let listed = on_monitor(space, monitor, &snapshot, &live, None).len();
+            assert_eq!(listed, expected, "{space} on {monitor}");
+            assert_eq!(count_on_monitor(space, monitor, &snapshot), listed);
+        }
     }
 
     #[test]

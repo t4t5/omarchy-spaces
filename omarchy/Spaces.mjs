@@ -15,7 +15,8 @@ const NO_MONITOR = { name: "", space: "", tab: "", refresh: 0, tiled: false, tab
 //             each shows, by their ids (tab "" on a workspace without a
 //             number), and the tabs its bar does: [{ id, slot, label, named,
 //             status, windows, active }], slot 0 for no number
-//   spaces:   the rows, in the sidebar's order
+//   spaces:   the rows, in the sidebar's order, each with `tabs`, how many
+//             tabs it has (0 if omitted)
 export function parseState(text) {
   let state
   try {
@@ -67,6 +68,7 @@ export function parseState(text) {
         parent: typeof row.parent === "string" ? row.parent : "",
         active: row.active === true,
         windows: typeof row.windows === "number" ? row.windows : -1,
+        tabs: number(row.tabs),
         leftAt: number(row.left_at),
         status: status(row.status),
         terminals: parseTerminals(row.terminals),
@@ -1320,7 +1322,7 @@ export function publicSpace(state, id) {
 // for a widget under its name in the sidebar.
 export function publicSpaceRow(row) {
   if (!row) {
-    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, parent: "", status: "", active: false, windows: -1, leftAt: 0, terminals: [] }
+    return { id: "", label: "", named: false, icon: "", folder: "", meta: {}, parent: "", status: "", active: false, windows: -1, tabs: 0, leftAt: 0, terminals: [] }
   }
   return {
     id: String(row.id || ""),
@@ -1333,6 +1335,7 @@ export function publicSpaceRow(row) {
     status: status(row.status),
     active: row.active === true,
     windows: typeof row.windows === "number" ? row.windows : -1,
+    tabs: number(row.tabs),
     leftAt: number(row.leftAt),
     terminals: Array.isArray(row.terminals) ? row.terminals.map(publicTerminal) : [],
   }
